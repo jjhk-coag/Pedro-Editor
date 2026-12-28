@@ -5,6 +5,43 @@
   "date": "2026-12-28",
   "git_tag": "v0.1.0-m1",
   "tests_summary": "78 / 78 automated tests (PASS) • ruff: 0 errors",
+  "test_history": [
+    {
+      "task": "1. Foundation & safe I/O",
+      "commit": "6d62798",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "26/26 passed (7.48s) — atomic writes, overwrite block, encryption, ranges OK."
+    },
+    {
+      "task": "2. PDF compression",
+      "commit": "89151e7",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "23/23 passed (2.84s) — 99% scan reduction, annotations & SMask preserved."
+    },
+    {
+      "task": "3. File conversion",
+      "commit": "647941b",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "29/29 passed (1.00s) — PDF↔IMG, multi-page TIFF, EXIF, registry OK."
+    },
+    {
+      "task": "Full suite (Tasks 1–3)",
+      "commit": "b8dfe99",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "78/78 passed (3.74s) — ruff clean; no regressions after M1 docs/script."
+    },
+    {
+      "task": "4–16. Upcoming tasks",
+      "commit": "—",
+      "date": "—",
+      "result": "UNTESTED",
+      "summary": "Not implemented yet."
+    }
+  ],
   "stages": [
     {
       "name": "Stage 1: Core Engine & Minimal MVP (PDF Operations)",

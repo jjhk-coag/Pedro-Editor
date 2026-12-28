@@ -24,6 +24,12 @@ STATUS_META: dict[str, tuple[str, str, str, str]] = {
     "not_started": ("NOT STARTED", "#475569", "#F1F5F9", "#CBD5E1"),
 }
 
+TEST_STATUS_META: dict[str, tuple[str, str, str]] = {
+    "PASS": ("#14532D", "#DCFCE7", "#86EFAC"),
+    "FAIL": ("#991B1B", "#FEE2E2", "#FCA5A5"),
+    "UNTESTED": ("#475569", "#F1F5F9", "#CBD5E1"),
+}
+
 PAGE_W = 595.0
 PAGE_H = 842.0
 CONTENT_RECT = pymupdf.Rect(38, 34, PAGE_W - 38, PAGE_H - 46)
@@ -84,6 +90,49 @@ def _render_html(data: dict[str, Any]) -> str:
             f'{"".join(cards)}'
             f'</div>'
         )
+
+    test_rows: list[str] = []
+    for entry in data.get("test_history", []):
+        res = str(entry["result"]).upper()
+        fg, bg, border = TEST_STATUS_META.get(res, TEST_STATUS_META["UNTESTED"])
+        test_rows.append(
+            f"""
+            <tr>
+              <td class="t-task">{esc(entry["task"])}</td>
+              <td class="t-commit">{esc(entry["commit"])}</td>
+              <td class="t-date">{esc(entry["date"])}</td>
+              <td class="t-res">
+                <span class="t-badge"
+                      style="color:{fg}; background-color:{bg}; border:1px solid {border};">
+                  {esc(res)}
+                </span>
+              </td>
+              <td class="t-summary">{esc(entry["summary"])}</td>
+            </tr>
+            """
+        )
+
+    test_history_html = ""
+    if test_rows:
+        test_history_html = f"""
+        <div class="stage-section">
+          <div class="stage-header">Test History &amp; Regression Log</div>
+          <table class="test-log">
+            <thead>
+              <tr>
+                <th style="width:24%;">Task</th>
+                <th style="width:12%;">Commit</th>
+                <th style="width:13%;">Date</th>
+                <th style="width:12%;">Result</th>
+                <th style="width:39%;">Short Report</th>
+              </tr>
+            </thead>
+            <tbody>
+              {"".join(test_rows)}
+            </tbody>
+          </table>
+        </div>
+        """
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -218,6 +267,38 @@ def _render_html(data: dict[str, Any]) -> str:
     background-color: #F8FAFC;
     border: 1px solid #E2E8F0;
   }}
+  table.test-log {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 7.8pt;
+    margin-top: 2pt;
+    border: 1px solid #CBD5E1;
+  }}
+  table.test-log th {{
+    background-color: #F1F5F9;
+    color: #334155;
+    font-weight: 700;
+    text-align: left;
+    padding: 4pt 6pt;
+    border-bottom: 1px solid #CBD5E1;
+  }}
+  table.test-log td {{
+    padding: 4pt 6pt;
+    border-bottom: 1px solid #E2E8F0;
+    vertical-align: middle;
+  }}
+  .t-task {{ font-weight: 700; color: #0F172A; }}
+  .t-commit {{ font-family: monospace; color: #1B365D; }}
+  .t-date {{ color: #475569; }}
+  .t-res {{ text-align: center; }}
+  .t-badge {{
+    display: inline-block;
+    font-size: 6.8pt;
+    font-weight: 700;
+    padding: 1.5pt 4pt;
+    border-radius: 2pt;
+  }}
+  .t-summary {{ color: #334155; }}
 </style>
 </head>
 <body>
@@ -236,11 +317,11 @@ def _render_html(data: dict[str, Any]) -> str:
         <div class="kpi-label">Done</div>
       </td>
       <td style="width:20%;">
-        <div class="kpi-num" style="color:#92400E;">{in_progress} / {total}</div>
+        <div class="kpi-num" style="color:#92400E;">{in_progress}</div>
         <div class="kpi-label">In Progress</div>
       </td>
       <td style="width:20%;">
-        <div class="kpi-num" style="color:#475569;">{not_started} / {total}</div>
+        <div class="kpi-num" style="color:#475569;">{not_started}</div>
         <div class="kpi-label">Not Started</div>
       </td>
       <td style="width:40%;">
@@ -266,6 +347,8 @@ def _render_html(data: dict[str, Any]) -> str:
   </div>
 
   {"".join(stages_html)}
+
+  {test_history_html}
 
   <div class="note">
     Auto-generated from <b>docs/milestones/progress_data.json</b>.
