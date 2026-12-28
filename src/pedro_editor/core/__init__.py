@@ -3,6 +3,7 @@
 from pedro_editor.core.annotations import (
     AnnotationKind,
     AnnotationSpec,
+    TextAlign,
     apply_annotations,
 )
 from pedro_editor.core.bookmarks import (
@@ -54,6 +55,7 @@ from pedro_editor.core.measure import (
     MM_PER_INCH,
     MM_PER_PDF_POINT,
     PDF_POINTS_PER_INCH,
+    LineStyle,
     MeasurementKind,
     MeasurementSpec,
     MeasurementValue,
@@ -65,6 +67,7 @@ from pedro_editor.core.measure import (
     compute_polygon_area,
     compute_polyline_length,
     evaluate_measurement,
+    resize_measurement_to_length,
 )
 from pedro_editor.core.models import OperationResult, OperationStatus
 from pedro_editor.core.organize import (
@@ -133,6 +136,7 @@ __all__ = [
     "ImagesToPdfConfig",
     "InvalidInputError",
     "InvalidPageRangeError",
+    "LineStyle",
     "MeasureUnit",
     "MeasurementKind",
     "MeasurementSpec",
@@ -156,6 +160,7 @@ __all__ = [
     "StampPlacement",
     "StampPreset",
     "StampSpec",
+    "TextAlign",
     "UnsafeOverwriteError",
     "UnsupportedFormatError",
     "WatermarkConfig",
@@ -190,6 +195,7 @@ __all__ = [
     "remove_blank_pages",
     "render_stamp_image",
     "reorder_pages",
+    "resize_measurement_to_length",
     "rotate_pages",
     "split_pdf",
     "write_bookmarks",

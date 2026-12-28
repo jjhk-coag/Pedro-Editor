@@ -26,6 +26,15 @@ class AnnotationKind(StrEnum):
     NOTE = "note"
 
 
+class TextAlign(StrEnum):
+    """Horizontal text alignment for TEXT and CALLOUT annotations."""
+
+    LEFT = "left"
+    CENTER = "center"
+    RIGHT = "right"
+    JUSTIFY = "justify"
+
+
 def _validate_finite(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise InvalidInputError(f"{name} must be a finite number, got {value!r}")
@@ -63,6 +72,12 @@ class AnnotationSpec:
     color: tuple[float, float, float] = (0.85, 0.12, 0.12)
     fill_color: tuple[float, float, float] | None = None
     font_size: float = 12.0
+    font_family: str = "Arial"
+    bold: bool = False
+    italic: bool = False
+    underline: bool = False
+    text_align: TextAlign = TextAlign.LEFT
+    bg_opacity: float = 0.85
     line_width: float = 1.5
     rotation: float = 0.0
     opacity: float = 1.0
@@ -94,6 +109,11 @@ class AnnotationSpec:
         opacity = _validate_finite(self.opacity, "opacity")
         if not (0.0 <= opacity <= 1.0):
             raise InvalidInputError(f"opacity must be in [0.0, 1.0], got {opacity!r}")
+        bg_opacity = _validate_finite(self.bg_opacity, "bg_opacity")
+        if not (0.0 <= bg_opacity <= 1.0):
+            raise InvalidInputError(f"bg_opacity must be in [0.0, 1.0], got {bg_opacity!r}")
+        if isinstance(self.text_align, str) and not isinstance(self.text_align, TextAlign):
+            object.__setattr__(self, "text_align", TextAlign(self.text_align))
 
         color = _validate_color(self.color, "color")
         fill_color = (
@@ -105,11 +125,32 @@ class AnnotationSpec:
         object.__setattr__(self, "width", width)
         object.__setattr__(self, "height", height)
         object.__setattr__(self, "font_size", font_size)
+        object.__setattr__(self, "bg_opacity", bg_opacity)
         object.__setattr__(self, "line_width", line_width)
         object.__setattr__(self, "rotation", rotation)
         object.__setattr__(self, "opacity", opacity)
         object.__setattr__(self, "color", color)
         object.__setattr__(self, "fill_color", fill_color)
+
+
+def _pdf_font_name(bold: bool, italic: bool) -> str:
+    if bold and italic:
+        return "hebi"
+    if bold:
+        return "hebo"
+    if italic:
+        return "heit"
+    return "helv"
+
+
+def _pdf_text_align(align: TextAlign) -> int:
+    mapping = {
+        TextAlign.LEFT: pymupdf.TEXT_ALIGN_LEFT,
+        TextAlign.CENTER: pymupdf.TEXT_ALIGN_CENTER,
+        TextAlign.RIGHT: pymupdf.TEXT_ALIGN_RIGHT,
+        TextAlign.JUSTIFY: pymupdf.TEXT_ALIGN_JUSTIFY,
+    }
+    return mapping.get(align, pymupdf.TEXT_ALIGN_LEFT)
 
 
 def _nearest_box_edge_point(rect: pymupdf.Rect, anchor: Point2D) -> pymupdf.Point:
@@ -151,14 +192,22 @@ def apply_annotations(
 
             if spec.kind is AnnotationKind.TEXT:
                 rect = pymupdf.Rect(spec.x, spec.y, spec.x + spec.width, spec.y + spec.height)
-                fill = spec.fill_color if spec.fill_color is not None else (1.0, 1.0, 0.92)
+                fill = (
+                    (spec.fill_color if spec.fill_color is not None else (1.0, 1.0, 0.92))
+                    if spec.bg_opacity > 0.01
+                    else None
+                )
                 rot = (round(spec.rotation / 90.0) * 90) % 360
+                fontname = _pdf_font_name(spec.bold, spec.italic)
+                align = _pdf_text_align(spec.text_align)
                 annot = page.add_freetext_annot(
                     rect,
                     spec.text or " ",
                     fontsize=spec.font_size,
+                    fontname=fontname,
                     text_color=spec.color,
                     fill_color=fill,
+                    align=align,
                     rotate=rot,
                 )
                 annot.set_border(width=spec.line_width)
@@ -170,13 +219,21 @@ def apply_annotations(
 
             elif spec.kind is AnnotationKind.CALLOUT:
                 rect = pymupdf.Rect(spec.x, spec.y, spec.x + spec.width, spec.y + spec.height)
-                fill = spec.fill_color if spec.fill_color is not None else (1.0, 0.98, 0.85)
+                fill = (
+                    (spec.fill_color if spec.fill_color is not None else (1.0, 0.98, 0.85))
+                    if spec.bg_opacity > 0.01
+                    else None
+                )
+                fontname = _pdf_font_name(spec.bold, spec.italic)
+                align = _pdf_text_align(spec.text_align)
                 annot = page.add_freetext_annot(
                     rect,
                     spec.text or " ",
                     fontsize=spec.font_size,
+                    fontname=fontname,
                     text_color=spec.color,
                     fill_color=fill,
+                    align=align,
                 )
                 annot.set_border(width=spec.line_width)
                 annot.set_opacity(spec.opacity)

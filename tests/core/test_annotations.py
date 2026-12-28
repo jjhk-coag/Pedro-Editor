@@ -116,3 +116,46 @@ def test_annotation_validation_errors(tmp_path: Path) -> None:
             tmp_path / "bad.pdf",
             [AnnotationSpec(page_number=5, kind=AnnotationKind.NOTE, x=10, y=10, text="x")],
         )
+
+
+def test_annotation_typography_and_transparent_bg(tmp_path: Path) -> None:
+    from pedro_editor.core import TextAlign
+
+    src = create_multipage_pdf(tmp_path / "typo.pdf", num_pages=1)
+    out = tmp_path / "typo_out.pdf"
+    specs = [
+        AnnotationSpec(
+            page_number=1,
+            kind=AnnotationKind.TEXT,
+            x=40,
+            y=40,
+            width=180,
+            height=50,
+            text="Centered Bold",
+            font_family="Segoe UI",
+            bold=True,
+            italic=True,
+            underline=True,
+            text_align=TextAlign.CENTER,
+            bg_opacity=0.0,
+        ),
+        AnnotationSpec(
+            page_number=1,
+            kind=AnnotationKind.CALLOUT,
+            x=240,
+            y=100,
+            width=160,
+            height=46,
+            text="Right note",
+            anchor=Point2D(200, 140),
+            text_align=TextAlign.RIGHT,
+            bg_opacity=0.5,
+        ),
+    ]
+    res = apply_annotations(src, out, specs)
+    assert res.status is OperationStatus.SUCCESS
+    with pymupdf.open(out) as doc:
+        assert len(list(doc[0].annots() or [])) == 3
+
+    with pytest.raises(InvalidInputError):
+        AnnotationSpec(page_number=1, kind=AnnotationKind.TEXT, bg_opacity=1.5)

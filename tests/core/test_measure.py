@@ -420,3 +420,52 @@ class TestApplyMeasurements:
 
         res = apply_measurements(encrypted, tmp_path / "out5.pdf", [spec], password="pw1")
         assert math.isclose(float(res.metrics["annotations_added"]), 2.0)
+
+
+def test_resize_measurement_to_length_and_line_styles(tmp_path: Path) -> None:
+    from pedro_editor.core import LineStyle, resize_measurement_to_length
+
+    cal = ScaleCalibration.from_ratio(100.0)
+    dist = MeasurementSpec(
+        page_number=1,
+        kind=MeasurementKind.DISTANCE,
+        points=(Point2D(10.0, 20.0), Point2D(110.0, 20.0)),
+        unit=MeasureUnit.M,
+        calibration=cal,
+        line_style=LineStyle.DASHED,
+        opacity=0.65,
+        comment="Wall A",
+    )
+    resized_dist = resize_measurement_to_length(dist, 25.0)
+    assert evaluate_measurement(resized_dist).value_in_unit == pytest.approx(25.0, abs=1e-3)
+    assert resized_dist.points[0] == Point2D(10.0, 20.0)
+    assert resized_dist.points[1].y == pytest.approx(20.0, abs=1e-5)
+
+    poly = MeasurementSpec(
+        page_number=1,
+        kind=MeasurementKind.POLYLINE,
+        points=(Point2D(0.0, 0.0), Point2D(50.0, 0.0), Point2D(50.0, 50.0)),
+        unit=MeasureUnit.M,
+        calibration=cal,
+        line_style=LineStyle.DOTTED,
+    )
+    resized_poly = resize_measurement_to_length(poly, 12.0)
+    assert evaluate_measurement(resized_poly).value_in_unit == pytest.approx(12.0, abs=1e-3)
+
+    area = MeasurementSpec(
+        page_number=1,
+        kind=MeasurementKind.AREA,
+        points=(Point2D(0.0, 0.0), Point2D(50.0, 0.0), Point2D(50.0, 50.0)),
+        unit=MeasureUnit.M,
+        calibration=cal,
+    )
+    with pytest.raises(InvalidInputError):
+        resize_measurement_to_length(area, 10.0)
+
+    src = create_multipage_pdf(tmp_path / "styles.pdf", num_pages=1)
+    out = tmp_path / "styles_out.pdf"
+    res = apply_measurements(src, out, [resized_dist, resized_poly])
+    assert res.status is OperationStatus.SUCCESS
+    with pymupdf.open(out) as doc:
+        annots = list(doc[0].annots() or [])
+        assert any("Wall A" in (a.info.get("content") or "") for a in annots)
