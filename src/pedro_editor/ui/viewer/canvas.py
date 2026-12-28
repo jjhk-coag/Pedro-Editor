@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from pedro_editor.core.annotations import AnnotationKind, AnnotationSpec
 from pedro_editor.core.measure import (
     MeasurementKind,
     MeasurementSpec,
@@ -41,11 +42,15 @@ from pedro_editor.core.measure import (
     Point2D,
     ScaleCalibration,
 )
+from pedro_editor.core.redaction import RedactionBox
 from pedro_editor.core.stamps import StampSpec
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
 from pedro_editor.ui.viewer.transform_handles import (
     SelectableMeasurementItem,
+    TransformableAnnotationItem,
+    TransformableRedactionItem,
     TransformableStampItem,
+    snap_point_to_angle_step,
 )
 
 MIN_ZOOM = 0.1
@@ -63,6 +68,12 @@ class ViewerMode(StrEnum):
     POLYLINE = "polyline"
     AREA = "area"
     STAMP = "stamp"
+    TEXT = "text"
+    CALLOUT = "callout"
+    ARROW = "arrow"
+    HIGHLIGHT = "highlight"
+    NOTE = "note"
+    REDACT = "redact"
 
 
 def quantize_zoom(zoom: float) -> float:
@@ -180,10 +191,19 @@ class PdfCanvasView(QGraphicsView):
     stamp_place_requested = Signal(object)
     stamp_changed = Signal(int, object)
     measurement_changed = Signal(int, object)
+    annotation_created = Signal(object)
+    annotation_changed = Signal(int, object)
+    redaction_created = Signal(object)
+    redaction_changed = Signal(int, object)
     element_edit_requested = Signal(str, int)
     element_selected = Signal(str, int)
+    selection_changed_keys = Signal(object)
     selection_cleared = Signal()
     delete_selected_requested = Signal()
+    paste_requested = Signal()
+    group_requested = Signal()
+    ungroup_requested = Signal()
+    lock_toggle_requested = Signal()
     pdf_file_dropped = Signal(Path)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -214,6 +234,9 @@ class PdfCanvasView(QGraphicsView):
 
         self._measurement_items: dict[int, SelectableMeasurementItem] = {}
         self._stamp_items: dict[int, TransformableStampItem] = {}
+        self._annotation_items: dict[int, TransformableAnnotationItem] = {}
+        self._redaction_items: dict[int, TransformableRedactionItem] = {}
+        self._syncing_selection = False
 
         self._draft_points: list[Point2D] = []
         self._draft_preview_items: list[QGraphicsItem] = []
@@ -245,7 +268,7 @@ class PdfCanvasView(QGraphicsView):
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
         elif self._mode is ViewerMode.SELECT:
-            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
             self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
         else:
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
@@ -331,6 +354,10 @@ class PdfCanvasView(QGraphicsView):
             stamp_item.set_view_zoom(clamped)
         for meas_item in self._measurement_items.values():
             meas_item.set_view_zoom(clamped)
+        for annot_item in self._annotation_items.values():
+            annot_item.set_view_zoom(clamped)
+        for red_item in self._redaction_items.values():
+            red_item.set_view_zoom(clamped)
         self.viewport().update()
 
     def set_zoom(self, factor: float) -> None:
@@ -373,11 +400,22 @@ class PdfCanvasView(QGraphicsView):
     # Overlays management (bound by stable UID)
     # ------------------------------------------------------------------
 
-    def add_measurement_overlay(self, uid: int, spec: MeasurementSpec) -> None:
+    def add_measurement_overlay(
+        self,
+        uid: int,
+        spec: MeasurementSpec,
+        *,
+        z_order: int = 0,
+        locked: bool = False,
+        group_id: int | None = None,
+    ) -> None:
         """Add a selectable measurement overlay item bound to ``uid``."""
         self.remove_overlay("measurement", uid)
         item = SelectableMeasurementItem(uid, spec)
         item.set_view_zoom(self._zoom_factor)
+        item.setZValue(10.0 + z_order * 0.01)
+        item.set_locked(locked)
+        item.set_group_id(group_id)
         item.spec_changed.connect(self.measurement_changed.emit)
         item.edit_requested.connect(self.element_edit_requested.emit)
         self._measurement_items[uid] = item
@@ -391,11 +429,22 @@ class PdfCanvasView(QGraphicsView):
         else:
             self.add_measurement_overlay(uid, spec)
 
-    def add_stamp_overlay(self, uid: int, spec: StampSpec) -> None:
+    def add_stamp_overlay(
+        self,
+        uid: int,
+        spec: StampSpec,
+        *,
+        z_order: int = 0,
+        locked: bool = False,
+        group_id: int | None = None,
+    ) -> None:
         """Add a transformable stamp overlay item bound to ``uid``."""
         self.remove_overlay("stamp", uid)
         item = TransformableStampItem(uid, spec)
         item.set_view_zoom(self._zoom_factor)
+        item.setZValue(10.0 + z_order * 0.01)
+        item.set_locked(locked)
+        item.set_group_id(group_id)
         item.spec_changed.connect(self.stamp_changed.emit)
         item.edit_requested.connect(self.element_edit_requested.emit)
         self._stamp_items[uid] = item
@@ -409,44 +458,151 @@ class PdfCanvasView(QGraphicsView):
         else:
             self.add_stamp_overlay(uid, spec)
 
-    def remove_overlay(self, kind: str, uid: int) -> None:
-        """Remove a single overlay item by ``kind`` (``'measurement'``/``'stamp'``) and ``uid``."""
-        if kind == "measurement":
-            item: QGraphicsItem | None = self._measurement_items.pop(uid, None)
+    def add_annotation_overlay(
+        self,
+        uid: int,
+        spec: AnnotationSpec,
+        *,
+        z_order: int = 0,
+        locked: bool = False,
+        group_id: int | None = None,
+    ) -> None:
+        """Add an interactive annotation overlay item bound to ``uid``."""
+        self.remove_overlay("annotation", uid)
+        item = TransformableAnnotationItem(uid, spec)
+        item.set_view_zoom(self._zoom_factor)
+        item.setZValue(10.0 + z_order * 0.01)
+        item.set_locked(locked)
+        item.set_group_id(group_id)
+        item.spec_changed.connect(self.annotation_changed.emit)
+        item.edit_requested.connect(self.element_edit_requested.emit)
+        self._annotation_items[uid] = item
+        self._scene.addItem(item)
+
+    def update_annotation_overlay(self, uid: int, spec: AnnotationSpec) -> None:
+        item = self._annotation_items.get(uid)
+        if item is not None:
+            item.update_spec(spec)
         else:
+            self.add_annotation_overlay(uid, spec)
+
+    def add_redaction_overlay(
+        self,
+        uid: int,
+        spec: RedactionBox,
+        *,
+        z_order: int = 0,
+        locked: bool = False,
+        group_id: int | None = None,
+    ) -> None:
+        """Add an interactive redaction preview item bound to ``uid``."""
+        self.remove_overlay("redaction", uid)
+        item = TransformableRedactionItem(uid, spec)
+        item.set_view_zoom(self._zoom_factor)
+        item.setZValue(50.0 + z_order * 0.01)
+        item.set_locked(locked)
+        item.set_group_id(group_id)
+        item.spec_changed.connect(self.redaction_changed.emit)
+        item.edit_requested.connect(self.element_edit_requested.emit)
+        self._redaction_items[uid] = item
+        self._scene.addItem(item)
+
+    def update_redaction_overlay(self, uid: int, spec: RedactionBox) -> None:
+        item = self._redaction_items.get(uid)
+        if item is not None:
+            item.update_spec(spec)
+        else:
+            self.add_redaction_overlay(uid, spec)
+
+    def _get_overlay_item(self, kind: str, uid: int) -> QGraphicsItem | None:
+        if kind == "measurement":
+            return self._measurement_items.get(uid)
+        if kind == "stamp":
+            return self._stamp_items.get(uid)
+        if kind == "annotation":
+            return self._annotation_items.get(uid)
+        if kind == "redaction":
+            return self._redaction_items.get(uid)
+        return None
+
+    def selected_overlay_keys(self) -> list[tuple[str, int]]:
+        """Return currently selected overlay ``(kind, uid)`` pairs."""
+        keys: list[tuple[str, int]] = []
+        for item in self._scene.selectedItems():
+            data = item.data(0)
+            if (
+                isinstance(data, tuple)
+                and len(data) == 2
+                and isinstance(data[0], str)
+                and isinstance(data[1], int)
+            ):
+                keys.append((data[0], data[1]))
+        return keys
+
+    def remove_overlay(self, kind: str, uid: int) -> None:
+        """Remove a single overlay item by ``kind`` and ``uid``."""
+        item: QGraphicsItem | None
+        if kind == "measurement":
+            item = self._measurement_items.pop(uid, None)
+        elif kind == "stamp":
             item = self._stamp_items.pop(uid, None)
+        elif kind == "annotation":
+            item = self._annotation_items.pop(uid, None)
+        else:
+            item = self._redaction_items.pop(uid, None)
         if item is not None:
             self._scene.removeItem(item)
 
     def clear_overlays(self) -> None:
-        """Remove all measurement and stamp overlays from the scene."""
-        for meas_item in self._measurement_items.values():
-            self._scene.removeItem(meas_item)
-        self._measurement_items.clear()
-        for stamp_item in self._stamp_items.values():
-            self._scene.removeItem(stamp_item)
-        self._stamp_items.clear()
+        """Remove all overlays from the scene."""
+        for store in (
+            self._measurement_items,
+            self._stamp_items,
+            self._annotation_items,
+            self._redaction_items,
+        ):
+            for ov in store.values():
+                self._scene.removeItem(ov)
+            store.clear()
 
     def select_overlay(self, kind: str, uid: int) -> None:
         """Select a single overlay item programmatically by ``kind`` and ``uid``."""
         self._scene.clearSelection()
-        if kind == "measurement":
-            item: QGraphicsItem | None = self._measurement_items.get(uid)
-        else:
-            item = self._stamp_items.get(uid)
+        item = self._get_overlay_item(kind, uid)
         if item is not None:
             item.setSelected(True)
 
     def _on_scene_selection_changed(self) -> None:
+        if self._syncing_selection:
+            return
         selected = self._scene.selectedItems()
+        # Synchronized group selection: selecting one member selects all sharing group_id
+        selected_gids: set[int] = set()
         for item in selected:
-            data = item.data(0)
-            if isinstance(data, tuple) and len(data) == 2:
-                kind, uid = data
-                if isinstance(kind, str) and isinstance(uid, int):
-                    self.element_selected.emit(kind, uid)
-                    return
-        self.selection_cleared.emit()
+            gid = getattr(item, "group_id", None)
+            if isinstance(gid, int):
+                selected_gids.add(gid)
+        if selected_gids:
+            self._syncing_selection = True
+            try:
+                for store in (
+                    self._measurement_items,
+                    self._stamp_items,
+                    self._annotation_items,
+                    self._redaction_items,
+                ):
+                    for ov in store.values():
+                        if getattr(ov, "group_id", None) in selected_gids and not ov.isSelected():
+                            ov.setSelected(True)
+            finally:
+                self._syncing_selection = False
+
+        keys = self.selected_overlay_keys()
+        self.selection_changed_keys.emit(keys)
+        if keys:
+            self.element_selected.emit(keys[0][0], keys[0][1])
+        else:
+            self.selection_cleared.emit()
 
     # ------------------------------------------------------------------
     # Drafting helpers
@@ -615,9 +771,116 @@ class PdfCanvasView(QGraphicsView):
         pt = self._scene_point_clamped(self.mapToScene(event.position().toPoint()))
         if pt is None:
             return
+        ctrl_held = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
 
         if self._mode is ViewerMode.STAMP:
             self.stamp_place_requested.emit(pt)
+            event.accept()
+            return
+
+        if self._mode is ViewerMode.TEXT:
+            spec = AnnotationSpec(
+                page_number=self._current_page_number,
+                kind=AnnotationKind.TEXT,
+                x=pt.x,
+                y=pt.y,
+                width=160.0,
+                height=44.0,
+                text="Text",
+            )
+            self.annotation_created.emit(spec)
+            event.accept()
+            return
+
+        if self._mode is ViewerMode.CALLOUT:
+            spec = AnnotationSpec(
+                page_number=self._current_page_number,
+                kind=AnnotationKind.CALLOUT,
+                x=pt.x + 40.0,
+                y=max(0.0, pt.y - 50.0),
+                width=150.0,
+                height=44.0,
+                text="Callout",
+                anchor=pt,
+            )
+            self.annotation_created.emit(spec)
+            event.accept()
+            return
+
+        if self._mode is ViewerMode.NOTE:
+            spec = AnnotationSpec(
+                page_number=self._current_page_number,
+                kind=AnnotationKind.NOTE,
+                x=pt.x,
+                y=pt.y,
+                width=26.0,
+                height=26.0,
+                text="Comment",
+            )
+            self.annotation_created.emit(spec)
+            event.accept()
+            return
+
+        if self._mode is ViewerMode.ARROW:
+            if self._draft_points and ctrl_held:
+                pt = snap_point_to_angle_step(self._draft_points[-1], pt, ctrl_held=True)
+            self._draft_points.append(pt)
+            if len(self._draft_points) >= 2:
+                spec = AnnotationSpec(
+                    page_number=self._current_page_number,
+                    kind=AnnotationKind.ARROW,
+                    points=(self._draft_points[0], self._draft_points[1]),
+                    line_width=2.0,
+                )
+                self.cancel_draft()
+                self.annotation_created.emit(spec)
+            else:
+                self._update_draft_preview()
+            event.accept()
+            return
+
+        if self._mode is ViewerMode.HIGHLIGHT:
+            self._draft_points.append(pt)
+            if len(self._draft_points) >= 2:
+                p0, p1 = self._draft_points[0], self._draft_points[1]
+                x, y = min(p0.x, p1.x), min(p0.y, p1.y)
+                w, h = max(12.0, abs(p1.x - p0.x)), max(12.0, abs(p1.y - p0.y))
+                self.cancel_draft()
+                self.annotation_created.emit(
+                    AnnotationSpec(
+                        page_number=self._current_page_number,
+                        kind=AnnotationKind.HIGHLIGHT,
+                        x=x,
+                        y=y,
+                        width=w,
+                        height=h,
+                        opacity=0.35,
+                        fill_color=(1.0, 0.92, 0.2),
+                    )
+                )
+            else:
+                self._update_draft_preview()
+            event.accept()
+            return
+
+        if self._mode is ViewerMode.REDACT:
+            self._draft_points.append(pt)
+            if len(self._draft_points) >= 2:
+                p0, p1 = self._draft_points[0], self._draft_points[1]
+                x, y = min(p0.x, p1.x), min(p0.y, p1.y)
+                w, h = max(16.0, abs(p1.x - p0.x)), max(12.0, abs(p1.y - p0.y))
+                self.cancel_draft()
+                self.redaction_created.emit(
+                    RedactionBox(
+                        page_number=self._current_page_number,
+                        x=x,
+                        y=y,
+                        width=w,
+                        height=h,
+                    )
+                )
+            else:
+                self._update_draft_preview()
             event.accept()
             return
 
@@ -633,6 +896,8 @@ class PdfCanvasView(QGraphicsView):
             return
 
         if self._mode is ViewerMode.DISTANCE:
+            if self._draft_points and ctrl_held:
+                pt = snap_point_to_angle_step(self._draft_points[-1], pt, ctrl_held=True)
             self._draft_points.append(pt)
             if len(self._draft_points) >= 2:
                 spec = MeasurementSpec(
@@ -650,6 +915,8 @@ class PdfCanvasView(QGraphicsView):
             return
 
         if self._mode in (ViewerMode.POLYLINE, ViewerMode.AREA):
+            if self._draft_points and ctrl_held:
+                pt = snap_point_to_angle_step(self._draft_points[-1], pt, ctrl_held=True)
             self._draft_points.append(pt)
             self._update_draft_preview()
             event.accept()
@@ -658,15 +925,28 @@ class PdfCanvasView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        """Update live drafting rubber-band geometry under the cursor."""
+        """Update live drafting rubber-band geometry under the cursor (Ctrl snaps 30°)."""
         if self._draft_points and self._mode in (
             ViewerMode.CALIBRATE,
             ViewerMode.DISTANCE,
             ViewerMode.POLYLINE,
             ViewerMode.AREA,
+            ViewerMode.ARROW,
+            ViewerMode.HIGHLIGHT,
+            ViewerMode.REDACT,
         ):
             scene_pt = self.mapToScene(event.position().toPoint())
-            self._update_draft_preview(Point2D(float(scene_pt.x()), float(scene_pt.y())))
+            cursor_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
+            ctrl_held = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            if ctrl_held and self._mode in (
+                ViewerMode.DISTANCE,
+                ViewerMode.POLYLINE,
+                ViewerMode.ARROW,
+            ):
+                cursor_pt = snap_point_to_angle_step(
+                    self._draft_points[-1], cursor_pt, ctrl_held=True
+                )
+            self._update_draft_preview(cursor_pt)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -699,7 +979,24 @@ class PdfCanvasView(QGraphicsView):
         super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        """Support Enter to finish, Escape to cancel drafts, and Delete for selected overlays."""
+        """Support drafting keys, clipboard paste, grouping, locking, and delete."""
+        mods = event.modifiers()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            if event.key() == Qt.Key.Key_V:
+                self.paste_requested.emit()
+                event.accept()
+                return
+            if event.key() == Qt.Key.Key_G:
+                if mods & Qt.KeyboardModifier.ShiftModifier:
+                    self.ungroup_requested.emit()
+                else:
+                    self.group_requested.emit()
+                event.accept()
+                return
+            if event.key() == Qt.Key.Key_L:
+                self.lock_toggle_requested.emit()
+                event.accept()
+                return
         if event.key() == Qt.Key.Key_Escape:
             self.cancel_draft()
             event.accept()

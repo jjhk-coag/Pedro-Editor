@@ -8,6 +8,7 @@ import pymupdf
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -71,6 +72,10 @@ class ThumbnailSidebar(QWidget):
         self._header_widget.setVisible(show_header)
         layout.addWidget(self._header_widget)
 
+        self._body_layout = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self._body_layout.setContentsMargins(0, 0, 0, 0)
+        self._body_layout.setSpacing(6)
+
         self._list = QListWidget()
         self._list.setViewMode(QListView.ViewMode.IconMode)
         self._list.setFlow(QListView.Flow.TopToBottom)
@@ -83,9 +88,11 @@ class ThumbnailSidebar(QWidget):
         self._list.setSpacing(4)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._list.currentRowChanged.connect(self._on_row_changed)
-        layout.addWidget(self._list, stretch=1)
+        self._body_layout.addWidget(self._list, stretch=1)
 
-        btn_grid = QGridLayout()
+        self._btn_container = QWidget()
+        btn_grid = QGridLayout(self._btn_container)
+        btn_grid.setContentsMargins(0, 0, 0, 0)
         btn_grid.setSpacing(4)
         self._rotate_btn = QPushButton()
         self._move_up_btn = QPushButton()
@@ -101,7 +108,8 @@ class ThumbnailSidebar(QWidget):
         btn_grid.addWidget(self._delete_btn, 0, 1)
         btn_grid.addWidget(self._move_up_btn, 1, 0)
         btn_grid.addWidget(self._move_down_btn, 1, 1)
-        layout.addLayout(btn_grid)
+        self._body_layout.addWidget(self._btn_container)
+        layout.addLayout(self._body_layout, stretch=1)
 
         self.retranslate_ui(lang)
         self._update_button_states()
@@ -168,17 +176,22 @@ class ThumbnailSidebar(QWidget):
 
     def set_horizontal_mode(self, horizontal: bool) -> None:
         """Switch thumbnail strip layout between horizontal (top/bottom) and vertical."""
+        self.setMinimumHeight(0)
+        self.setMaximumHeight(16_777_215)
         if horizontal:
+            self._body_layout.setDirection(QBoxLayout.Direction.LeftToRight)
             self._list.setFlow(QListView.Flow.LeftToRight)
+            self._list.setIconSize(QSize(100, 100))
+            self._list.setGridSize(QSize(120, 128))
             self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self._list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.setFixedHeight(170)
         else:
+            self._body_layout.setDirection(QBoxLayout.Direction.TopToBottom)
             self._list.setFlow(QListView.Flow.TopToBottom)
+            self._list.setIconSize(QSize(124, 124))
+            self._list.setGridSize(QSize(148, 152))
             self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self._list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            self.setMinimumHeight(0)
-            self.setMaximumHeight(16_777_215)
 
     def clear(self) -> None:
         """Remove all thumbnails and disable page action buttons."""
