@@ -316,3 +316,56 @@ def test_error_encrypted_pdf_without_password_returns_1(
     code = main(["extract", str(src), str(out), "--pages", "1"])
     assert code == 1
     assert "Error:" in capsys.readouterr().err
+
+
+def test_cli_redact_watermark_page_numbers_and_bookmarks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    src = create_multipage_pdf(tmp_path / "doc.pdf", num_pages=3)
+
+    red_out = tmp_path / "redacted.pdf"
+    assert main(["redact", str(src), str(red_out), "--box", "1:10,10,100,40", "--text", "X"]) == 0
+    assert red_out.is_file()
+
+    wm_out = tmp_path / "wm.pdf"
+    assert main(["watermark", str(src), str(wm_out), "--text", "DRAFT", "--tiled"]) == 0
+    assert wm_out.is_file()
+
+    num_out = tmp_path / "num.pdf"
+    assert (
+        main(
+            [
+                "page-numbers",
+                str(src),
+                str(num_out),
+                "--template",
+                "Page {n}/{total}",
+                "--position",
+                "bottom_right",
+            ]
+        )
+        == 0
+    )
+    assert num_out.is_file()
+
+    bm_out = tmp_path / "bm.pdf"
+    assert (
+        main(
+            [
+                "bookmarks",
+                str(src),
+                str(bm_out),
+                "--set",
+                "1:Intro:1",
+                "--set",
+                "2:Details:2",
+            ]
+        )
+        == 0
+    )
+    assert bm_out.is_file()
+    capsys.readouterr()
+    assert main(["--json", "bookmarks", str(bm_out)]) == 0
+    out_txt = capsys.readouterr().out
+    assert "Intro" in out_txt
+    assert "Details" in out_txt

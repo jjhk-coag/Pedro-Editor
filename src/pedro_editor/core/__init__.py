@@ -1,5 +1,16 @@
 """Core PDF processing engine (pure backend, zero UI dependencies)."""
 
+from pedro_editor.core.annotations import (
+    AnnotationKind,
+    AnnotationSpec,
+    apply_annotations,
+)
+from pedro_editor.core.bookmarks import (
+    BookmarkEntry,
+    normalize_toc_levels,
+    read_bookmarks,
+    write_bookmarks,
+)
 from pedro_editor.core.compress import (
     CompressionConfig,
     CompressionPreset,
@@ -69,6 +80,11 @@ from pedro_editor.core.pages import (
     extract_pages,
     remove_blank_pages,
 )
+from pedro_editor.core.redaction import (
+    RedactionBox,
+    RedactionConfig,
+    apply_redactions,
+)
 from pedro_editor.core.split_merge import (
     SplitConfig,
     SplitMode,
@@ -86,6 +102,13 @@ from pedro_editor.core.stamps import (
     get_preset_stamp_text,
     render_stamp_image,
 )
+from pedro_editor.core.watermark import (
+    PageNumberConfig,
+    PageNumberPosition,
+    WatermarkConfig,
+    apply_page_numbers,
+    apply_watermark,
+)
 
 __all__ = [
     "MM_PER_INCH",
@@ -94,8 +117,11 @@ __all__ = [
     "SUPPORTED_IMAGE_EXTENSIONS",
     "SUPPORTED_STAMP_IMAGE_EXTENSIONS",
     "VALID_ROTATION_ANGLES",
+    "AnnotationKind",
+    "AnnotationSpec",
     "BlankDetectionConfig",
     "BlankPageInfo",
+    "BookmarkEntry",
     "CompressionConfig",
     "CompressionPreset",
     "ConverterRegistry",
@@ -115,10 +141,14 @@ __all__ = [
     "OperationStatus",
     "OutputExistsError",
     "OutputImageFormat",
+    "PageNumberConfig",
+    "PageNumberPosition",
     "PdfNotFoundError",
     "PdfToImagesConfig",
     "PedroError",
     "Point2D",
+    "RedactionBox",
+    "RedactionConfig",
     "ScaleCalibration",
     "SplitConfig",
     "SplitMode",
@@ -128,8 +158,13 @@ __all__ = [
     "StampSpec",
     "UnsafeOverwriteError",
     "UnsupportedFormatError",
+    "WatermarkConfig",
+    "apply_annotations",
     "apply_measurements",
+    "apply_page_numbers",
+    "apply_redactions",
     "apply_stamps",
+    "apply_watermark",
     "atomic_output_path",
     "compress_pdf",
     "compute_distance",
@@ -147,12 +182,15 @@ __all__ = [
     "get_preset_stamp_text",
     "images_to_pdf",
     "merge_pdfs",
+    "normalize_toc_levels",
     "open_pdf",
     "parse_page_range",
     "pdf_to_images",
+    "read_bookmarks",
     "remove_blank_pages",
     "render_stamp_image",
     "reorder_pages",
     "rotate_pages",
     "split_pdf",
+    "write_bookmarks",
 ]

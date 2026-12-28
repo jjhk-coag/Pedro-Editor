@@ -5,12 +5,16 @@ from __future__ import annotations
 import math
 import os
 import re
+import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
 import pymupdf
 
+from pedro_editor.core.annotations import AnnotationSpec, apply_annotations
+from pedro_editor.core.bookmarks import BookmarkEntry, normalize_toc_levels
 from pedro_editor.core.exceptions import InvalidInputError
 from pedro_editor.core.flatten import FlattenConfig, FlattenMode, flatten_pdf
 from pedro_editor.core.io_utils import ensure_safe_output_path, open_pdf
@@ -22,6 +26,7 @@ from pedro_editor.core.measure import (
     apply_measurements,
 )
 from pedro_editor.core.models import MetricValue, OperationResult, OperationStatus
+from pedro_editor.core.redaction import RedactionBox, RedactionConfig, apply_redactions
 from pedro_editor.core.stamps import StampSpec, apply_stamps
 
 _SCALE_MM_KEY = "pedro_scale_mm_per_pt"
@@ -95,6 +100,9 @@ class SessionMeasurement:
     page_uid: int
     spec: MeasurementSpec
     uses_default_scale: bool = True
+    z_order: int = 0
+    locked: bool = False
+    group_id: int | None = None
 
 
 @dataclass
@@ -104,6 +112,51 @@ class SessionStamp:
     uid: int
     page_uid: int
     spec: StampSpec
+    z_order: int = 0
+    locked: bool = False
+    group_id: int | None = None
+
+
+@dataclass
+class SessionAnnotation:
+    """In-memory annotation bound to a stable ``page_uid``."""
+
+    uid: int
+    page_uid: int
+    spec: AnnotationSpec
+    z_order: int = 0
+    locked: bool = False
+    group_id: int | None = None
+
+
+@dataclass
+class SessionRedaction:
+    """In-memory redaction box bound to a stable ``page_uid``."""
+
+    uid: int
+    page_uid: int
+    spec: RedactionBox
+    z_order: int = 0
+    locked: bool = False
+    group_id: int | None = None
+
+
+@dataclass(frozen=True)
+class SessionSnapshot:
+    """Immutable copy of mutable session state used by ``QUndoStack``."""
+
+    pages: tuple[PageEntry, ...]
+    measurements: tuple[SessionMeasurement, ...]
+    stamps: tuple[SessionStamp, ...]
+    annotations: tuple[SessionAnnotation, ...]
+    redactions: tuple[SessionRedaction, ...]
+    bookmarks: tuple[BookmarkEntry, ...]
+    default_calibration: ScaleCalibration
+    unit: MeasureUnit
+    next_uid: int
+    next_z_order: int
+    next_group_id: int
+    is_dirty: bool
 
 
 class DocumentSession:
@@ -116,16 +169,32 @@ class DocumentSession:
         self._pages: list[PageEntry] = []
         self._measurements: dict[int, SessionMeasurement] = {}
         self._stamps: dict[int, SessionStamp] = {}
+        self._annotations: dict[int, SessionAnnotation] = {}
+        self._redactions: dict[int, SessionRedaction] = {}
+        self._bookmarks: list[BookmarkEntry] = []
         self._next_uid: int = 1
+        self._next_z_order: int = 1
+        self._next_group_id: int = 1
         self._is_dirty: bool = False
         self._revision: int = 0
         self._default_calibration: ScaleCalibration = ScaleCalibration.from_ratio(1.0)
         self._unit: MeasureUnit = MeasureUnit.M
+        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
 
     def _alloc_uid(self) -> int:
         uid = self._next_uid
         self._next_uid += 1
         return uid
+
+    def _alloc_z_order(self) -> int:
+        z = self._next_z_order
+        self._next_z_order += 1
+        return z
+
+    def _alloc_group_id(self) -> int:
+        gid = self._next_group_id
+        self._next_group_id += 1
+        return gid
 
     def _bump(self, *, dirty: bool = True) -> None:
         if dirty:
@@ -176,8 +245,13 @@ class DocumentSession:
         """Immutable snapshot of logical page entries in display order."""
         return tuple(self._pages)
 
+    @property
+    def bookmarks(self) -> tuple[BookmarkEntry, ...]:
+        """Immutable snapshot of session bookmarks (TOC)."""
+        return tuple(self._bookmarks)
+
     # ------------------------------------------------------------------
-    # Lifecycle
+    # Lifecycle & clipboard storage
     # ------------------------------------------------------------------
 
     def open(self, path: Path, *, password: str | None = None) -> None:
@@ -194,6 +268,17 @@ class DocumentSession:
                 base_rotation=int(doc[i].rotation),
             )
             for i in range(doc.page_count)
+        ]
+
+        toc = doc.get_toc(simple=True) or []
+        self._bookmarks = [
+            BookmarkEntry(
+                level=max(1, int(row[0])),
+                title=str(row[1]).strip() or f"Page {int(row[2])}",
+                page_number=max(1, int(row[2])),
+            )
+            for row in toc
+            if len(row) >= 3
         ]
 
         keywords = ""
@@ -213,18 +298,76 @@ class DocumentSession:
                 self._doc.close()
             finally:
                 self._doc = None
+        if self._temp_dir is not None:
+            try:
+                self._temp_dir.cleanup()
+            finally:
+                self._temp_dir = None
         self._path = None
         self._password = None
         self._pages.clear()
         self._measurements.clear()
         self._stamps.clear()
+        self._annotations.clear()
+        self._redactions.clear()
+        self._bookmarks.clear()
         self._is_dirty = False
         self._default_calibration = ScaleCalibration.from_ratio(1.0)
         self._revision += 1
 
+    def store_clipboard_image(self, png_bytes: bytes) -> Path:
+        """Persist pasted clipboard image bytes in a session-scoped temporary directory."""
+        if self._temp_dir is None:
+            self._temp_dir = tempfile.TemporaryDirectory(prefix="pedro_clip_")
+        img_path = Path(self._temp_dir.name) / f"clip_{uuid4().hex[:10]}.png"
+        img_path.write_bytes(png_bytes)
+        return img_path
+
     def set_unit(self, unit: MeasureUnit) -> None:
         """Update the active display unit."""
         self._unit = unit
+        self._revision += 1
+
+    def set_bookmarks(self, bookmarks: Sequence[BookmarkEntry]) -> None:
+        """Replace the in-memory bookmarks list."""
+        self._bookmarks = list(bookmarks)
+        self._bump(dirty=True)
+
+    # ------------------------------------------------------------------
+    # Undo / Redo snapshots
+    # ------------------------------------------------------------------
+
+    def capture_snapshot(self) -> SessionSnapshot:
+        """Capture an isolated copy of mutable session state for Undo/Redo."""
+        return SessionSnapshot(
+            pages=tuple(replace(p) for p in self._pages),
+            measurements=tuple(replace(m) for m in self._measurements.values()),
+            stamps=tuple(replace(s) for s in self._stamps.values()),
+            annotations=tuple(replace(a) for a in self._annotations.values()),
+            redactions=tuple(replace(r) for r in self._redactions.values()),
+            bookmarks=tuple(self._bookmarks),
+            default_calibration=self._default_calibration,
+            unit=self._unit,
+            next_uid=self._next_uid,
+            next_z_order=self._next_z_order,
+            next_group_id=self._next_group_id,
+            is_dirty=self._is_dirty,
+        )
+
+    def restore_snapshot(self, snapshot: SessionSnapshot) -> None:
+        """Restore session state from ``snapshot`` while keeping the open PDF handle intact."""
+        self._pages = [replace(p) for p in snapshot.pages]
+        self._measurements = {m.uid: replace(m) for m in snapshot.measurements}
+        self._stamps = {s.uid: replace(s) for s in snapshot.stamps}
+        self._annotations = {a.uid: replace(a) for a in snapshot.annotations}
+        self._redactions = {r.uid: replace(r) for r in snapshot.redactions}
+        self._bookmarks = list(snapshot.bookmarks)
+        self._default_calibration = snapshot.default_calibration
+        self._unit = snapshot.unit
+        self._next_uid = snapshot.next_uid
+        self._next_z_order = snapshot.next_z_order
+        self._next_group_id = snapshot.next_group_id
+        self._is_dirty = snapshot.is_dirty
         self._revision += 1
 
     # ------------------------------------------------------------------
@@ -288,6 +431,12 @@ class DocumentSession:
         self._stamps = {
             uid: item for uid, item in self._stamps.items() if item.page_uid != removed.uid
         }
+        self._annotations = {
+            uid: item for uid, item in self._annotations.items() if item.page_uid != removed.uid
+        }
+        self._redactions = {
+            uid: item for uid, item in self._redactions.items() if item.page_uid != removed.uid
+        }
         self._bump(dirty=True)
         return min(display_index, len(self._pages) - 1)
 
@@ -343,6 +492,7 @@ class DocumentSession:
             page_uid=page_uid,
             spec=spec,
             uses_default_scale=uses_default_scale,
+            z_order=self._alloc_z_order(),
         )
         self._measurements[uid] = entry
         self._bump(dirty=True)
@@ -366,7 +516,6 @@ class DocumentSession:
         return entry
 
     def remove_measurement(self, uid: int) -> bool:
-        """Remove a measurement by ``uid``. Returns ``True`` if removed."""
         if uid not in self._measurements:
             return False
         del self._measurements[uid]
@@ -374,27 +523,27 @@ class DocumentSession:
         return True
 
     def get_measurement(self, uid: int) -> SessionMeasurement | None:
-        """Look up a measurement by ``uid``."""
         return self._measurements.get(uid)
 
     def measurements_for_page(self, page_uid: int) -> list[SessionMeasurement]:
-        """Return all measurements bound to ``page_uid`` in insertion order."""
         return [item for item in self._measurements.values() if item.page_uid == page_uid]
 
     def all_measurements(self) -> list[SessionMeasurement]:
-        """Return all session measurements in insertion order."""
         return list(self._measurements.values())
 
     def add_stamp(self, page_uid: int, spec: StampSpec) -> SessionStamp:
-        """Add a stamp overlay bound to ``page_uid``."""
         uid = self._alloc_uid()
-        entry = SessionStamp(uid=uid, page_uid=page_uid, spec=spec)
+        entry = SessionStamp(
+            uid=uid,
+            page_uid=page_uid,
+            spec=spec,
+            z_order=self._alloc_z_order(),
+        )
         self._stamps[uid] = entry
         self._bump(dirty=True)
         return entry
 
     def update_stamp(self, uid: int, spec: StampSpec) -> SessionStamp:
-        """Update an existing stamp by ``uid``."""
         if uid not in self._stamps:
             raise KeyError(f"Stamp uid {uid} not found.")
         entry = self._stamps[uid]
@@ -403,7 +552,6 @@ class DocumentSession:
         return entry
 
     def remove_stamp(self, uid: int) -> bool:
-        """Remove a stamp by ``uid``. Returns ``True`` if removed."""
         if uid not in self._stamps:
             return False
         del self._stamps[uid]
@@ -411,24 +559,256 @@ class DocumentSession:
         return True
 
     def get_stamp(self, uid: int) -> SessionStamp | None:
-        """Look up a stamp by ``uid``."""
         return self._stamps.get(uid)
 
     def stamps_for_page(self, page_uid: int) -> list[SessionStamp]:
-        """Return all stamps bound to ``page_uid`` in insertion order."""
         return [item for item in self._stamps.values() if item.page_uid == page_uid]
 
     def all_stamps(self) -> list[SessionStamp]:
-        """Return all session stamps in insertion order."""
         return list(self._stamps.values())
 
+    def add_annotation(self, page_uid: int, spec: AnnotationSpec) -> SessionAnnotation:
+        uid = self._alloc_uid()
+        entry = SessionAnnotation(
+            uid=uid,
+            page_uid=page_uid,
+            spec=spec,
+            z_order=self._alloc_z_order(),
+        )
+        self._annotations[uid] = entry
+        self._bump(dirty=True)
+        return entry
+
+    def update_annotation(self, uid: int, spec: AnnotationSpec) -> SessionAnnotation:
+        if uid not in self._annotations:
+            raise KeyError(f"Annotation uid {uid} not found.")
+        entry = self._annotations[uid]
+        entry.spec = spec
+        self._bump(dirty=True)
+        return entry
+
+    def remove_annotation(self, uid: int) -> bool:
+        if uid not in self._annotations:
+            return False
+        del self._annotations[uid]
+        self._bump(dirty=True)
+        return True
+
+    def get_annotation(self, uid: int) -> SessionAnnotation | None:
+        return self._annotations.get(uid)
+
+    def annotations_for_page(self, page_uid: int) -> list[SessionAnnotation]:
+        return [item for item in self._annotations.values() if item.page_uid == page_uid]
+
+    def all_annotations(self) -> list[SessionAnnotation]:
+        return list(self._annotations.values())
+
+    def add_redaction(self, page_uid: int, spec: RedactionBox) -> SessionRedaction:
+        uid = self._alloc_uid()
+        entry = SessionRedaction(
+            uid=uid,
+            page_uid=page_uid,
+            spec=spec,
+            z_order=self._alloc_z_order(),
+        )
+        self._redactions[uid] = entry
+        self._bump(dirty=True)
+        return entry
+
+    def update_redaction(self, uid: int, spec: RedactionBox) -> SessionRedaction:
+        if uid not in self._redactions:
+            raise KeyError(f"Redaction uid {uid} not found.")
+        entry = self._redactions[uid]
+        entry.spec = spec
+        self._bump(dirty=True)
+        return entry
+
+    def remove_redaction(self, uid: int) -> bool:
+        if uid not in self._redactions:
+            return False
+        del self._redactions[uid]
+        self._bump(dirty=True)
+        return True
+
+    def get_redaction(self, uid: int) -> SessionRedaction | None:
+        return self._redactions.get(uid)
+
+    def redactions_for_page(self, page_uid: int) -> list[SessionRedaction]:
+        return [item for item in self._redactions.values() if item.page_uid == page_uid]
+
+    def all_redactions(self) -> list[SessionRedaction]:
+        return list(self._redactions.values())
+
     def clear_overlays(self) -> None:
-        """Remove all measurements and stamps from the session."""
-        if not self._measurements and not self._stamps:
+        """Remove all measurements, stamps, annotations, and redactions from the session."""
+        if (
+            not self._measurements
+            and not self._stamps
+            and not self._annotations
+            and not self._redactions
+        ):
             return
         self._measurements.clear()
         self._stamps.clear()
+        self._annotations.clear()
+        self._redactions.clear()
         self._bump(dirty=True)
+
+    # ------------------------------------------------------------------
+    # Unified overlay metadata: Grouping, Locking, Z-Order
+    # ------------------------------------------------------------------
+
+    def _lookup_entry(
+        self, kind: str, uid: int
+    ) -> SessionMeasurement | SessionStamp | SessionAnnotation | SessionRedaction | None:
+        if kind == "measurement":
+            return self._measurements.get(uid)
+        if kind == "stamp":
+            return self._stamps.get(uid)
+        if kind == "annotation":
+            return self._annotations.get(uid)
+        if kind == "redaction":
+            return self._redactions.get(uid)
+        return None
+
+    def _all_entries_for_page(
+        self, page_uid: int
+    ) -> list[
+        tuple[
+            str,
+            SessionMeasurement | SessionStamp | SessionAnnotation | SessionRedaction,
+        ]
+    ]:
+        items: list[
+            tuple[
+                str,
+                SessionMeasurement | SessionStamp | SessionAnnotation | SessionRedaction,
+            ]
+        ] = []
+        for m in self._measurements.values():
+            if m.page_uid == page_uid:
+                items.append(("measurement", m))
+        for s in self._stamps.values():
+            if s.page_uid == page_uid:
+                items.append(("stamp", s))
+        for a in self._annotations.values():
+            if a.page_uid == page_uid:
+                items.append(("annotation", a))
+        for r in self._redactions.values():
+            if r.page_uid == page_uid:
+                items.append(("redaction", r))
+        items.sort(key=lambda pair: pair[1].z_order)
+        return items
+
+    def get_overlay_meta(self, kind: str, uid: int) -> tuple[int, bool, int | None] | None:
+        """Return ``(z_order, locked, group_id)`` for ``(kind, uid)``."""
+        entry = self._lookup_entry(kind, uid)
+        if entry is None:
+            return None
+        return (entry.z_order, entry.locked, entry.group_id)
+
+    def is_locked(self, kind: str, uid: int) -> bool:
+        entry = self._lookup_entry(kind, uid)
+        return bool(entry.locked) if entry is not None else False
+
+    def set_locked(self, keys: Sequence[tuple[str, int]], locked: bool) -> None:
+        """Lock or unlock one or more overlays."""
+        changed = False
+        for kind, uid in keys:
+            entry = self._lookup_entry(kind, uid)
+            if entry is not None and entry.locked != locked:
+                entry.locked = locked
+                changed = True
+        if changed:
+            self._bump(dirty=True)
+
+    def group_items(self, keys: Sequence[tuple[str, int]]) -> int | None:
+        """Group 2+ overlays on the same page under a new ``group_id``."""
+        valid: list[
+            SessionMeasurement | SessionStamp | SessionAnnotation | SessionRedaction
+        ] = []
+        page_uids: set[int] = set()
+        for kind, uid in keys:
+            entry = self._lookup_entry(kind, uid)
+            if entry is not None:
+                valid.append(entry)
+                page_uids.add(entry.page_uid)
+        if len(valid) < 2 or len(page_uids) != 1:
+            return None
+        gid = self._alloc_group_id()
+        for entry in valid:
+            entry.group_id = gid
+        self._bump(dirty=True)
+        return gid
+
+    def ungroup_items(self, keys: Sequence[tuple[str, int]]) -> None:
+        """Remove group association from all overlays sharing group IDs with ``keys``."""
+        target_gids: set[int] = set()
+        for kind, uid in keys:
+            entry = self._lookup_entry(kind, uid)
+            if entry is not None and entry.group_id is not None:
+                target_gids.add(entry.group_id)
+        if not target_gids:
+            return
+        for store in (self._measurements, self._stamps, self._annotations, self._redactions):
+            for entry in store.values():
+                if entry.group_id in target_gids:
+                    entry.group_id = None
+        self._bump(dirty=True)
+
+    def group_members(self, group_id: int) -> list[tuple[str, int]]:
+        """Return all ``(kind, uid)`` keys belonging to ``group_id``."""
+        members: list[tuple[str, int]] = []
+        for kind, store in (
+            ("measurement", self._measurements),
+            ("stamp", self._stamps),
+            ("annotation", self._annotations),
+            ("redaction", self._redactions),
+        ):
+            for uid, entry in store.items():
+                if entry.group_id == group_id:
+                    members.append((kind, uid))
+        return members
+
+    def change_z_order(self, kind: str, uid: int, action: str) -> bool:
+        """Reorder an overlay's Z-order among overlays on the same page.
+
+        ``action`` must be one of ``'front'``, ``'forward'``, ``'backward'``, ``'back'``.
+        """
+        entry = self._lookup_entry(kind, uid)
+        if entry is None:
+            return False
+        ordered = self._all_entries_for_page(entry.page_uid)
+        idx = next((i for i, (k, e) in enumerate(ordered) if k == kind and e.uid == uid), -1)
+        if idx < 0:
+            return False
+
+        if action == "front":
+            if idx == len(ordered) - 1:
+                return False
+            pair = ordered.pop(idx)
+            ordered.append(pair)
+        elif action == "forward":
+            if idx == len(ordered) - 1:
+                return False
+            ordered[idx], ordered[idx + 1] = ordered[idx + 1], ordered[idx]
+        elif action == "backward":
+            if idx == 0:
+                return False
+            ordered[idx], ordered[idx - 1] = ordered[idx - 1], ordered[idx]
+        elif action == "back":
+            if idx == 0:
+                return False
+            pair = ordered.pop(idx)
+            ordered.insert(0, pair)
+        else:
+            return False
+
+        for new_z, (_k, item) in enumerate(ordered, start=1):
+            item.z_order = new_z
+        self._next_z_order = max(self._next_z_order, len(ordered) + 1)
+        self._bump(dirty=True)
+        return True
 
     # ------------------------------------------------------------------
     # Non-destructive export
@@ -461,8 +841,6 @@ class DocumentSession:
             return tmp
 
         try:
-            # Step A: Build working PDF from fresh source handle with page order, rotations,
-            # and persisted scale calibration metadata.
             base_tmp = _make_temp_pdf("base")
             with open_pdf(self._path, password=self._password) as src_doc:
                 src_page_count = src_doc.page_count
@@ -481,6 +859,11 @@ class DocumentSession:
                         self._default_calibration,
                     )
                     out_doc.set_metadata(src_meta)
+                    valid_bm = [
+                        b for b in self._bookmarks if 1 <= b.page_number <= len(self._pages)
+                    ]
+                    if valid_bm:
+                        out_doc.set_toc(normalize_toc_levels(valid_bm))
                     out_doc.save(base_tmp, garbage=4, deflate=True)
 
             page_edits_applied = (
@@ -489,40 +872,46 @@ class DocumentSession:
                 or [entry.source_index for entry in self._pages] != list(range(src_page_count))
             )
 
-            # Step B: Map overlays to current 1-based display page numbers.
+            # Map overlays sorted by z_order to current 1-based display page numbers.
             mapped_measurements: list[MeasurementSpec] = []
-            for item in self._measurements.values():
-                disp_idx = self.display_index_for_uid(item.page_uid)
+            for m in sorted(self._measurements.values(), key=lambda e: e.z_order):
+                disp_idx = self.display_index_for_uid(m.page_uid)
                 if disp_idx is not None:
-                    mapped_measurements.append(replace(item.spec, page_number=disp_idx + 1))
+                    mapped_measurements.append(replace(m.spec, page_number=disp_idx + 1))
 
             mapped_stamps: list[StampSpec] = []
-            for item in self._stamps.values():
-                disp_idx = self.display_index_for_uid(item.page_uid)
+            for s in sorted(self._stamps.values(), key=lambda e: e.z_order):
+                disp_idx = self.display_index_for_uid(s.page_uid)
                 if disp_idx is not None:
-                    new_placement = replace(item.spec.placement, page_number=disp_idx + 1)
-                    mapped_stamps.append(replace(item.spec, placement=new_placement))
+                    new_placement = replace(s.spec.placement, page_number=disp_idx + 1)
+                    mapped_stamps.append(replace(s.spec, placement=new_placement))
 
-            # Step C: Chain apply_measurements -> apply_stamps -> flatten_pdf.
+            mapped_annotations: list[AnnotationSpec] = []
+            for a in sorted(self._annotations.values(), key=lambda e: e.z_order):
+                disp_idx = self.display_index_for_uid(a.page_uid)
+                if disp_idx is not None:
+                    mapped_annotations.append(replace(a.spec, page_number=disp_idx + 1))
+
+            mapped_redactions: list[RedactionBox] = []
+            for r in sorted(self._redactions.values(), key=lambda e: e.z_order):
+                disp_idx = self.display_index_for_uid(r.page_uid)
+                if disp_idx is not None:
+                    mapped_redactions.append(replace(r.spec, page_number=disp_idx + 1))
+
             current_tmp = base_tmp
             if mapped_measurements:
                 meas_tmp = _make_temp_pdf("meas")
-                apply_measurements(
-                    current_tmp,
-                    meas_tmp,
-                    mapped_measurements,
-                    allow_overwrite=True,
-                )
+                apply_measurements(current_tmp, meas_tmp, mapped_measurements, allow_overwrite=True)
                 current_tmp = meas_tmp
+
+            if mapped_annotations:
+                annot_tmp = _make_temp_pdf("annot")
+                apply_annotations(current_tmp, annot_tmp, mapped_annotations, allow_overwrite=True)
+                current_tmp = annot_tmp
 
             if mapped_stamps:
                 stamp_tmp = _make_temp_pdf("stamp")
-                apply_stamps(
-                    current_tmp,
-                    stamp_tmp,
-                    mapped_stamps,
-                    allow_overwrite=True,
-                )
+                apply_stamps(current_tmp, stamp_tmp, mapped_stamps, allow_overwrite=True)
                 current_tmp = stamp_tmp
 
             if flatten:
@@ -534,6 +923,16 @@ class DocumentSession:
                 )
                 current_tmp = flat_tmp
 
+            if mapped_redactions:
+                redact_tmp = _make_temp_pdf("redact")
+                apply_redactions(
+                    current_tmp,
+                    redact_tmp,
+                    mapped_redactions,
+                    RedactionConfig(allow_overwrite=True),
+                )
+                current_tmp = redact_tmp
+
             os.replace(current_tmp, resolved_output)
         finally:
             for tmp in temp_files:
@@ -544,7 +943,9 @@ class DocumentSession:
             "pages_output": len(self._pages),
             "page_edits_applied": page_edits_applied,
             "measurements_applied": len(mapped_measurements),
+            "annotations_applied": len(mapped_annotations),
             "stamps_applied": len(mapped_stamps),
+            "redactions_applied": len(mapped_redactions),
             "flattened": flatten,
         }
 
