@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThreadPool, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -55,6 +55,7 @@ from pedro_editor.core import (
     split_pdf,
 )
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
+from pedro_editor.ui.viewer import PdfViewerTab
 from pedro_editor.ui.worker import CoreTaskWorker
 
 
@@ -87,7 +88,7 @@ class MainWindow(QMainWindow):
         self._combo_bindings: list[tuple[QComboBox, list[tuple[str, object]]]] = []
         self._action_buttons: list[QPushButton] = []
 
-        self.resize(860, 720)
+        self.resize(1180, 780)
         self._build_ui()
         self._retranslate_ui()
         self._set_status_ready()
@@ -184,6 +185,7 @@ class MainWindow(QMainWindow):
             combo.blockSignals(False)
 
         tab_keys = [
+            "tab_viewer",
             "tab_compress",
             "tab_convert",
             "tab_pages",
@@ -195,6 +197,9 @@ class MainWindow(QMainWindow):
         for idx, key in enumerate(tab_keys):
             if idx < self._tabs.count():
                 self._tabs.setTabText(idx, self._t(key))
+
+        if hasattr(self, "_viewer_tab"):
+            self._viewer_tab.retranslate_ui(self._lang)
 
         self._header_title.setText(self._t("app_title"))
         self._header_subtitle.setText(self._t("header_subtitle"))
@@ -241,6 +246,12 @@ class MainWindow(QMainWindow):
 
         # Tabs
         self._tabs = QTabWidget()
+        self._viewer_tab = PdfViewerTab(
+            self._lang,
+            on_result=self._display_result,
+            on_error=self._on_task_failed,
+        )
+        self._tabs.addTab(self._viewer_tab, "")
         self._tabs.addTab(self._build_compress_tab(), "")
         self._tabs.addTab(self._build_convert_tab(), "")
         self._tabs.addTab(self._build_pages_tab(), "")
@@ -1175,6 +1186,11 @@ class MainWindow(QMainWindow):
             self._report_view.appendPlainText(self._t("no_output_folder"))
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_output_dir)))
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        """Ensure any open PDF document handle in the viewer tab is closed cleanly."""
+        self._viewer_tab.close_document()
+        super().closeEvent(event)
 
 
 def main() -> int:

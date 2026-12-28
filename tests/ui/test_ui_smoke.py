@@ -44,19 +44,21 @@ def test_i18n_keys_parity_and_non_empty() -> None:
 
 
 def test_main_window_tabs_and_live_language_switch(qapp: QApplication) -> None:
-    """MainWindow starts in PL with 7 tabs and switches live to EN."""
+    """MainWindow starts in PL with 8 tabs (Viewer at 0) and switches live to EN."""
     _ = qapp
     window = MainWindow(lang="pl")
     try:
-        assert window._tabs.count() == 7
+        assert window._tabs.count() == 8
         pl_tab_labels = [window._tabs.tabText(i) for i in range(window._tabs.count())]
-        assert pl_tab_labels[0] == tr("tab_compress", "pl")
-        assert pl_tab_labels[6] == tr("tab_flatten", "pl")
+        assert pl_tab_labels[0] == tr("tab_viewer", "pl")
+        assert pl_tab_labels[1] == tr("tab_compress", "pl")
+        assert pl_tab_labels[7] == tr("tab_flatten", "pl")
 
         window.set_language("en")
         en_tab_labels = [window._tabs.tabText(i) for i in range(window._tabs.count())]
-        assert en_tab_labels[0] == tr("tab_compress", "en")
-        assert en_tab_labels[6] == tr("tab_flatten", "en")
+        assert en_tab_labels[0] == tr("tab_viewer", "en")
+        assert en_tab_labels[1] == tr("tab_compress", "en")
+        assert en_tab_labels[7] == tr("tab_flatten", "en")
         assert en_tab_labels != pl_tab_labels
         assert window.windowTitle() == tr("app_title", "en")
     finally:
