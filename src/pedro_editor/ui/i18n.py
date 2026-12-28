@@ -1,0 +1,313 @@
+"""Dictionary-based EN/PL translation catalog for the Pedro-Editor desktop UI."""
+
+from __future__ import annotations
+
+DEFAULT_LANGUAGE = "pl"
+
+TRANSLATIONS: dict[str, dict[str, str]] = {
+    "en": {
+        # App header & common
+        "app_title": "Pedro-Editor MVP v0.1.0",
+        "header_subtitle": "Offline PDF toolkit — non-destructive processing",
+        "language_label": "Language:",
+        "lang_pl": "Polski (PL)",
+        "lang_en": "English (EN)",
+        "browse_file": "Browse...",
+        "browse_dir": "Choose Folder...",
+        "browse_files": "Add Files...",
+        "clear_list": "Clear",
+        "input_pdf": "Input PDF:",
+        "output_pdf": "Output PDF:",
+        "output_dir": "Output Folder:",
+        "password": "Password (optional):",
+        "password_placeholder": "Leave empty if not encrypted",
+        "allow_overwrite": "Allow overwriting existing output file (never overwrites input)",
+        "page_range": "Page range (optional):",
+        "page_range_placeholder": "e.g. 1,3,5-7 (empty = all)",
+        "page_range_required_placeholder": "e.g. 1,3,5-7",
+        "dpi": "DPI:",
+        "jpeg_quality": "JPEG quality:",
+        "ready": "Ready.",
+        "running": "Processing in background...",
+        "status_group": "Status / Output Report",
+        "open_output_folder": "Open Output Folder",
+        "no_output_folder": "No output folder available yet.",
+        "validation_error": "Input error",
+        "error_title": "Error",
+        "report_operation": "Operation",
+        "report_status": "Status",
+        "report_outputs": "Outputs",
+        "report_warnings": "Warnings",
+        "report_metrics": "Metrics",
+        "report_compression_summary": "Size: {before} -> {after} ({saved}, {pct}%)",
+        "report_failed": "Operation failed: {error}",
+        "dialog_open_pdf": "Select PDF file",
+        "dialog_open_pdfs": "Select PDF files",
+        "dialog_save_pdf": "Save output PDF as",
+        "dialog_open_images": "Select image files",
+        "dialog_select_dir": "Select output folder",
+        "filter_pdf": "PDF files (*.pdf);;All files (*.*)",
+        "filter_images": (
+            "Image files (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp);;All files (*.*)"
+        ),
+        "err_missing_input_pdf": "Please select an input PDF file.",
+        "err_missing_output_pdf": "Please specify an output PDF path.",
+        "err_missing_output_dir": "Please specify an output folder.",
+        "err_missing_page_spec": "Please specify at least one page or range.",
+        "err_missing_images": "Please add at least one image file.",
+        "err_min_merge_pdfs": "Please add at least 2 PDF files to merge.",
+        "err_invalid_order": "Page order must be comma-separated positive integers (e.g. 3,1,2).",
+        "err_invalid_ranges": (
+            "Please enter one or more semicolon-separated page ranges (e.g. 1-2;3-4)."
+        ),
+        # Tabs
+        "tab_compress": "Compress",
+        "tab_convert": "Convert",
+        "tab_pages": "Pages",
+        "tab_split_merge": "Split & Merge",
+        "tab_rotate": "Rotate",
+        "tab_reorder": "Reorder",
+        "tab_flatten": "Flatten",
+        # Tab 1: Compress
+        "compress_group": "PDF Compression",
+        "compress_preset": "Preset:",
+        "compress_preset_light": "Light (200 DPI, Q85)",
+        "compress_preset_balanced": "Balanced (150 DPI, Q72)",
+        "compress_preset_strong": "Strong (110 DPI, Q55)",
+        "compress_preset_scan_grayscale": "Scan Grayscale (150 DPI, Q65)",
+        "compress_override_dpi": "Override DPI",
+        "compress_override_quality": "Override JPEG quality",
+        "compress_grayscale": "Convert images to grayscale",
+        "compress_strip_metadata": "Strip document metadata",
+        "compress_run": "Compress PDF",
+        "compress_tooltip": (
+            "Downsample and recompress raster images while preserving transparency and annotations."
+        ),
+        # Tab 2: Convert
+        "convert_pdf_to_img_group": "PDF → Images",
+        "convert_img_format": "Output format:",
+        "convert_prefix": "Filename prefix (optional):",
+        "convert_prefix_placeholder": "Defaults to input PDF name",
+        "convert_pdf_to_img_run": "Export Images",
+        "convert_pdf_to_img_tooltip": "Render selected PDF pages to PNG, JPG, TIFF, or WebP.",
+        "convert_img_to_pdf_group": "Images → PDF",
+        "convert_input_images": "Input images:",
+        "convert_page_size": "Page size:",
+        "convert_page_size_auto": "Auto (fit image)",
+        "convert_img_to_pdf_run": "Create PDF",
+        "convert_img_to_pdf_tooltip": (
+            "Assemble raster images (including multi-page TIFFs) into a single PDF."
+        ),
+        # Tab 3: Pages
+        "pages_group": "Page Management",
+        "pages_action": "Action:",
+        "pages_action_extract": "Extract selected pages",
+        "pages_action_delete": "Delete selected pages",
+        "pages_action_remove_blank": "Remove blank pages",
+        "pages_spec": "Pages (1-based):",
+        "pages_blank_group": "Blank page detection settings",
+        "pages_white_threshold": "White threshold (100-254):",
+        "pages_max_ink_ratio": "Max ink ratio (0.0-0.5):",
+        "pages_margin_ratio": "Margin crop ratio (0.0-0.24):",
+        "pages_render_dpi": "Detection DPI:",
+        "pages_run": "Run Page Operation",
+        "pages_tooltip": "Extract, delete, or automatically remove blank scanned pages.",
+        # Tab 4: Split & Merge
+        "split_group": "Split PDF",
+        "split_mode": "Split mode:",
+        "split_mode_single_pages": "Single pages",
+        "split_mode_every_n": "Every N pages",
+        "split_mode_ranges": "Custom ranges",
+        "split_chunk_size": "Pages per file (N):",
+        "split_ranges": "Ranges (; separated):",
+        "split_ranges_placeholder": "e.g. 1-2;3-5;6",
+        "split_run": "Split PDF",
+        "split_tooltip": "Split a PDF into multiple files in the output folder.",
+        "merge_group": "Merge PDFs",
+        "merge_input_pdfs": "Input PDFs (in order):",
+        "merge_run": "Merge PDFs",
+        "merge_tooltip": "Combine two or more PDF files in list order into a single PDF.",
+        # Tab 5: Rotate
+        "rotate_group": "Rotate Pages",
+        "rotate_angle": "Rotation angle (clockwise):",
+        "rotate_run": "Rotate PDF",
+        "rotate_tooltip": "Rotate selected or all pages clockwise by 90°, 180°, or 270°.",
+        # Tab 6: Reorder
+        "reorder_group": "Reorder Pages",
+        "reorder_order": "New page order (1-based):",
+        "reorder_order_placeholder": "e.g. 3,1,2",
+        "reorder_run": "Reorder PDF",
+        "reorder_tooltip": "Reorder all pages according to an exact 1-based permutation.",
+        # Tab 7: Flatten
+        "flatten_group": "Flatten PDF",
+        "flatten_mode": "Mode:",
+        "flatten_mode_vector": "Vector (preserve sharpness)",
+        "flatten_mode_raster": "Raster (render to images)",
+        "flatten_annots": "Flatten annotations / comments",
+        "flatten_widgets": "Flatten form fields (widgets)",
+        "flatten_raster_dpi": "Raster DPI:",
+        "flatten_run": "Flatten PDF",
+        "flatten_tooltip": "Bake annotations, form fields, and layers into static page content.",
+    },
+    "pl": {
+        # App header & common
+        "app_title": "Pedro-Editor MVP v0.1.0",
+        "header_subtitle": "Narzędzie PDF offline — przetwarzanie niedestrukcyjne",
+        "language_label": "Język:",
+        "lang_pl": "Polski (PL)",
+        "lang_en": "English (EN)",
+        "browse_file": "Przeglądaj...",
+        "browse_dir": "Wybierz folder...",
+        "browse_files": "Dodaj pliki...",
+        "clear_list": "Wyczyść",
+        "input_pdf": "Wejściowy PDF:",
+        "output_pdf": "Wyjściowy PDF:",
+        "output_dir": "Folder wyjściowy:",
+        "password": "Hasło (opcjonalnie):",
+        "password_placeholder": "Zostaw puste, jeśli plik nie jest zaszyfrowany",
+        "allow_overwrite": "Zezwól na nadpisanie pliku wyjściowego (nigdy wejściowego)",
+        "page_range": "Zakres stron (opcjonalnie):",
+        "page_range_placeholder": "np. 1,3,5-7 (puste = wszystkie)",
+        "page_range_required_placeholder": "np. 1,3,5-7",
+        "dpi": "DPI:",
+        "jpeg_quality": "Jakość JPEG:",
+        "ready": "Gotowy.",
+        "running": "Przetwarzanie w tle...",
+        "status_group": "Status / Raport wynikowy",
+        "open_output_folder": "Otwórz folder wyjściowy",
+        "no_output_folder": "Brak folderu wyjściowego do otwarcia.",
+        "validation_error": "Błąd danych wejściowych",
+        "error_title": "Błąd",
+        "report_operation": "Operacja",
+        "report_status": "Status",
+        "report_outputs": "Pliki wyjściowe",
+        "report_warnings": "Ostrzeżenia",
+        "report_metrics": "Metryki",
+        "report_compression_summary": "Rozmiar: {before} -> {after} ({saved}, {pct}%)",
+        "report_failed": "Operacja nie powiodła się: {error}",
+        "dialog_open_pdf": "Wybierz plik PDF",
+        "dialog_open_pdfs": "Wybierz pliki PDF",
+        "dialog_save_pdf": "Zapisz wyjściowy PDF jako",
+        "dialog_open_images": "Wybierz pliki graficzne",
+        "dialog_select_dir": "Wybierz folder wyjściowy",
+        "filter_pdf": "Pliki PDF (*.pdf);;Wszystkie pliki (*.*)",
+        "filter_images": (
+            "Obrazy (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp);;Wszystkie pliki (*.*)"
+        ),
+        "err_missing_input_pdf": "Wybierz wejściowy plik PDF.",
+        "err_missing_output_pdf": "Podaj ścieżkę wyjściowego pliku PDF.",
+        "err_missing_output_dir": "Wybierz folder wyjściowy.",
+        "err_missing_page_spec": "Podaj co najmniej jedną stronę lub zakres.",
+        "err_missing_images": "Dodaj co najmniej jeden plik obrazu.",
+        "err_min_merge_pdfs": "Dodaj co najmniej 2 pliki PDF do połączenia.",
+        "err_invalid_order": (
+            "Kolejność stron musi być listą dodatnich liczb oddzielonych przecinkami (np. 3,1,2)."
+        ),
+        "err_invalid_ranges": (
+            "Podaj jeden lub więcej zakresów oddzielonych średnikiem (np. 1-2;3-4)."
+        ),
+        # Tabs
+        "tab_compress": "Kompresja",
+        "tab_convert": "Konwersja",
+        "tab_pages": "Strony",
+        "tab_split_merge": "Podziel i połącz",
+        "tab_rotate": "Obrót",
+        "tab_reorder": "Kolejność",
+        "tab_flatten": "Spłaszczanie",
+        # Tab 1: Compress
+        "compress_group": "Kompresja PDF",
+        "compress_preset": "Profil:",
+        "compress_preset_light": "Lekka (200 DPI, Q85)",
+        "compress_preset_balanced": "Zrównoważona (150 DPI, Q72)",
+        "compress_preset_strong": "Silna (110 DPI, Q55)",
+        "compress_preset_scan_grayscale": "Skan (skala szarości, 150 DPI, Q65)",
+        "compress_override_dpi": "Nadpisz DPI",
+        "compress_override_quality": "Nadpisz jakość JPEG",
+        "compress_grayscale": "Konwertuj obrazy do skali szarości",
+        "compress_strip_metadata": "Usuń metadane dokumentu",
+        "compress_run": "Kompresuj PDF",
+        "compress_tooltip": (
+            "Zmniejsz rozdzielczość i skompresuj obrazy rastrowe z zachowaniem "
+            "przezroczystości i adnotacji."
+        ),
+        # Tab 2: Convert
+        "convert_pdf_to_img_group": "PDF → Obrazy",
+        "convert_img_format": "Format wyjściowy:",
+        "convert_prefix": "Prefiks nazwy pliku (opcjonalnie):",
+        "convert_prefix_placeholder": "Domyślnie nazwa pliku PDF",
+        "convert_pdf_to_img_run": "Eksportuj obrazy",
+        "convert_pdf_to_img_tooltip": (
+            "Wyrenderuj wybrane strony PDF do formatów PNG, JPG, TIFF lub WebP."
+        ),
+        "convert_img_to_pdf_group": "Obrazy → PDF",
+        "convert_input_images": "Obrazy wejściowe:",
+        "convert_page_size": "Rozmiar strony:",
+        "convert_page_size_auto": "Auto (dopasuj do obrazu)",
+        "convert_img_to_pdf_run": "Utwórz PDF",
+        "convert_img_to_pdf_tooltip": (
+            "Połącz obrazy rastrowe (w tym wielostronicowe TIFF) w jeden plik PDF."
+        ),
+        # Tab 3: Pages
+        "pages_group": "Zarządzanie stronami",
+        "pages_action": "Akcja:",
+        "pages_action_extract": "Wyodrębnij wybrane strony",
+        "pages_action_delete": "Usuń wybrane strony",
+        "pages_action_remove_blank": "Usuń puste strony",
+        "pages_spec": "Strony (numeracja od 1):",
+        "pages_blank_group": "Ustawienia wykrywania pustych stron",
+        "pages_white_threshold": "Próg bieli (100-254):",
+        "pages_max_ink_ratio": "Maks. udział tuszu (0.0-0.5):",
+        "pages_margin_ratio": "Margines kadrowania (0.0-0.24):",
+        "pages_render_dpi": "DPI wykrywania:",
+        "pages_run": "Wykonaj operację na stronach",
+        "pages_tooltip": "Wyodrębniaj, usuwaj lub automatycznie eliminuj puste zeskanowane strony.",
+        # Tab 4: Split & Merge
+        "split_group": "Podziel PDF",
+        "split_mode": "Tryb podziału:",
+        "split_mode_single_pages": "Pojedyncze strony",
+        "split_mode_every_n": "Co N stron",
+        "split_mode_ranges": "Własne zakresy",
+        "split_chunk_size": "Liczba stron na plik (N):",
+        "split_ranges": "Zakresy (oddzielone ;):",
+        "split_ranges_placeholder": "np. 1-2;3-5;6",
+        "split_run": "Podziel PDF",
+        "split_tooltip": "Podziel plik PDF na wiele plików w folderze wyjściowym.",
+        "merge_group": "Połącz pliki PDF",
+        "merge_input_pdfs": "Pliki PDF (w kolejności):",
+        "merge_run": "Połącz PDF",
+        "merge_tooltip": "Połącz dwa lub więcej plików PDF w kolejności listy w jeden dokument.",
+        # Tab 5: Rotate
+        "rotate_group": "Obrót stron",
+        "rotate_angle": "Kąt obrotu (zgodnie z zegarem):",
+        "rotate_run": "Obróć PDF",
+        "rotate_tooltip": (
+            "Obróć wybrane lub wszystkie strony zgodnie z ruchem wskazówek zegara "
+            "o 90°, 180° lub 270°."
+        ),
+        # Tab 6: Reorder
+        "reorder_group": "Zmiana kolejności stron",
+        "reorder_order": "Nowa kolejność stron (od 1):",
+        "reorder_order_placeholder": "np. 3,1,2",
+        "reorder_run": "Zmień kolejność",
+        "reorder_tooltip": "Ustaw wszystkie strony według dokładnej permutacji numerowanej od 1.",
+        # Tab 7: Flatten
+        "flatten_group": "Spłaszczanie PDF",
+        "flatten_mode": "Tryb:",
+        "flatten_mode_vector": "Wektorowy (zachowaj ostrość)",
+        "flatten_mode_raster": "Rastrowy (renderuj do obrazów)",
+        "flatten_annots": "Spłaszcz adnotacje / komentarze",
+        "flatten_widgets": "Spłaszcz pola formularza (widżety)",
+        "flatten_raster_dpi": "DPI rastra:",
+        "flatten_run": "Spłaszcz PDF",
+        "flatten_tooltip": "Wypal adnotacje, pola formularzy i warstwy w statyczną treść strony.",
+    },
+}
+
+
+def tr(key: str, lang: str = DEFAULT_LANGUAGE) -> str:
+    """Return the localized string for ``key`` in ``lang`` (falling back to EN, then ``key``)."""
+    lang_dict = TRANSLATIONS.get(lang) or TRANSLATIONS.get("en", {})
+    if key in lang_dict:
+        return lang_dict[key]
+    en_dict = TRANSLATIONS.get("en", {})
+    return en_dict.get(key, key)
