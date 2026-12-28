@@ -1,10 +1,10 @@
 {
   "project": "Pedro-Editor",
-  "version": "v0.1.0-m2",
-  "milestone": "Milestone 2 — Page Operations & PDF Flattening",
+  "version": "v0.1.0-m3",
+  "milestone": "Milestone 3 — CLI & Bilingual MVP UI (Stage 1 Complete)",
   "date": "2026-12-28",
-  "git_tag": "v0.1.0-m2",
-  "tests_summary": "177 / 177 automated tests (PASS) • ruff: 0 errors",
+  "git_tag": "v0.1.0-m3",
+  "tests_summary": "201 / 201 automated tests (PASS) • ruff: 0 errors",
   "test_history": [
     {
       "task": "1. Foundation & safe I/O",
@@ -56,14 +56,28 @@
       "summary": "15/15 passed (0.75s) — vector bake, OCG strip, raster flatten, post-check OK."
     },
     {
-      "task": "Full suite (Tasks 1–8)",
-      "commit": "a9faa9e",
+      "task": "9a. CLI toolkit (pedro-cli)",
+      "commit": "cd42404",
       "date": "2026-12-28",
       "result": "PASS",
-      "summary": "177/177 passed (6.95s) — ruff clean on main after both M2 merges."
+      "summary": "20/20 passed (1.02s) — all 11 subcommands, --json output, error exit codes."
     },
     {
-      "task": "9–16. Upcoming tasks",
+      "task": "9b. Bilingual MVP UI (pedro-editor)",
+      "commit": "6fcee01",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "4/4 passed (0.23s) — i18n PL/EN parity, live switch, 7 tabs, QThreadPool worker."
+    },
+    {
+      "task": "Full Stage 1 suite (Tasks 1–9)",
+      "commit": "1cdd5af",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "201/201 passed (7.37s) — ruff clean on main after M3 merge."
+    },
+    {
+      "task": "10–16. Upcoming tasks (Stages 2–3)",
       "commit": "—",
       "date": "—",
       "result": "UNTESTED",
@@ -154,8 +168,11 @@
         {
           "id": 9,
           "title": "CLI interface & minimal desktop MVP (PySide6, EN/PL)",
-          "status": "not_started",
-          "subtasks": []
+          "status": "done",
+          "subtasks": [
+            "Implemented thin argparse CLI (pedro-cli) covering all 11 core operations with global --json output and clean exit codes (20 tests).",
+            "Built PySide6 desktop MVP (pedro-editor) with 7 tabs, live PL/EN language switcher, non-blocking QThreadPool worker, and report panel (4 tests)."
+          ]
         }
       ]
     },
