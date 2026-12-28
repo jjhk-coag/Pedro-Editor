@@ -11,6 +11,7 @@ from pathlib import Path
 from pedro_editor.core import (
     VALID_ROTATION_ANGLES,
     BlankDetectionConfig,
+    BookmarkEntry,
     CompressionConfig,
     CompressionPreset,
     FlattenConfig,
@@ -18,11 +19,20 @@ from pedro_editor.core import (
     ImagesToPdfConfig,
     InvalidInputError,
     OperationResult,
+    OperationStatus,
     OutputImageFormat,
+    PageNumberConfig,
+    PageNumberPosition,
     PdfToImagesConfig,
     PedroError,
+    RedactionBox,
+    RedactionConfig,
     SplitConfig,
     SplitMode,
+    WatermarkConfig,
+    apply_page_numbers,
+    apply_redactions,
+    apply_watermark,
     compress_pdf,
     delete_pages,
     extract_pages,
@@ -30,11 +40,42 @@ from pedro_editor.core import (
     images_to_pdf,
     merge_pdfs,
     pdf_to_images,
+    read_bookmarks,
     remove_blank_pages,
     reorder_pages,
     rotate_pages,
     split_pdf,
+    write_bookmarks,
 )
+
+
+def _parse_redact_box(spec: str, overlay_text: str | None) -> RedactionBox:
+    """Parse ``'page:x,y,w,h'`` into a :class:`RedactionBox`."""
+    try:
+        page_str, coords_str = spec.split(":", 1)
+        page_num = int(page_str.strip())
+        x, y, w, h = (float(c.strip()) for c in coords_str.split(","))
+    except Exception as exc:
+        raise InvalidInputError(
+            f"Invalid --box specification {spec!r}. Expected 'page:x,y,w,h'."
+        ) from exc
+    return RedactionBox(
+        page_number=page_num, x=x, y=y, width=w, height=h, overlay_text=overlay_text
+    )
+
+
+def _parse_bookmark(spec: str) -> BookmarkEntry:
+    """Parse ``'level:title:page'`` into a :class:`BookmarkEntry`."""
+    try:
+        level_str, rest = spec.split(":", 1)
+        title, page_str = rest.rsplit(":", 1)
+        level = int(level_str.strip())
+        page_num = int(page_str.strip())
+    except Exception as exc:
+        raise InvalidInputError(
+            f"Invalid --set bookmark {spec!r}. Expected 'level:title:page'."
+        ) from exc
+    return BookmarkEntry(level=level, title=title, page_number=page_num)
 
 
 def _parse_order(spec: str) -> list[int]:
@@ -202,6 +243,64 @@ def _dispatch(args: argparse.Namespace) -> OperationResult:
             password=args.password,
         )
         return flatten_pdf(Path(args.input), Path(args.output), config)
+
+    if cmd == "redact":
+        boxes = [_parse_redact_box(b, args.text) for b in args.box]
+        cfg = RedactionConfig(allow_overwrite=args.overwrite, password=args.password)
+        return apply_redactions(Path(args.input), Path(args.output), boxes, cfg)
+
+    if cmd == "watermark":
+        cfg = WatermarkConfig(
+            text=args.text,
+            image_path=Path(args.image) if args.image else None,
+            opacity=args.opacity,
+            rotation=args.rotation,
+            font_size=args.font_size,
+            tiled=args.tiled,
+            pages=args.pages,
+            allow_overwrite=args.overwrite,
+            password=args.password,
+        )
+        return apply_watermark(Path(args.input), Path(args.output), cfg)
+
+    if cmd == "page-numbers":
+        cfg = PageNumberConfig(
+            template=args.template,
+            position=PageNumberPosition(args.position),
+            start_number=args.start,
+            font_size=args.font_size,
+            pages=args.pages,
+            allow_overwrite=args.overwrite,
+            password=args.password,
+        )
+        return apply_page_numbers(Path(args.input), Path(args.output), cfg)
+
+    if cmd == "bookmarks":
+        src = Path(args.input)
+        if not args.set_entries:
+            entries = read_bookmarks(src, password=args.password)
+            return OperationResult(
+                operation="read_bookmarks",
+                input_paths=(src.resolve(),),
+                output_paths=(),
+                status=OperationStatus.SUCCESS,
+                metrics={
+                    "count": len(entries),
+                    "bookmarks": "; ".join(
+                        f"{e.level}:{e.title}:{e.page_number}" for e in entries
+                    ),
+                },
+            )
+        if not args.output:
+            raise InvalidInputError("Output PDF path is required when using --set bookmarks.")
+        entries = [_parse_bookmark(s) for s in args.set_entries]
+        return write_bookmarks(
+            src,
+            Path(args.output),
+            entries,
+            allow_overwrite=args.overwrite,
+            password=args.password,
+        )
 
     raise InvalidInputError(f"Unknown command: {cmd!r}")
 
@@ -393,6 +492,66 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_flatten.add_argument("--overwrite", action="store_true", help="Allow overwriting output.")
     p_flatten.add_argument("--password", default=None, help="Password for encrypted PDF.")
+
+    # 12. redact
+    p_redact = subparsers.add_parser("redact", help="Permanently redact PDF regions.")
+    p_redact.add_argument("input", help="Input PDF path.")
+    p_redact.add_argument("output", help="Output PDF path.")
+    p_redact.add_argument(
+        "--box",
+        action="append",
+        required=True,
+        help="Redaction region formatted as 'page:x,y,w,h' (repeatable).",
+    )
+    p_redact.add_argument("--text", default=None, help="Optional replacement overlay text.")
+    p_redact.add_argument("--overwrite", action="store_true", help="Allow overwriting output.")
+    p_redact.add_argument("--password", default=None, help="Password for encrypted PDF.")
+
+    # 13. watermark
+    p_wm = subparsers.add_parser("watermark", help="Apply a text or image watermark.")
+    p_wm.add_argument("input", help="Input PDF path.")
+    p_wm.add_argument("output", help="Output PDF path.")
+    wm_group = p_wm.add_mutually_exclusive_group(required=True)
+    wm_group.add_argument("--text", default=None, help="Watermark text.")
+    wm_group.add_argument("--image", default=None, help="Watermark image path.")
+    p_wm.add_argument("--opacity", type=float, default=0.25, help="Opacity 0.05..1.0.")
+    p_wm.add_argument("--rotation", type=float, default=45.0, help="Rotation degrees -180..180.")
+    p_wm.add_argument("--font-size", type=float, default=48.0, help="Font size in points.")
+    p_wm.add_argument("--tiled", action="store_true", help="Tile watermark across page.")
+    p_wm.add_argument("--pages", default=None, help="1-based page range spec.")
+    p_wm.add_argument("--overwrite", action="store_true", help="Allow overwriting output.")
+    p_wm.add_argument("--password", default=None, help="Password for encrypted PDF.")
+
+    # 14. page-numbers
+    p_num = subparsers.add_parser("page-numbers", help="Stamp page numbers on PDF pages.")
+    p_num.add_argument("input", help="Input PDF path.")
+    p_num.add_argument("output", help="Output PDF path.")
+    p_num.add_argument("--template", default="Page {n} / {total}", help="Number format template.")
+    p_num.add_argument(
+        "--position",
+        choices=[p.value for p in PageNumberPosition],
+        default=PageNumberPosition.BOTTOM_CENTER.value,
+        help="Placement anchor on page.",
+    )
+    p_num.add_argument("--start", type=int, default=1, help="Starting page number.")
+    p_num.add_argument("--font-size", type=float, default=10.0, help="Font size in points.")
+    p_num.add_argument("--pages", default=None, help="1-based page range spec.")
+    p_num.add_argument("--overwrite", action="store_true", help="Allow overwriting output.")
+    p_num.add_argument("--password", default=None, help="Password for encrypted PDF.")
+
+    # 15. bookmarks
+    p_bm = subparsers.add_parser("bookmarks", help="List or replace PDF bookmarks (TOC).")
+    p_bm.add_argument("input", help="Input PDF path.")
+    p_bm.add_argument("output", nargs="?", default=None, help="Output PDF path (with --set).")
+    p_bm.add_argument(
+        "--set",
+        dest="set_entries",
+        action="append",
+        default=[],
+        help="Bookmark entry formatted as 'level:title:page' (repeatable).",
+    )
+    p_bm.add_argument("--overwrite", action="store_true", help="Allow overwriting output.")
+    p_bm.add_argument("--password", default=None, help="Password for encrypted PDF.")
 
     return parser
 
