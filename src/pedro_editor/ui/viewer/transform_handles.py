@@ -28,14 +28,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pedro_editor.core.measure import MeasurementKind, MeasurementSpec, evaluate_measurement
+from pedro_editor.core.measure import (
+    MeasurementKind,
+    MeasurementSpec,
+    Point2D,
+    evaluate_measurement,
+)
 from pedro_editor.core.stamps import StampSpec, render_stamp_image
 
 STAMP_PREVIEW_DPI = 144
-_HANDLE_HALF = 4.5
-_HANDLE_HIT_HALF = 7.0
-_ROTATE_OFFSET = 24.0
-_ROTATE_RADIUS = 5.5
+_HANDLE_HALF = 5.0
+_HANDLE_HIT_HALF = 9.0
+_ROTATE_OFFSET = 26.0
+_ROTATE_RADIUS = 6.0
+_ROTATE_HIT_RADIUS = 11.0
 _MIN_STAMP_W = 16.0
 _MIN_STAMP_H = 12.0
 
@@ -179,6 +185,29 @@ def _rotate_vec(vx: float, vy: float, angle_deg: float) -> tuple[float, float]:
     return (vx * cos_a - vy * sin_a, vx * sin_a + vy * cos_a)
 
 
+def translate_points(
+    points: tuple[Point2D, ...],
+    dx: float,
+    dy: float,
+) -> tuple[Point2D, ...]:
+    """Translate all ``points`` by ``(dx, dy)`` in PDF point coordinates."""
+    return tuple(Point2D(p.x + dx, p.y + dy) for p in points)
+
+
+def rotate_points_around_center(
+    points: tuple[Point2D, ...],
+    center_x: float,
+    center_y: float,
+    angle_deg: float,
+) -> tuple[Point2D, ...]:
+    """Rotate all ``points`` clockwise by ``angle_deg`` around ``(center_x, center_y)``."""
+    rotated: list[Point2D] = []
+    for pt in points:
+        rx, ry = _rotate_vec(pt.x - center_x, pt.y - center_y, angle_deg)
+        rotated.append(Point2D(center_x + rx, center_y + ry))
+    return tuple(rotated)
+
+
 def _pil_rgba_to_qpixmap(img: Image.Image) -> QPixmap:
     """Convert a Pillow image safely into an owned ``QPixmap``."""
     rgba = img.convert("RGBA")
@@ -227,6 +256,7 @@ class TransformableStampItem(QGraphicsObject):
         self._spec = spec
         self._width = float(spec.placement.width)
         self._height = float(spec.placement.height)
+        self._view_zoom: float = 1.0
         self._appearance_key = _stamp_appearance_key(spec)
         self._pixmap = self._render_base_pixmap(spec)
 
@@ -287,8 +317,21 @@ class TransformableStampItem(QGraphicsObject):
         self.setRotation(rotation)
         self.update()
 
+    def set_view_zoom(self, zoom: float) -> None:
+        """Update the current view zoom so handles maintain consistent screen-pixel size."""
+        clamped = max(0.1, float(zoom))
+        if abs(clamped - self._view_zoom) < 1e-6:
+            return
+        self.prepareGeometryChange()
+        self._view_zoom = clamped
+        self.update()
+
+    def _inv_zoom(self) -> float:
+        return 1.0 / self._view_zoom
+
     def _handle_center(self, role: HandleRole) -> QPointF:
         w, h = self._width, self._height
+        rot_offset = _ROTATE_OFFSET * self._inv_zoom()
         if role is HandleRole.NW:
             return QPointF(0.0, 0.0)
         if role is HandleRole.N:
@@ -305,21 +348,22 @@ class TransformableStampItem(QGraphicsObject):
             return QPointF(0.0, h)
         if role is HandleRole.W:
             return QPointF(0.0, h / 2.0)
-        return QPointF(w / 2.0, -_ROTATE_OFFSET)
+        return QPointF(w / 2.0, -rot_offset)
 
     def _hit_test_handle(self, local_pos: QPointF) -> HandleRole | None:
         if not self.isSelected():
             return None
+        inv = self._inv_zoom()
+        rot_hit = _ROTATE_HIT_RADIUS * inv
+        handle_hit = _HANDLE_HIT_HALF * inv
         rot_center = self._handle_center(HandleRole.ROTATE)
-        if math.hypot(local_pos.x() - rot_center.x(), local_pos.y() - rot_center.y()) <= (
-            _ROTATE_RADIUS + 4.0
-        ):
+        if math.hypot(local_pos.x() - rot_center.x(), local_pos.y() - rot_center.y()) <= rot_hit:
             return HandleRole.ROTATE
         for role in _RESIZE_ROLES:
             hc = self._handle_center(role)
             if (
-                abs(local_pos.x() - hc.x()) <= _HANDLE_HIT_HALF
-                and abs(local_pos.y() - hc.y()) <= _HANDLE_HIT_HALF
+                abs(local_pos.x() - hc.x()) <= handle_hit
+                and abs(local_pos.y() - hc.y()) <= handle_hit
             ):
                 return role
         return None
@@ -340,15 +384,33 @@ class TransformableStampItem(QGraphicsObject):
         )
 
     def boundingRect(self) -> QRectF:  # noqa: N802
-        """Return item bounds padded to include selection handles and rotate stem."""
-        pad_side = _HANDLE_HIT_HALF + 6.0
-        pad_top = _ROTATE_OFFSET + _ROTATE_RADIUS + 8.0
+        """Return item bounds padded to include zoom-compensated handles and rotate stem."""
+        inv = self._inv_zoom()
+        pad_side = (_HANDLE_HIT_HALF + 6.0) * inv
+        pad_top = (_ROTATE_OFFSET + _ROTATE_HIT_RADIUS + 8.0) * inv
         return QRectF(
             -pad_side,
             -pad_top,
             self._width + pad_side * 2.0,
             self._height + pad_top + pad_side,
         )
+
+    def shape(self) -> QPainterPath:  # noqa: N802
+        """Return stamp body path plus handles only while selected."""
+        path = QPainterPath()
+        path.addRect(QRectF(0.0, 0.0, self._width, self._height))
+        if self.isSelected():
+            inv = self._inv_zoom()
+            hit_half = _HANDLE_HIT_HALF * inv
+            for role in _RESIZE_ROLES:
+                hc = self._handle_center(role)
+                path.addRect(
+                    QRectF(hc.x() - hit_half, hc.y() - hit_half, hit_half * 2.0, hit_half * 2.0)
+                )
+            rot_pt = self._handle_center(HandleRole.ROTATE)
+            rot_hit = _ROTATE_HIT_RADIUS * inv
+            path.addEllipse(rot_pt, rot_hit, rot_hit)
+        return path
 
     def paint(  # noqa: N802
         self,
@@ -363,6 +425,10 @@ class TransformableStampItem(QGraphicsObject):
             painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
 
         if self.isSelected():
+            inv = self._inv_zoom()
+            handle_half = _HANDLE_HALF * inv
+            rotate_radius = _ROTATE_RADIUS * inv
+
             border_pen = QPen(QColor(25, 118, 210), 1.4, Qt.PenStyle.DashLine)
             border_pen.setCosmetic(True)
             painter.setPen(border_pen)
@@ -385,15 +451,15 @@ class TransformableStampItem(QGraphicsObject):
             for role in _RESIZE_ROLES:
                 hc = self._handle_center(role)
                 rect = QRectF(
-                    hc.x() - _HANDLE_HALF,
-                    hc.y() - _HANDLE_HALF,
-                    _HANDLE_HALF * 2.0,
-                    _HANDLE_HALF * 2.0,
+                    hc.x() - handle_half,
+                    hc.y() - handle_half,
+                    handle_half * 2.0,
+                    handle_half * 2.0,
                 )
                 painter.drawRect(rect)
 
             painter.setBrush(QBrush(QColor(25, 118, 210)))
-            painter.drawEllipse(rot_pt, _ROTATE_RADIUS, _ROTATE_RADIUS)
+            painter.drawEllipse(rot_pt, rotate_radius, rotate_radius)
 
     def hoverMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
         """Update cursor shape based on hovered handle."""
@@ -418,9 +484,8 @@ class TransformableStampItem(QGraphicsObject):
         self._initial_w = self._width
         self._initial_h = self._height
         self._initial_rotation = float(self.rotation())
-        self._initial_center_scene = QPointF(
-            self._initial_pos.x() + self._initial_w / 2.0,
-            self._initial_pos.y() + self._initial_h / 2.0,
+        self._initial_center_scene = self.mapToScene(
+            QPointF(self._width / 2.0, self._height / 2.0)
         )
         self._spec_dirty_during_drag = False
 
@@ -430,9 +495,17 @@ class TransformableStampItem(QGraphicsObject):
             event.accept()
             return
 
+        if not self.isSelected():
+            mods = event.modifiers()
+            multi_mod = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+            if not (mods & multi_mod):
+                scene = self.scene()
+                if scene is not None:
+                    scene.clearSelection()
+            self.setSelected(True)
+
         self._active_handle = None
         self._dragging_body = True
-        self.setSelected(True)
         event.accept()
 
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
@@ -530,9 +603,10 @@ class TransformableStampItem(QGraphicsObject):
 
 
 class SelectableMeasurementItem(QGraphicsObject):
-    """Selectable measurement overlay item with generous hit-testing and double-click edit."""
+    """Selectable, movable, vertex-resizable, and rotatable measurement overlay item."""
 
     edit_requested = Signal(str, int)
+    spec_changed = Signal(int, object)
 
     def __init__(
         self,
@@ -543,15 +617,27 @@ class SelectableMeasurementItem(QGraphicsObject):
         super().__init__(parent)
         self._uid = uid
         self._spec = spec
+        self._view_zoom: float = 1.0
         self._label_text = ""
         self._label_rect = QRectF()
         self._geometry_path = QPainterPath()
+        self._geom_rect = QRectF()
         self._bounds = QRectF()
         self._font = QFont()
         self._font.setPointSize(9)
         self._font.setBold(True)
 
+        self._active_vertex: int | None = None
+        self._rotating: bool = False
+        self._dragging_body: bool = False
+        self._drag_start_scene = QPointF()
+        self._initial_points: tuple[Point2D, ...] = spec.points
+        self._initial_center = QPointF()
+        self._initial_rot_angle = 0.0
+        self._spec_dirty_during_drag = False
+
         self.setFlag(QGraphicsObject.GraphicsItemFlag.ItemIsSelectable, True)
+        self.setAcceptHoverEvents(True)
         self.setZValue(15.0)
         self.setData(0, ("measurement", uid))
         self._rebuild_geometry()
@@ -565,6 +651,37 @@ class SelectableMeasurementItem(QGraphicsObject):
     def spec(self) -> MeasurementSpec:
         """Current measurement specification."""
         return self._spec
+
+    def set_view_zoom(self, zoom: float) -> None:
+        """Update view zoom so vertex/rotate handles stay visually consistent on screen."""
+        clamped = max(0.1, float(zoom))
+        if abs(clamped - self._view_zoom) < 1e-6:
+            return
+        self._view_zoom = clamped
+        self._rebuild_geometry()
+
+    def _inv_zoom(self) -> float:
+        return 1.0 / self._view_zoom
+
+    def _rotate_handle_pos(self) -> QPointF:
+        inv = self._inv_zoom()
+        return QPointF(
+            self._geom_rect.center().x(),
+            self._geom_rect.top() - _ROTATE_OFFSET * inv,
+        )
+
+    def _hit_test_handle(self, pos: QPointF) -> tuple[str, int] | None:
+        if not self.isSelected():
+            return None
+        inv = self._inv_zoom()
+        rot_pt = self._rotate_handle_pos()
+        if math.hypot(pos.x() - rot_pt.x(), pos.y() - rot_pt.y()) <= _ROTATE_HIT_RADIUS * inv:
+            return ("rotate", -1)
+        hit_half = _HANDLE_HIT_HALF * inv
+        for idx, pt in enumerate(self._spec.points):
+            if abs(pos.x() - pt.x) <= hit_half and abs(pos.y() - pt.y) <= hit_half:
+                return ("vertex", idx)
+        return None
 
     def _anchor_point(self) -> QPointF:
         pts = self._spec.points
@@ -581,6 +698,7 @@ class SelectableMeasurementItem(QGraphicsObject):
         self.prepareGeometryChange()
         spec = self._spec
         pts = spec.points
+        inv = self._inv_zoom()
 
         path = QPainterPath(QPointF(pts[0].x, pts[0].y))
         for pt in pts[1:]:
@@ -588,6 +706,7 @@ class SelectableMeasurementItem(QGraphicsObject):
         if spec.kind is MeasurementKind.AREA:
             path.closeSubpath()
         self._geometry_path = path
+        self._geom_rect = path.boundingRect()
 
         value = evaluate_measurement(spec)
         self._label_text = (
@@ -606,9 +725,10 @@ class SelectableMeasurementItem(QGraphicsObject):
             th + pad_y * 2.0,
         )
 
-        bounds = path.boundingRect().united(self._label_rect)
-        pad = max(8.0, spec.line_width + 6.0)
-        self._bounds = bounds.adjusted(-pad, -pad, pad, pad)
+        bounds = self._geom_rect.united(self._label_rect)
+        pad_side = max(8.0, spec.line_width + 6.0, (_HANDLE_HIT_HALF + 6.0) * inv)
+        pad_top = max(pad_side, (_ROTATE_OFFSET + _ROTATE_HIT_RADIUS + 8.0) * inv)
+        self._bounds = bounds.adjusted(-pad_side, -pad_top, pad_side, pad_side)
         self.update()
 
     def update_spec(self, new_spec: MeasurementSpec) -> None:
@@ -617,19 +737,29 @@ class SelectableMeasurementItem(QGraphicsObject):
         self._rebuild_geometry()
 
     def boundingRect(self) -> QRectF:  # noqa: N802
-        """Return bounds covering the measurement geometry, vertex markers, and label."""
+        """Return bounds covering the measurement geometry, vertex markers, handles, and label."""
         return self._bounds
 
     def shape(self) -> QPainterPath:  # noqa: N802
-        """Return a widened stroke path plus label rect for effortless clicking."""
+        """Return a widened stroke path plus label rect and active handles while selected."""
+        inv = self._inv_zoom()
         stroker = QPainterPathStroker()
-        stroker.setWidth(max(10.0, self._spec.line_width + 8.0))
+        stroker.setWidth(max(10.0 * inv, self._spec.line_width + 8.0 * inv))
         stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
         stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         hit = stroker.createStroke(self._geometry_path)
         hit.addRect(self._label_rect)
         if self._spec.kind is MeasurementKind.AREA:
             hit.addPath(self._geometry_path)
+        if self.isSelected():
+            hit_half = _HANDLE_HIT_HALF * inv
+            for pt in self._spec.points:
+                hit.addRect(
+                    QRectF(pt.x - hit_half, pt.y - hit_half, hit_half * 2.0, hit_half * 2.0)
+                )
+            rot_pt = self._rotate_handle_pos()
+            rot_hit = _ROTATE_HIT_RADIUS * inv
+            hit.addEllipse(rot_pt, rot_hit, rot_hit)
         return hit
 
     def paint(  # noqa: N802
@@ -638,12 +768,13 @@ class SelectableMeasurementItem(QGraphicsObject):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        """Paint geometry, vertex dots, and label callout with selection highlight."""
+        """Paint geometry, vertex markers, label callout, and selection transform handles."""
         _ = (option, widget)
         spec = self._spec
         r, g, b = (round(c * 255) for c in spec.color)
         stroke_color = QColor(r, g, b)
         selected = self.isSelected()
+        inv = self._inv_zoom()
 
         if selected:
             glow_pen = QPen(QColor(25, 118, 210, 140), spec.line_width + 4.0)
@@ -666,14 +797,39 @@ class SelectableMeasurementItem(QGraphicsObject):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(self._geometry_path)
 
-        # Vertex markers
-        marker_pen = QPen(QColor(255, 255, 255), 1.0)
-        marker_pen.setCosmetic(True)
-        painter.setPen(marker_pen)
-        painter.setBrush(QBrush(stroke_color))
-        radius = 3.8 if selected else 3.0
-        for pt in spec.points:
-            painter.drawEllipse(QPointF(pt.x, pt.y), radius, radius)
+        if selected:
+            box_pen = QPen(QColor(25, 118, 210), 1.2, Qt.PenStyle.DashLine)
+            box_pen.setCosmetic(True)
+            painter.setPen(box_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(self._geom_rect)
+
+            top_mid = QPointF(self._geom_rect.center().x(), self._geom_rect.top())
+            rot_pt = self._rotate_handle_pos()
+            stem_pen = QPen(QColor(25, 118, 210), 1.2)
+            stem_pen.setCosmetic(True)
+            painter.setPen(stem_pen)
+            painter.drawLine(top_mid, rot_pt)
+
+            painter.setBrush(QBrush(QColor(25, 118, 210)))
+            rot_r = _ROTATE_RADIUS * inv
+            painter.drawEllipse(rot_pt, rot_r, rot_r)
+
+            handle_pen = QPen(QColor(25, 118, 210), 1.2)
+            handle_pen.setCosmetic(True)
+            painter.setPen(handle_pen)
+            painter.setBrush(QBrush(QColor(255, 255, 255)))
+            h_half = _HANDLE_HALF * inv
+            for pt in spec.points:
+                painter.drawRect(QRectF(pt.x - h_half, pt.y - h_half, h_half * 2.0, h_half * 2.0))
+        else:
+            marker_pen = QPen(QColor(255, 255, 255), 1.0)
+            marker_pen.setCosmetic(True)
+            painter.setPen(marker_pen)
+            painter.setBrush(QBrush(stroke_color))
+            radius = 3.0 * inv
+            for pt in spec.points:
+                painter.drawEllipse(QPointF(pt.x, pt.y), radius, radius)
 
         # Label callout
         bg_pen = QPen(QColor(25, 118, 210) if selected else stroke_color, 1.6 if selected else 1.0)
@@ -685,6 +841,119 @@ class SelectableMeasurementItem(QGraphicsObject):
         painter.setFont(self._font)
         painter.setPen(QPen(stroke_color))
         painter.drawText(self._label_rect, Qt.AlignmentFlag.AlignCenter, self._label_text)
+
+    def hoverMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
+        """Update cursor shape based on hovered vertex/rotate handle."""
+        hit = self._hit_test_handle(event.pos())
+        if hit is not None:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        elif self.isSelected():
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+        else:
+            self.unsetCursor()
+        super().hoverMoveEvent(event)
+
+    def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
+        """Begin vertex drag, rotation, or body translation."""
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        hit = self._hit_test_handle(event.pos())
+        self._drag_start_scene = event.scenePos()
+        self._initial_points = self._spec.points
+        self._initial_center = self._geom_rect.center()
+        self._initial_rot_angle = math.degrees(
+            math.atan2(
+                event.scenePos().y() - self._initial_center.y(),
+                event.scenePos().x() - self._initial_center.x(),
+            )
+        )
+        self._spec_dirty_during_drag = False
+
+        if hit is not None:
+            kind, idx = hit
+            if kind == "rotate":
+                self._rotating = True
+                self._active_vertex = None
+                self._dragging_body = False
+            else:
+                self._active_vertex = idx
+                self._rotating = False
+                self._dragging_body = False
+            event.accept()
+            return
+
+        if not self.isSelected():
+            mods = event.modifiers()
+            multi_mod = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+            if not (mods & multi_mod):
+                scene = self.scene()
+                if scene is not None:
+                    scene.clearSelection()
+            self.setSelected(True)
+
+        self._active_vertex = None
+        self._rotating = False
+        self._dragging_body = True
+        event.accept()
+
+    def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
+        """Apply live vertex resize, rotation, or body move."""
+        if self._active_vertex is None and not self._rotating and not self._dragging_body:
+            super().mouseMoveEvent(event)
+            return
+
+        scene_pos = event.scenePos()
+        shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+
+        if self._active_vertex is not None:
+            pts = list(self._initial_points)
+            pts[self._active_vertex] = Point2D(float(scene_pos.x()), float(scene_pos.y()))
+            self._spec = replace(self._spec, points=tuple(pts))
+            self._rebuild_geometry()
+            self._spec_dirty_during_drag = True
+            event.accept()
+            return
+
+        if self._rotating:
+            cx = float(self._initial_center.x())
+            cy = float(self._initial_center.y())
+            cur_angle = math.degrees(math.atan2(scene_pos.y() - cy, scene_pos.x() - cx))
+            delta_angle = snap_rotation_angle(
+                cur_angle - self._initial_rot_angle,
+                shift_held=shift_held,
+                step_deg=30.0,
+            )
+            rotated = rotate_points_around_center(self._initial_points, cx, cy, delta_angle)
+            self._spec = replace(self._spec, points=rotated)
+            self._rebuild_geometry()
+            self._spec_dirty_during_drag = True
+            event.accept()
+            return
+
+        delta = scene_pos - self._drag_start_scene
+        moved = translate_points(self._initial_points, float(delta.x()), float(delta.y()))
+        self._spec = replace(self._spec, points=moved)
+        self._rebuild_geometry()
+        self._spec_dirty_during_drag = True
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
+        """Finalize drag interaction and emit ``spec_changed`` if modified."""
+        was_active = (
+            self._active_vertex is not None or self._rotating or self._dragging_body
+        )
+        self._active_vertex = None
+        self._rotating = False
+        self._dragging_body = False
+        if was_active:
+            if self._spec_dirty_during_drag:
+                self._spec_dirty_during_drag = False
+                self.spec_changed.emit(self._uid, self._spec)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
         """Emit ``edit_requested`` so the viewer can open the measurement editor dialog."""

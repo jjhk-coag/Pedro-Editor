@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDockWidget,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -23,11 +25,11 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMainWindow,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
-    QSplitter,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -92,6 +94,7 @@ class PdfViewerTab(QWidget):
 
         self._editing_target: tuple[str, int] | None = None
         self._syncing_controls: bool = False
+        self._syncing_docks: bool = False
 
         self.setAcceptDrops(True)
         self._build_ui()
@@ -195,24 +198,52 @@ class PdfViewerTab(QWidget):
         tool_bar.addWidget(self._doc_info_label)
         root.addLayout(tool_bar)
 
-        # PDF-XChange 3-pane horizontal splitter: Thumbnails | Properties (hidden) | Canvas
-        self._splitter = QSplitter(Qt.Orientation.Horizontal)
-        self._thumbnails = ThumbnailSidebar(self._lang)
-        self._properties_panel = self._build_properties_panel()
-        self._properties_panel.setVisible(False)
-        self._canvas = PdfCanvasView()
+        # Embedded QMainWindow for freely movable, floatable, and dockable tool panels
+        self._workspace = QMainWindow(self)
+        self._workspace.setWindowFlags(Qt.WindowType.Widget)
+        self._workspace.setDockNestingEnabled(True)
 
-        self._splitter.addWidget(self._thumbnails)
-        self._splitter.addWidget(self._properties_panel)
-        self._splitter.addWidget(self._canvas)
-        self._splitter.setCollapsible(0, True)
-        self._splitter.setCollapsible(1, True)
-        self._splitter.setCollapsible(2, False)
-        self._splitter.setStretchFactor(0, 0)
-        self._splitter.setStretchFactor(1, 0)
-        self._splitter.setStretchFactor(2, 1)
-        self._splitter.setSizes([185, 0, 900])
-        root.addWidget(self._splitter, stretch=1)
+        self._canvas = PdfCanvasView()
+        self._workspace.setCentralWidget(self._canvas)
+
+        dock_areas = (
+            Qt.DockWidgetArea.LeftDockWidgetArea
+            | Qt.DockWidgetArea.RightDockWidgetArea
+            | Qt.DockWidgetArea.BottomDockWidgetArea
+            | Qt.DockWidgetArea.TopDockWidgetArea
+        )
+        dock_features = (
+            QDockWidget.DockWidgetFeature.DockWidgetMovable
+            | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+            | QDockWidget.DockWidgetFeature.DockWidgetClosable
+        )
+
+        self._thumbnails = ThumbnailSidebar(self._lang, show_header=False)
+        self._thumbs_dock = QDockWidget(self._workspace)
+        self._thumbs_dock.setObjectName("thumbs_dock")
+        self._thumbs_dock.setAllowedAreas(dock_areas)
+        self._thumbs_dock.setFeatures(dock_features)
+        self._thumbs_dock.setWidget(self._thumbnails)
+
+        self._properties_panel = self._build_properties_panel()
+        self._props_dock = QDockWidget(self._workspace)
+        self._props_dock.setObjectName("props_dock")
+        self._props_dock.setAllowedAreas(dock_areas)
+        self._props_dock.setFeatures(dock_features)
+        self._props_dock.setWidget(self._properties_panel)
+
+        self._workspace.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._thumbs_dock)
+        self._workspace.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._props_dock)
+        self._workspace.splitDockWidget(
+            self._thumbs_dock, self._props_dock, Qt.Orientation.Horizontal
+        )
+        self._workspace.resizeDocks(
+            [self._thumbs_dock, self._props_dock], [185, 290], Qt.Orientation.Horizontal
+        )
+
+        self._props_dock.setVisible(False)
+        self._properties_panel.setVisible(False)
+        root.addWidget(self._workspace, stretch=1)
 
     def _build_properties_panel(self) -> QWidget:
         panel = QWidget()
@@ -221,8 +252,10 @@ class PdfViewerTab(QWidget):
         panel_layout.setContentsMargins(0, 0, 0, 0)
         panel_layout.setSpacing(4)
 
-        # Header row with context title + close button
-        header = QHBoxLayout()
+        # Inner header kept hidden (QDockWidget provides the draggable title bar)
+        # while _props_close_btn remains wired for programmatic/test close actions.
+        self._props_header = QWidget()
+        header = QHBoxLayout(self._props_header)
         header.setContentsMargins(6, 4, 4, 0)
         header.setSpacing(4)
         self._props_title_label = QLabel()
@@ -236,7 +269,8 @@ class PdfViewerTab(QWidget):
         self._props_close_btn.setAutoRaise(True)
         self._props_close_btn.setFixedSize(22, 22)
         header.addWidget(self._props_close_btn)
-        panel_layout.addLayout(header)
+        self._props_header.setVisible(False)
+        panel_layout.addWidget(self._props_header)
 
         # Context banner when editing an existing overlay
         self._edit_banner = QFrame()
@@ -428,6 +462,9 @@ class PdfViewerTab(QWidget):
 
         self._toggle_thumbs_btn.toggled.connect(self.set_thumbnails_visible)
         self._toggle_props_btn.toggled.connect(self.set_properties_visible)
+        self._thumbs_dock.toggleViewAction().toggled.connect(self._on_thumbs_dock_toggled)
+        self._props_dock.toggleViewAction().toggled.connect(self._on_props_dock_toggled)
+        self._thumbs_dock.dockLocationChanged.connect(self._on_thumbs_dock_location_changed)
         self._thumbnails.close_requested.connect(lambda: self.set_thumbnails_visible(False))
         self._props_close_btn.clicked.connect(lambda: self.set_properties_visible(False))
         self._done_edit_btn.clicked.connect(self._exit_edit_mode)
@@ -472,6 +509,7 @@ class PdfViewerTab(QWidget):
         # Canvas signals
         self._canvas.calibration_segment_picked.connect(self._on_calibration_segment_picked)
         self._canvas.measurement_created.connect(self.add_measurement)
+        self._canvas.measurement_changed.connect(self._on_canvas_measurement_changed)
         self._canvas.stamp_place_requested.connect(self._on_stamp_place_requested)
         self._canvas.stamp_changed.connect(self._on_canvas_stamp_changed)
         self._canvas.element_edit_requested.connect(self.edit_element)
@@ -509,6 +547,7 @@ class PdfViewerTab(QWidget):
             btn.setText(self._t(mode_keys[mode]))
 
         self._thumbnails.retranslate_ui(self._lang)
+        self._thumbs_dock.setWindowTitle(self._t("viewer_pages_title"))
 
         self._scale_group.setTitle(self._t("viewer_scale_group"))
         self._scale_preset_lbl.setText(self._t("viewer_scale_preset"))
@@ -581,6 +620,16 @@ class PdfViewerTab(QWidget):
     # ------------------------------------------------------------------
     # Public API (usable by UI & headless tests)
     # ------------------------------------------------------------------
+
+    @property
+    def thumbs_dock(self) -> QDockWidget:
+        """Movable/floatable dock widget hosting page thumbnails."""
+        return self._thumbs_dock
+
+    @property
+    def props_dock(self) -> QDockWidget:
+        """Movable/floatable dock widget hosting the properties panel."""
+        return self._props_dock
 
     @property
     def session(self) -> DocumentSession:
@@ -658,33 +707,64 @@ class PdfViewerTab(QWidget):
         self._update_edit_mode_ui()
         self._refresh_doc_info()
 
+    def _on_thumbs_dock_location_changed(self, area: Qt.DockWidgetArea) -> None:
+        horizontal = area in (
+            Qt.DockWidgetArea.TopDockWidgetArea,
+            Qt.DockWidgetArea.BottomDockWidgetArea,
+        )
+        self._thumbnails.set_horizontal_mode(horizontal)
+
+    def _on_thumbs_dock_toggled(self, checked: bool) -> None:
+        if self._syncing_docks:
+            return
+        self._syncing_docks = True
+        try:
+            self._thumbnails.setVisible(checked)
+            self._toggle_thumbs_btn.blockSignals(True)
+            self._toggle_thumbs_btn.setChecked(checked)
+            self._toggle_thumbs_btn.blockSignals(False)
+        finally:
+            self._syncing_docks = False
+
+    def _on_props_dock_toggled(self, checked: bool) -> None:
+        if self._syncing_docks:
+            return
+        self._syncing_docks = True
+        try:
+            self._properties_panel.setVisible(checked)
+            self._toggle_props_btn.blockSignals(True)
+            self._toggle_props_btn.setChecked(checked)
+            self._toggle_props_btn.blockSignals(False)
+        finally:
+            self._syncing_docks = False
+
     def set_thumbnails_visible(self, visible: bool) -> None:
-        """Show or hide the left thumbnail sidebar and keep toggle button synced."""
-        self._thumbnails.setVisible(visible)
-        self._toggle_thumbs_btn.blockSignals(True)
-        self._toggle_thumbs_btn.setChecked(visible)
-        self._toggle_thumbs_btn.blockSignals(False)
-        if visible:
-            sizes = self._splitter.sizes()
-            if len(sizes) == 3 and sizes[0] < 120:
-                total = sum(sizes)
-                props_w = sizes[1] if self._properties_panel.isVisible() else 0
-                thumb_w = 185
-                self._splitter.setSizes([thumb_w, props_w, max(200, total - thumb_w - props_w)])
+        """Show or hide the thumbnail dock and keep toggle button synced."""
+        if self._syncing_docks:
+            return
+        self._syncing_docks = True
+        try:
+            self._thumbnails.setVisible(visible)
+            self._thumbs_dock.setVisible(visible)
+            self._toggle_thumbs_btn.blockSignals(True)
+            self._toggle_thumbs_btn.setChecked(visible)
+            self._toggle_thumbs_btn.blockSignals(False)
+        finally:
+            self._syncing_docks = False
 
     def set_properties_visible(self, visible: bool) -> None:
-        """Show or hide the Properties panel and keep toggle button synced."""
-        self._properties_panel.setVisible(visible)
-        self._toggle_props_btn.blockSignals(True)
-        self._toggle_props_btn.setChecked(visible)
-        self._toggle_props_btn.blockSignals(False)
-        if visible:
-            sizes = self._splitter.sizes()
-            if len(sizes) == 3 and sizes[1] < 200:
-                total = sum(sizes)
-                thumb_w = sizes[0] if self._thumbnails.isVisible() else 0
-                props_w = 290
-                self._splitter.setSizes([thumb_w, props_w, max(200, total - thumb_w - props_w)])
+        """Show or hide the Properties dock and keep toggle button synced."""
+        if self._syncing_docks:
+            return
+        self._syncing_docks = True
+        try:
+            self._properties_panel.setVisible(visible)
+            self._props_dock.setVisible(visible)
+            self._toggle_props_btn.blockSignals(True)
+            self._toggle_props_btn.setChecked(visible)
+            self._toggle_props_btn.blockSignals(False)
+        finally:
+            self._syncing_docks = False
 
     def set_mode(self, mode: ViewerMode) -> None:
         """Set the active canvas interaction mode."""
@@ -694,7 +774,8 @@ class PdfViewerTab(QWidget):
             btn.setChecked(True)
 
     def set_calibration(self, calibration: ScaleCalibration) -> None:
-        """Apply ``calibration`` as active scale without overwriting existing measurements."""
+        """Apply ``calibration`` as active document scale without recalculating existing items."""
+        self._session.set_default_calibration(calibration, update_existing=False)
         self._canvas.set_calibration(calibration)
         self._sync_scale_controls(calibration)
         self._refresh_doc_info()
@@ -710,6 +791,13 @@ class PdfViewerTab(QWidget):
         self._canvas.set_calibration(calibration)
         self._sync_scale_controls(calibration)
         self._reload_current_page_overlays()
+        if self._editing_target is not None:
+            kind, uid = self._editing_target
+            self._canvas.select_overlay(kind, uid)
+            if kind == "measurement":
+                meas = self._session.get_measurement(uid)
+                if meas is not None:
+                    self._load_measurement_into_controls(meas.spec)
         self._refresh_overlays_list()
         self._update_save_button_label()
         self._refresh_doc_info()
@@ -994,7 +1082,9 @@ class PdfViewerTab(QWidget):
 
     def _update_edit_mode_ui(self) -> None:
         if self._editing_target is None:
-            self._props_title_label.setText(self._t("viewer_props_title"))
+            title = self._t("viewer_props_title")
+            self._props_title_label.setText(title)
+            self._props_dock.setWindowTitle(title)
             self._edit_banner.setVisible(False)
             self._meas_edit_group.setVisible(False)
             self._stamp_group.setVisible(True)
@@ -1005,12 +1095,14 @@ class PdfViewerTab(QWidget):
         if kind == "stamp":
             title = self._t("viewer_props_edit_stamp")
             self._props_title_label.setText(title)
+            self._props_dock.setWindowTitle(title)
             self._edit_banner_lbl.setText(title)
             self._meas_edit_group.setVisible(False)
             self._stamp_group.setVisible(True)
         else:
             title = self._t("viewer_props_edit_measurement")
             self._props_title_label.setText(title)
+            self._props_dock.setWindowTitle(title)
             self._edit_banner_lbl.setText(title)
             self._meas_edit_group.setVisible(True)
             self._stamp_group.setVisible(False)
@@ -1068,11 +1160,11 @@ class PdfViewerTab(QWidget):
             self._meas_label_edit.setText(spec.label_override or "")
             self._meas_width_spin.setValue(float(spec.line_width))
 
-            is_distance = spec.kind is MeasurementKind.DISTANCE
-            self._meas_ref_lbl.setVisible(is_distance)
-            self._meas_ref_spin.setVisible(is_distance)
-            self._meas_apply_scale_btn.setVisible(is_distance)
-            if is_distance:
+            supports_ref = spec.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE)
+            self._meas_ref_lbl.setVisible(supports_ref)
+            self._meas_ref_spin.setVisible(supports_ref)
+            self._meas_apply_scale_btn.setVisible(supports_ref)
+            if supports_ref:
                 val = evaluate_measurement(spec)
                 self._meas_ref_spin.setValue(max(0.001, val.value_in_unit))
                 self._meas_ref_spin.setSuffix(f" {spec.unit.value}")
@@ -1112,11 +1204,12 @@ class PdfViewerTab(QWidget):
         self._start_worker(lambda: self.save_annotated_copy(out_path, flatten=do_flatten))
 
     def _on_scale_preset_changed(self, _index: int) -> None:
+        if self._syncing_controls:
+            return
         data = self._scale_combo.currentData()
         if isinstance(data, (int, float)):
             cal = ScaleCalibration.from_ratio(float(data))
-            self._canvas.set_calibration(cal)
-            self._active_scale_value.setText(cal.label)
+            self.set_default_file_scale(cal, update_existing=True)
 
     def _on_set_default_scale_clicked(self) -> None:
         data = self._scale_combo.currentData()
@@ -1188,13 +1281,25 @@ class PdfViewerTab(QWidget):
             return
         uid = self._editing_target[1]
         entry = self._session.get_measurement(uid)
-        if entry is None or entry.spec.kind is not MeasurementKind.DISTANCE:
+        if entry is None or entry.spec.kind not in (
+            MeasurementKind.DISTANCE,
+            MeasurementKind.POLYLINE,
+        ):
             return
-        p1, p2 = entry.spec.points
         length = float(self._meas_ref_spin.value())
         unit = entry.spec.unit
+        pts = entry.spec.points
         try:
-            cal = ScaleCalibration.from_reference_segment(p1, p2, length, unit)
+            if entry.spec.kind is MeasurementKind.DISTANCE:
+                cal = ScaleCalibration.from_reference_segment(pts[0], pts[1], length, unit)
+            else:
+                total_pts = sum(
+                    math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+                    for i in range(len(pts) - 1)
+                )
+                cal = ScaleCalibration.from_reference_segment(
+                    Point2D(0.0, 0.0), Point2D(total_pts, 0.0), length, unit
+                )
         except Exception as exc:
             self._emit_error(str(exc))
             return
@@ -1285,8 +1390,12 @@ class PdfViewerTab(QWidget):
             self._on_stamp_control_changed()
 
     def _build_stamp_spec(self, pt: Point2D) -> StampSpec | None:
-        kind = self._stamp_kind_combo.currentData()
-        if not isinstance(kind, StampKind):
+        raw_kind = self._stamp_kind_combo.currentData()
+        if isinstance(raw_kind, StampKind):
+            kind = raw_kind
+        elif isinstance(raw_kind, str):
+            kind = StampKind(raw_kind)
+        else:
             return None
 
         width = self._stamp_width_spin.value()
@@ -1348,7 +1457,21 @@ class PdfViewerTab(QWidget):
             self._emit_error(str(exc))
             return
         if spec is not None:
-            self.add_stamp(spec)
+            uid = self.add_stamp(spec)
+            self.set_mode(ViewerMode.SELECT)
+            self._canvas.select_overlay("stamp", uid)
+
+    def _on_canvas_measurement_changed(self, uid: int, updated_spec: object) -> None:
+        if not isinstance(updated_spec, MeasurementSpec):
+            return
+        if self._session.get_measurement(uid) is None:
+            return
+        self._session.update_measurement(uid, updated_spec)
+        if self._editing_target == ("measurement", uid):
+            self._load_measurement_into_controls(updated_spec)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
 
     def _on_canvas_stamp_changed(self, uid: int, updated_spec: object) -> None:
         if not isinstance(updated_spec, StampSpec):
