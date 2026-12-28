@@ -1,10 +1,10 @@
 {
   "project": "Pedro-Editor",
-  "version": "v0.1.0-m1",
-  "milestone": "Milestone 1 — Foundation, Conversion & Compression",
+  "version": "v0.1.0-m2",
+  "milestone": "Milestone 2 — Page Operations & PDF Flattening",
   "date": "2026-12-28",
-  "git_tag": "v0.1.0-m1",
-  "tests_summary": "78 / 78 automated tests (PASS) • ruff: 0 errors",
+  "git_tag": "v0.1.0-m2",
+  "tests_summary": "177 / 177 automated tests (PASS) • ruff: 0 errors",
   "test_history": [
     {
       "task": "1. Foundation & safe I/O",
@@ -28,14 +28,42 @@
       "summary": "29/29 passed (1.00s) — PDF↔IMG, multi-page TIFF, EXIF, registry OK."
     },
     {
-      "task": "Full suite (Tasks 1–3)",
-      "commit": "b8dfe99",
+      "task": "4. Extract/delete & blank detection",
+      "commit": "98c43c8",
       "date": "2026-12-28",
       "result": "PASS",
-      "summary": "78/78 passed (3.74s) — ruff clean; no regressions after M1 docs/script."
+      "summary": "32/32 passed (0.92s) — noisy blank scans removed; annotated page preserved."
     },
     {
-      "task": "4–16. Upcoming tasks",
+      "task": "5. Split & merge PDF",
+      "commit": "a2280a4",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "17/17 passed (0.74s) — single/every-N/ranges, pre-validation, encrypted merge."
+    },
+    {
+      "task": "6–7. Rotate & reorder pages",
+      "commit": "8e86c38",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "35/35 passed (0.87s) — cumulative 90/180/270° rotation & validated permutation."
+    },
+    {
+      "task": "8. PDF flattening",
+      "commit": "eebf260",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "15/15 passed (0.75s) — vector bake, OCG strip, raster flatten, post-check OK."
+    },
+    {
+      "task": "Full suite (Tasks 1–8)",
+      "commit": "a9faa9e",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "177/177 passed (6.95s) — ruff clean on main after both M2 merges."
+    },
+    {
+      "task": "9–16. Upcoming tasks",
       "commit": "—",
       "date": "—",
       "result": "UNTESTED",
@@ -54,7 +82,7 @@
             "Configured Python 3.13, uv, Git (main branch), and AGPL-3.0-or-later license.",
             "Enforced non-destructive processing: blocks overwriting input files and commits outputs atomically (preserving file extension).",
             "Implemented safe PDF loader (handles missing, corrupted, encrypted, and empty PDFs) and validated page-range parser.",
-            "Built synthetic test-fixture factory (scans, comments/forms, A0 vector drawing, multi-page TIFF) with 26 unit tests."
+            "Built synthetic test-fixture factory (scans, comments/forms, A0 vector drawing, multi-page TIFF, noisy blank scan) with 26 unit tests."
           ]
         },
         {
@@ -82,32 +110,46 @@
         {
           "id": 4,
           "title": "Extract, delete & remove pages (+ blank-page detection)",
-          "status": "not_started",
-          "subtasks": []
+          "status": "done",
+          "subtasks": [
+            "Implemented extract_pages and delete_pages with range validation and EmptyPdfError protection against removing all pages.",
+            "Added noise-tolerant detect_blank_pages using cropped grayscale histogram ink ratio (zero numpy dependency) plus annotation guard.",
+            "Implemented remove_blank_pages returning WARNING when no blank pages are found; verified on noisy scanner-shadow fixture (32 tests)."
+          ]
         },
         {
           "id": 5,
           "title": "Split & merge PDF files",
-          "status": "not_started",
-          "subtasks": []
+          "status": "done",
+          "subtasks": [
+            "Implemented split_pdf supporting single_pages, every_n chunks, and explicit ranges with pre-validation of all output paths.",
+            "Implemented merge_pdfs requiring >= 2 files with optional per-file passwords and non-destructive output checks (17 tests)."
+          ]
         },
         {
           "id": 6,
           "title": "Rotate pages (90° / 180° / 270°)",
-          "status": "not_started",
-          "subtasks": []
+          "status": "done",
+          "subtasks": [
+            "Implemented cumulative rotate_pages for all pages or selected ranges, rejecting invalid angles and booleans."
+          ]
         },
         {
           "id": 7,
           "title": "Sort & reorder pages",
-          "status": "not_started",
-          "subtasks": []
+          "status": "done",
+          "subtasks": [
+            "Implemented reorder_pages validating exact 1-based permutations (rejects duplicates, missing, out-of-range, bools); 35 tests with rotation."
+          ]
         },
         {
           "id": 8,
           "title": "PDF flattening (annotations, forms & layers)",
-          "status": "not_started",
-          "subtasks": []
+          "status": "done",
+          "subtasks": [
+            "Implemented vector flattening (doc.bake for annotations/widgets + OCG /OCProperties stripping) and raster flattening at configurable DPI.",
+            "Added post-save verification reopen reporting annotations_after and widgets_after counts (15 tests)."
+          ]
         },
         {
           "id": 9,
