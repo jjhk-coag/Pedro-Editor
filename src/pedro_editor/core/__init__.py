@@ -35,9 +35,31 @@ from pedro_editor.core.io_utils import (
     parse_page_range,
 )
 from pedro_editor.core.models import OperationResult, OperationStatus
+from pedro_editor.core.organize import (
+    VALID_ROTATION_ANGLES,
+    reorder_pages,
+    rotate_pages,
+)
+from pedro_editor.core.pages import (
+    BlankDetectionConfig,
+    BlankPageInfo,
+    delete_pages,
+    detect_blank_pages,
+    extract_pages,
+    remove_blank_pages,
+)
+from pedro_editor.core.split_merge import (
+    SplitConfig,
+    SplitMode,
+    merge_pdfs,
+    split_pdf,
+)
 
 __all__ = [
     "SUPPORTED_IMAGE_EXTENSIONS",
+    "VALID_ROTATION_ANGLES",
+    "BlankDetectionConfig",
+    "BlankPageInfo",
     "CompressionConfig",
     "CompressionPreset",
     "ConverterRegistry",
@@ -54,15 +76,25 @@ __all__ = [
     "PdfNotFoundError",
     "PdfToImagesConfig",
     "PedroError",
+    "SplitConfig",
+    "SplitMode",
     "UnsafeOverwriteError",
     "UnsupportedFormatError",
     "atomic_output_path",
     "compress_pdf",
     "create_default_registry",
+    "delete_pages",
+    "detect_blank_pages",
     "ensure_safe_output_dir",
     "ensure_safe_output_path",
+    "extract_pages",
     "images_to_pdf",
+    "merge_pdfs",
     "open_pdf",
     "parse_page_range",
     "pdf_to_images",
+    "remove_blank_pages",
+    "reorder_pages",
+    "rotate_pages",
+    "split_pdf",
 ]

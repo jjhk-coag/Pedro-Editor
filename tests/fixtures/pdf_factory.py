@@ -26,13 +26,12 @@ def _build_synthetic_drawing(width: int, height: int, *, mode: str = "RGB") -> I
     margin = step
     draw.rectangle([margin, margin, width - margin, height - margin], outline=accent, width=6)
 
+    span_x = max(1, width - 200)
+    span_y = max(1, height - 200)
     for i in range(6):
-        box = [
-            margin * (i + 2) % (width - 200),
-            margin * (i + 3) % (height - 200),
-            (margin * (i + 2) % (width - 200)) + 160,
-            (margin * (i + 3) % (height - 200)) + 120,
-        ]
+        left = (margin * (i + 2)) % span_x
+        top = (margin * (i + 3)) % span_y
+        box = [left, top, left + 160, top + 120]
         fill = (210 - i * 18, 225 - i * 12, 240 - i * 10)
         if mode != "RGB":
             fill = (*fill, 220)
@@ -211,4 +210,56 @@ def create_multipage_tiff(
         save_all=True,
         append_images=frames[1:],
     )
+    return path
+
+
+def create_noisy_blank_scan_pdf(path: Path) -> Path:
+    """Generate a 4-page PDF testing noise-tolerant blank-page detection.
+
+    Pages (1-based):
+      1. Normal scanned drawing with dark content (MUST KEEP).
+      2. Pure white blank page (MUST DETECT as blank).
+      3. Noisy blank scan: off-white paper (246), dark scanner edge shadow within outer 2%,
+         and ~20 tiny dust specks (MUST DETECT as blank inside 4% margin).
+      4. Blank page background with a sticky-note comment annotation (MUST KEEP).
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w, h = 800, 1120
+    with pymupdf.open() as doc:
+        # Page 1: normal content drawing
+        content_img = _build_synthetic_drawing(w, h, mode="RGB")
+        buf1 = BytesIO()
+        content_img.save(buf1, format="PNG")
+        p1 = doc.new_page(width=595.0, height=842.0)
+        p1.insert_image(p1.rect, stream=buf1.getvalue())
+
+        # Page 2: pure white blank page
+        doc.new_page(width=595.0, height=842.0)
+
+        # Page 3: realistic noisy blank scan
+        noisy = Image.new("RGB", (w, h), (246, 246, 245))
+        draw = ImageDraw.Draw(noisy)
+        edge_x = int(w * 0.015)
+        edge_y = int(h * 0.015)
+        draw.rectangle([0, 0, edge_x, h], fill=(110, 110, 110))
+        draw.rectangle([w - edge_x, 0, w, h], fill=(115, 115, 115))
+        draw.rectangle([0, 0, w, edge_y], fill=(120, 120, 120))
+        draw.rectangle([0, h - edge_y, w, h], fill=(120, 120, 120))
+        # Subtle dust specks inside the printable area
+        for idx in range(20):
+            dx = 100 + (idx * 31) % (w - 200)
+            dy = 120 + (idx * 47) % (h - 240)
+            draw.point((dx, dy), fill=(80, 80, 80))
+        buf3 = BytesIO()
+        noisy.save(buf3, format="PNG")
+        p3 = doc.new_page(width=595.0, height=842.0)
+        p3.insert_image(p3.rect, stream=buf3.getvalue())
+
+        # Page 4: blank background with a review comment annotation
+        p4 = doc.new_page(width=595.0, height=842.0)
+        annot = p4.add_text_annot((180, 220), "Keep this page - engineer note.")
+        annot.set_info(title="Engineer")
+        annot.update()
+
+        doc.save(path)
     return path
