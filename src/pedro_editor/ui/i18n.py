@@ -7,7 +7,7 @@ DEFAULT_LANGUAGE = "pl"
 TRANSLATIONS: dict[str, dict[str, str]] = {
     "en": {
         # App header & common
-        "app_title": "Pedro-Editor MVP v0.1.0",
+        "app_title": "Pedro-Editor v0.2.0-dev",
         "header_subtitle": "Offline PDF toolkit — non-destructive processing",
         "language_label": "Language:",
         "lang_pl": "Polski (PL)",
@@ -50,6 +50,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "filter_images": (
             "Image files (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp);;All files (*.*)"
         ),
+        "filter_stamp_images": (
+            "Stamp images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp *.svg);;All files (*.*)"
+        ),
         "err_missing_input_pdf": "Please select an input PDF file.",
         "err_missing_output_pdf": "Please specify an output PDF path.",
         "err_missing_output_dir": "Please specify an output folder.",
@@ -61,6 +64,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Please enter one or more semicolon-separated page ranges (e.g. 1-2;3-4)."
         ),
         # Tabs
+        "tab_viewer": "Viewer & Editor",
         "tab_compress": "Compress",
         "tab_convert": "Convert",
         "tab_pages": "Pages",
@@ -148,10 +152,56 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "flatten_raster_dpi": "Raster DPI:",
         "flatten_run": "Flatten PDF",
         "flatten_tooltip": "Bake annotations, form fields, and layers into static page content.",
+        # Tab 0: Viewer & Editor
+        "viewer_open_pdf": "Open PDF...",
+        "viewer_save_copy": "Save Copy As...",
+        "viewer_flatten_on_save": "Flatten on save",
+        "viewer_fit_width": "Fit Width",
+        "viewer_fit_page": "Fit Page",
+        "viewer_no_document": "No document open",
+        "viewer_pages_title": "Pages",
+        "viewer_thumb_rotate": "Rotate 90°",
+        "viewer_thumb_up": "Move Up",
+        "viewer_thumb_down": "Move Down",
+        "viewer_thumb_delete": "Delete",
+        "viewer_mode_pan": "Pan",
+        "viewer_mode_calibrate": "Calibrate",
+        "viewer_mode_distance": "Distance",
+        "viewer_mode_polyline": "Polyline",
+        "viewer_mode_area": "Area",
+        "viewer_mode_stamp": "Stamp",
+        "viewer_scale_group": "Scale & Measurement",
+        "viewer_scale_preset": "Scale ratio:",
+        "viewer_scale_active": "Active scale:",
+        "viewer_scale_custom": "Custom",
+        "viewer_unit": "Unit:",
+        "viewer_calibrate_dialog_title": "Calibrate Scale",
+        "viewer_calibrate_dialog_prompt": "Enter real-world length of the picked segment ({unit}):",
+        "viewer_stamp_group": "Stamp Builder",
+        "viewer_stamp_kind": "Kind:",
+        "viewer_stamp_kind_preset": "Preset",
+        "viewer_stamp_kind_text": "Custom text",
+        "viewer_stamp_kind_image": "Image / SVG",
+        "viewer_stamp_preset": "Preset:",
+        "viewer_stamp_text": "Text:",
+        "viewer_stamp_text_placeholder": "Enter stamp text...",
+        "viewer_stamp_image": "Image:",
+        "viewer_stamp_include_date": "Include date",
+        "viewer_stamp_signer": "Signer:",
+        "viewer_stamp_signer_placeholder": "Optional name / license",
+        "viewer_stamp_size": "Size (W×H):",
+        "viewer_stamp_rotation": "Rotation:",
+        "viewer_stamp_opacity": "Opacity:",
+        "viewer_stamp_as_annot": "Save as editable PDF annotation",
+        "viewer_overlays_group": "Overlays (Measurements & Stamps)",
+        "viewer_delete_overlay": "Delete Selected",
+        "viewer_clear_overlays": "Clear All",
+        "viewer_err_empty_stamp_text": "Please enter custom stamp text before placing.",
+        "viewer_err_missing_stamp_image": "Please select a stamp image file before placing.",
     },
     "pl": {
         # App header & common
-        "app_title": "Pedro-Editor MVP v0.1.0",
+        "app_title": "Pedro-Editor v0.2.0-dev",
         "header_subtitle": "Narzędzie PDF offline — przetwarzanie niedestrukcyjne",
         "language_label": "Język:",
         "lang_pl": "Polski (PL)",
@@ -194,6 +244,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "filter_images": (
             "Obrazy (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp);;Wszystkie pliki (*.*)"
         ),
+        "filter_stamp_images": (
+            "Obrazy pieczątek (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp *.svg);;"
+            "Wszystkie pliki (*.*)"
+        ),
         "err_missing_input_pdf": "Wybierz wejściowy plik PDF.",
         "err_missing_output_pdf": "Podaj ścieżkę wyjściowego pliku PDF.",
         "err_missing_output_dir": "Wybierz folder wyjściowy.",
@@ -207,6 +261,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Podaj jeden lub więcej zakresów oddzielonych średnikiem (np. 1-2;3-4)."
         ),
         # Tabs
+        "tab_viewer": "Podgląd i Edycja",
         "tab_compress": "Kompresja",
         "tab_convert": "Konwersja",
         "tab_pages": "Strony",
@@ -300,6 +355,54 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "flatten_raster_dpi": "DPI rastra:",
         "flatten_run": "Spłaszcz PDF",
         "flatten_tooltip": "Wypal adnotacje, pola formularzy i warstwy w statyczną treść strony.",
+        # Tab 0: Viewer & Editor
+        "viewer_open_pdf": "Otwórz PDF...",
+        "viewer_save_copy": "Zapisz kopię jako...",
+        "viewer_flatten_on_save": "Spłaszcz przy zapisie",
+        "viewer_fit_width": "Dopasuj szerokość",
+        "viewer_fit_page": "Dopasuj stronę",
+        "viewer_no_document": "Brak otwartego dokumentu",
+        "viewer_pages_title": "Strony",
+        "viewer_thumb_rotate": "Obróć 90°",
+        "viewer_thumb_up": "W górę",
+        "viewer_thumb_down": "W dół",
+        "viewer_thumb_delete": "Usuń",
+        "viewer_mode_pan": "Przesuwanie",
+        "viewer_mode_calibrate": "Kalibracja",
+        "viewer_mode_distance": "Odległość",
+        "viewer_mode_polyline": "Polilinia",
+        "viewer_mode_area": "Powierzchnia",
+        "viewer_mode_stamp": "Pieczątka",
+        "viewer_scale_group": "Skala i pomiary",
+        "viewer_scale_preset": "Skala rysunku:",
+        "viewer_scale_active": "Aktywna skala:",
+        "viewer_scale_custom": "Własna",
+        "viewer_unit": "Jednostka:",
+        "viewer_calibrate_dialog_title": "Kalibracja skali",
+        "viewer_calibrate_dialog_prompt": (
+            "Podaj rzeczywistą długość zaznaczonego odcinka ({unit}):"
+        ),
+        "viewer_stamp_group": "Kreator pieczątek",
+        "viewer_stamp_kind": "Typ:",
+        "viewer_stamp_kind_preset": "Gotowa",
+        "viewer_stamp_kind_text": "Własny tekst",
+        "viewer_stamp_kind_image": "Obraz / SVG",
+        "viewer_stamp_preset": "Wzór:",
+        "viewer_stamp_text": "Tekst:",
+        "viewer_stamp_text_placeholder": "Wpisz tekst pieczątki...",
+        "viewer_stamp_image": "Obraz:",
+        "viewer_stamp_include_date": "Dołącz datę",
+        "viewer_stamp_signer": "Podpis:",
+        "viewer_stamp_signer_placeholder": "Opcjonalne imię / uprawnienia",
+        "viewer_stamp_size": "Rozmiar (S×W):",
+        "viewer_stamp_rotation": "Obrót:",
+        "viewer_stamp_opacity": "Krycie:",
+        "viewer_stamp_as_annot": "Zapisz jako edytowalną adnotację PDF",
+        "viewer_overlays_group": "Nakładki (pomiary i pieczątki)",
+        "viewer_delete_overlay": "Usuń zaznaczone",
+        "viewer_clear_overlays": "Wyczyść wszystko",
+        "viewer_err_empty_stamp_text": "Wpisz tekst pieczątki przed umieszczeniem.",
+        "viewer_err_missing_stamp_image": "Wybierz plik obrazu pieczątki przed umieszczeniem.",
     },
 }
 
