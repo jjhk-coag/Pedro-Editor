@@ -3,38 +3,32 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
-from dataclasses import replace
 from enum import StrEnum
+from pathlib import Path
 
 import pymupdf
-from PIL import Image
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
-    QFont,
-    QImage,
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
     QKeyEvent,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
-    QPixmap,
     QPolygonF,
+    QTransform,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QGraphicsEllipseItem,
     QGraphicsItem,
-    QGraphicsItemGroup,
-    QGraphicsLineItem,
     QGraphicsPathItem,
-    QGraphicsPixmapItem,
     QGraphicsPolygonItem,
-    QGraphicsRectItem,
     QGraphicsScene,
-    QGraphicsSimpleTextItem,
     QGraphicsView,
     QStyleOptionGraphicsItem,
     QWidget,
@@ -46,20 +40,23 @@ from pedro_editor.core.measure import (
     MeasureUnit,
     Point2D,
     ScaleCalibration,
-    evaluate_measurement,
 )
-from pedro_editor.core.stamps import StampSpec, render_stamp_image
+from pedro_editor.core.stamps import StampSpec
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
+from pedro_editor.ui.viewer.transform_handles import (
+    SelectableMeasurementItem,
+    TransformableStampItem,
+)
 
 MIN_ZOOM = 0.1
 MAX_ZOOM = 8.0
 ZOOM_STEP = 1.25
-STAMP_PREVIEW_DPI = 144
 
 
 class ViewerMode(StrEnum):
     """Active interaction mode of :class:`PdfCanvasView`."""
 
+    SELECT = "select"
     PAN = "pan"
     CALIBRATE = "calibrate"
     DISTANCE = "distance"
@@ -75,18 +72,16 @@ def quantize_zoom(zoom: float) -> float:
     return max(MIN_ZOOM, min(MAX_ZOOM, stepped))
 
 
-def pil_rgba_to_qimage(img: Image.Image) -> QImage:
-    """Convert a Pillow image into an owned RGBA ``QImage`` safely."""
-    rgba = img.convert("RGBA")
-    data = rgba.tobytes("raw", "RGBA")
-    qimg = QImage(
-        data,
-        rgba.width,
-        rgba.height,
-        rgba.width * 4,
-        QImage.Format.Format_RGBA8888,
-    )
-    return qimg.copy()
+def extract_dropped_pdf(urls: list[object]) -> Path | None:
+    """Return the first local ``.pdf`` path from a Qt drag/drop URL list, if any."""
+    for url in urls:
+        is_local = getattr(url, "isLocalFile", None)
+        to_local = getattr(url, "toLocalFile", None)
+        if callable(is_local) and callable(to_local) and is_local():
+            candidate = Path(str(to_local()))
+            if candidate.suffix.lower() == ".pdf":
+                return candidate
+    return None
 
 
 class TiledPageItem(QGraphicsItem):
@@ -176,176 +171,19 @@ class TiledPageItem(QGraphicsItem):
         painter.drawRect(bounds)
 
 
-class StampOverlayItem(QGraphicsPixmapItem):
-    """Movable, selectable stamp overlay backed by :func:`render_stamp_image`."""
-
-    def __init__(
-        self,
-        spec: StampSpec,
-        overlay_index: int,
-        *,
-        on_moved: Callable[[int, StampSpec], None] | None = None,
-        dpi: int = STAMP_PREVIEW_DPI,
-    ) -> None:
-        super().__init__()
-        self._spec = spec
-        self._overlay_index = overlay_index
-        self._on_moved = on_moved
-        self._dpi = dpi
-        self._scale_factor = 72.0 / float(dpi)
-
-        rendered = render_stamp_image(spec, dpi=dpi)
-        qimg = pil_rgba_to_qimage(rendered)
-        pixmap = QPixmap.fromImage(qimg)
-        self.setPixmap(pixmap)
-        self.setScale(self._scale_factor)
-
-        self._rendered_w_pt = rendered.width * self._scale_factor
-        self._rendered_h_pt = rendered.height * self._scale_factor
-        self._offset_x = (self._rendered_w_pt - spec.placement.width) / 2.0
-        self._offset_y = (self._rendered_h_pt - spec.placement.height) / 2.0
-
-        self._suppress_callback = True
-        self.setPos(
-            spec.placement.x - self._offset_x,
-            spec.placement.y - self._offset_y,
-        )
-        self._suppress_callback = False
-
-        self.setFlags(
-            QGraphicsItem.GraphicsItemFlag.ItemIsMovable
-            | QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
-            | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
-        )
-        self.setZValue(20.0)
-        self.setData(0, ("stamp", overlay_index))
-
-    @property
-    def spec(self) -> StampSpec:
-        """Current stamp specification reflecting any interactive repositioning."""
-        return self._spec
-
-    @property
-    def overlay_index(self) -> int:
-        """Index of this stamp in the owning viewer tab's stamp list."""
-        return self._overlay_index
-
-    def itemChange(  # noqa: N802
-        self,
-        change: QGraphicsItem.GraphicsItemChange,
-        value: object,
-    ) -> object:
-        """Sync stamp placement coordinates whenever the item is dragged."""
-        if (
-            change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged
-            and not self._suppress_callback
-        ):
-            pos = self.pos()
-            new_x = pos.x() + self._offset_x
-            new_y = pos.y() + self._offset_y
-            new_placement = replace(self._spec.placement, x=new_x, y=new_y)
-            self._spec = replace(self._spec, placement=new_placement)
-            if self._on_moved is not None:
-                self._on_moved(self._overlay_index, self._spec)
-        return super().itemChange(change, value)
-
-
-def _measurement_anchor(spec: MeasurementSpec) -> QPointF:
-    if spec.kind is MeasurementKind.DISTANCE:
-        p1, p2 = spec.points
-        return QPointF(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y))
-    if spec.kind is MeasurementKind.POLYLINE:
-        p_mid = spec.points[len(spec.points) // 2]
-        return QPointF(p_mid.x, p_mid.y)
-    cx = sum(p.x for p in spec.points) / len(spec.points)
-    cy = sum(p.y for p in spec.points) / len(spec.points)
-    return QPointF(cx, cy)
-
-
-def _build_measurement_overlay_item(
-    spec: MeasurementSpec,
-    overlay_index: int,
-) -> QGraphicsItemGroup:
-    group = QGraphicsItemGroup()
-    group.setZValue(15.0)
-    group.setData(0, ("measurement", overlay_index))
-
-    r, g, b = (round(c * 255) for c in spec.color)
-    stroke_color = QColor(r, g, b)
-    pen = QPen(stroke_color, spec.line_width)
-    pen.setCosmetic(True)
-
-    if spec.kind is MeasurementKind.DISTANCE:
-        p1, p2 = spec.points
-        line = QGraphicsLineItem(p1.x, p1.y, p2.x, p2.y)
-        line.setPen(pen)
-        group.addToGroup(line)
-    elif spec.kind is MeasurementKind.POLYLINE:
-        path = QPainterPath(QPointF(spec.points[0].x, spec.points[0].y))
-        for pt in spec.points[1:]:
-            path.lineTo(pt.x, pt.y)
-        path_item = QGraphicsPathItem(path)
-        path_item.setPen(pen)
-        group.addToGroup(path_item)
-    else:
-        poly = QPolygonF([QPointF(p.x, p.y) for p in spec.points])
-        poly_item = QGraphicsPolygonItem(poly)
-        poly_item.setPen(pen)
-        fill = QColor(r, g, b, 56)
-        poly_item.setBrush(QBrush(fill))
-        group.addToGroup(poly_item)
-
-    # Vertex markers
-    marker_brush = QBrush(stroke_color)
-    marker_pen = QPen(QColor(255, 255, 255), 1.0)
-    marker_pen.setCosmetic(True)
-    for pt in spec.points:
-        dot = QGraphicsEllipseItem(pt.x - 3.0, pt.y - 3.0, 6.0, 6.0)
-        dot.setBrush(marker_brush)
-        dot.setPen(marker_pen)
-        dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, False)
-        group.addToGroup(dot)
-
-    # Label callout
-    value = evaluate_measurement(spec)
-    text = spec.label_override if spec.label_override is not None else value.formatted
-    anchor = _measurement_anchor(spec)
-
-    text_item = QGraphicsSimpleTextItem(text)
-    font = QFont()
-    font.setPointSize(9)
-    font.setBold(True)
-    text_item.setFont(font)
-    text_item.setBrush(QBrush(stroke_color))
-
-    tb = text_item.boundingRect()
-    pad_x, pad_y = 5.0, 2.5
-    bg_rect = QRectF(
-        anchor.x() - tb.width() * 0.5 - pad_x,
-        anchor.y() - tb.height() - 6.0 - pad_y,
-        tb.width() + pad_x * 2.0,
-        tb.height() + pad_y * 2.0,
-    )
-    bg_item = QGraphicsRectItem(bg_rect)
-    bg_item.setBrush(QBrush(QColor(255, 255, 240, 230)))
-    bg_pen = QPen(stroke_color, 1.0)
-    bg_pen.setCosmetic(True)
-    bg_item.setPen(bg_pen)
-    text_item.setPos(bg_rect.left() + pad_x, bg_rect.top() + pad_y)
-
-    group.addToGroup(bg_item)
-    group.addToGroup(text_item)
-    return group
-
-
 class PdfCanvasView(QGraphicsView):
-    """Tiled PDF canvas supporting smooth pan/zoom, drafting measurements, and placing stamps."""
+    """Tiled PDF canvas supporting smooth anchored zoom, selection handles, and drafting."""
 
     zoom_changed = Signal(float)
     calibration_segment_picked = Signal(object, object)
     measurement_created = Signal(object)
     stamp_place_requested = Signal(object)
-    stamp_moved = Signal(int, object)
+    stamp_changed = Signal(int, object)
+    element_edit_requested = Signal(str, int)
+    element_selected = Signal(str, int)
+    selection_cleared = Signal()
+    delete_selected_requested = Signal()
+    pdf_file_dropped = Signal(Path)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -356,26 +194,31 @@ class PdfCanvasView(QGraphicsView):
         self.setRenderHints(
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
         )
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate)
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
 
         self._page_item: TiledPageItem | None = None
         self._current_page_number: int = 1
-        self._mode: ViewerMode = ViewerMode.PAN
+        self._mode: ViewerMode = ViewerMode.SELECT
         self._calibration: ScaleCalibration = ScaleCalibration.from_ratio(1.0)
         self._unit: MeasureUnit = MeasureUnit.M
         self._zoom_factor: float = 1.0
 
-        self._measurement_items: dict[int, QGraphicsItem] = {}
-        self._stamp_items: dict[int, StampOverlayItem] = {}
+        self._measurement_items: dict[int, SelectableMeasurementItem] = {}
+        self._stamp_items: dict[int, TransformableStampItem] = {}
 
         self._draft_points: list[Point2D] = []
         self._draft_preview_items: list[QGraphicsItem] = []
         self._middle_panning = False
+
+        self._scene.selectionChanged.connect(self._on_scene_selection_changed)
 
     # ------------------------------------------------------------------
     # Properties & page management
@@ -395,6 +238,17 @@ class PdfCanvasView(QGraphicsView):
     def page_item(self) -> TiledPageItem | None:
         """Currently loaded tiled page item, if any."""
         return self._page_item
+
+    def _apply_mode_cursor(self) -> None:
+        if self._mode is ViewerMode.PAN:
+            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
+        elif self._mode is ViewerMode.SELECT:
+            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        else:
+            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
 
     def set_page(
         self,
@@ -433,12 +287,7 @@ class PdfCanvasView(QGraphicsView):
         if mode != self._mode:
             self.cancel_draft()
         self._mode = mode
-        if mode is ViewerMode.PAN:
-            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
-        else:
-            self.setDragMode(QGraphicsView.DragMode.NoDrag)
-            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+        self._apply_mode_cursor()
 
     def set_calibration(self, calibration: ScaleCalibration) -> None:
         """Update active scale calibration used for newly created measurements."""
@@ -449,17 +298,39 @@ class PdfCanvasView(QGraphicsView):
         self._unit = unit
 
     # ------------------------------------------------------------------
-    # Zoom & fit controls
+    # Zoom & fit controls (anchored, no jump)
     # ------------------------------------------------------------------
 
-    def set_zoom(self, factor: float) -> None:
-        """Set absolute view zoom factor clamped to ``[MIN_ZOOM, MAX_ZOOM]``."""
+    def zoom_at(self, factor: float, viewport_pos: QPointF | None = None) -> None:
+        """Zoom to ``factor`` keeping the scene point under ``viewport_pos`` pinned."""
         clamped = max(MIN_ZOOM, min(MAX_ZOOM, float(factor)))
-        self._zoom_factor = clamped
-        self.resetTransform()
-        self.scale(clamped, clamped)
+        if viewport_pos is not None:
+            anchor_pt = viewport_pos.toPoint()
+        else:
+            anchor_pt = self.viewport().rect().center()
+
+        scene_anchor = self.mapToScene(anchor_pt)
+        prev_anchor = self.transformationAnchor()
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        try:
+            self._zoom_factor = clamped
+            self.setTransform(QTransform.fromScale(clamped, clamped))
+            new_vp_pos = self.mapFromScene(scene_anchor)
+            dx = new_vp_pos.x() - anchor_pt.x()
+            dy = new_vp_pos.y() - anchor_pt.y()
+            hsb = self.horizontalScrollBar()
+            vsb = self.verticalScrollBar()
+            hsb.setValue(hsb.value() + dx)
+            vsb.setValue(vsb.value() + dy)
+        finally:
+            self.setTransformationAnchor(prev_anchor)
+
         self.zoom_changed.emit(clamped)
         self.viewport().update()
+
+    def set_zoom(self, factor: float) -> None:
+        """Set absolute view zoom factor anchored at viewport center."""
+        self.zoom_at(factor, None)
 
     def zoom_in(self) -> None:
         """Increase zoom by :data:`ZOOM_STEP`."""
@@ -494,42 +365,80 @@ class PdfCanvasView(QGraphicsView):
         self.centerOn(rect.center())
 
     # ------------------------------------------------------------------
-    # Overlays management
+    # Overlays management (bound by stable UID)
     # ------------------------------------------------------------------
 
-    def add_measurement_overlay(self, spec: MeasurementSpec, index: int) -> None:
-        """Add a visual measurement overlay item to the scene."""
-        self.remove_overlay("measurement", index)
-        item = _build_measurement_overlay_item(spec, index)
-        self._measurement_items[index] = item
+    def add_measurement_overlay(self, uid: int, spec: MeasurementSpec) -> None:
+        """Add a selectable measurement overlay item bound to ``uid``."""
+        self.remove_overlay("measurement", uid)
+        item = SelectableMeasurementItem(uid, spec)
+        item.edit_requested.connect(self.element_edit_requested.emit)
+        self._measurement_items[uid] = item
         self._scene.addItem(item)
 
-    def add_stamp_overlay(self, spec: StampSpec, index: int) -> None:
-        """Add a movable stamp overlay item to the scene."""
-        self.remove_overlay("stamp", index)
-        item = StampOverlayItem(
-            spec,
-            index,
-            on_moved=lambda idx, updated: self.stamp_moved.emit(idx, updated),
-        )
-        self._stamp_items[index] = item
+    def update_measurement_overlay(self, uid: int, spec: MeasurementSpec) -> None:
+        """Update an existing measurement overlay in place."""
+        item = self._measurement_items.get(uid)
+        if item is not None:
+            item.update_spec(spec)
+        else:
+            self.add_measurement_overlay(uid, spec)
+
+    def add_stamp_overlay(self, uid: int, spec: StampSpec) -> None:
+        """Add a transformable stamp overlay item bound to ``uid``."""
+        self.remove_overlay("stamp", uid)
+        item = TransformableStampItem(uid, spec)
+        item.spec_changed.connect(self.stamp_changed.emit)
+        item.edit_requested.connect(self.element_edit_requested.emit)
+        self._stamp_items[uid] = item
         self._scene.addItem(item)
 
-    def remove_overlay(self, kind: str, index: int) -> None:
-        """Remove a single overlay item by ``kind`` (``'measurement'``/``'stamp'``) and index."""
-        target = self._measurement_items if kind == "measurement" else self._stamp_items
-        item = target.pop(index, None)
+    def update_stamp_overlay(self, uid: int, spec: StampSpec) -> None:
+        """Update an existing stamp overlay in place."""
+        item = self._stamp_items.get(uid)
+        if item is not None:
+            item.update_spec(spec)
+        else:
+            self.add_stamp_overlay(uid, spec)
+
+    def remove_overlay(self, kind: str, uid: int) -> None:
+        """Remove a single overlay item by ``kind`` (``'measurement'``/``'stamp'``) and ``uid``."""
+        if kind == "measurement":
+            item: QGraphicsItem | None = self._measurement_items.pop(uid, None)
+        else:
+            item = self._stamp_items.pop(uid, None)
         if item is not None:
             self._scene.removeItem(item)
 
     def clear_overlays(self) -> None:
         """Remove all measurement and stamp overlays from the scene."""
-        for item in self._measurement_items.values():
-            self._scene.removeItem(item)
+        for meas_item in self._measurement_items.values():
+            self._scene.removeItem(meas_item)
         self._measurement_items.clear()
-        for item in self._stamp_items.values():
-            self._scene.removeItem(item)
+        for stamp_item in self._stamp_items.values():
+            self._scene.removeItem(stamp_item)
         self._stamp_items.clear()
+
+    def select_overlay(self, kind: str, uid: int) -> None:
+        """Select a single overlay item programmatically by ``kind`` and ``uid``."""
+        self._scene.clearSelection()
+        if kind == "measurement":
+            item: QGraphicsItem | None = self._measurement_items.get(uid)
+        else:
+            item = self._stamp_items.get(uid)
+        if item is not None:
+            item.setSelected(True)
+
+    def _on_scene_selection_changed(self) -> None:
+        selected = self._scene.selectedItems()
+        for item in selected:
+            data = item.data(0)
+            if isinstance(data, tuple) and len(data) == 2:
+                kind, uid = data
+                if isinstance(kind, str) and isinstance(uid, int):
+                    self.element_selected.emit(kind, uid)
+                    return
+        self.selection_cleared.emit()
 
     # ------------------------------------------------------------------
     # Drafting helpers
@@ -620,20 +529,50 @@ class PdfCanvasView(QGraphicsView):
     # Qt event overrides
     # ------------------------------------------------------------------
 
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        """Accept drag operations containing a local PDF file."""
+        if extract_dropped_pdf(event.mimeData().urls()) is not None:
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        """Keep accepting drag move events for local PDF files."""
+        if extract_dropped_pdf(event.mimeData().urls()) is not None:
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        """Emit ``pdf_file_dropped`` when a local PDF file is dropped on the canvas."""
+        pdf_path = extract_dropped_pdf(event.mimeData().urls())
+        if pdf_path is not None:
+            event.acceptProposedAction()
+            self.pdf_file_dropped.emit(pdf_path)
+            return
+        super().dropEvent(event)
+
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
-        """Zoom view anchored under the mouse cursor."""
-        delta = event.angleDelta().y()
-        if delta > 0:
-            self.zoom_in()
-            event.accept()
-        elif delta < 0:
-            self.zoom_out()
-            event.accept()
-        else:
-            super().wheelEvent(event)
+        """PDF-XChange wheel behavior: Ctrl zooms at cursor, Shift scrolls horizontally."""
+        modifiers = event.modifiers()
+        if modifiers & Qt.KeyboardModifier.ControlModifier:
+            delta_y = event.angleDelta().y()
+            if delta_y != 0:
+                new_zoom = self._zoom_factor * (1.0015**delta_y)
+                self.zoom_at(new_zoom, event.position())
+                event.accept()
+                return
+        elif modifiers & Qt.KeyboardModifier.ShiftModifier:
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            if delta != 0:
+                hsb = self.horizontalScrollBar()
+                hsb.setValue(hsb.value() - delta)
+                event.accept()
+                return
+        super().wheelEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        """Handle panning, calibration picking, measurement drafting, and stamp placement."""
+        """Handle selection, panning, calibration picking, drafting, and stamp placement."""
         if event.button() == Qt.MouseButton.MiddleButton:
             self._middle_panning = True
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
@@ -648,7 +587,7 @@ class PdfCanvasView(QGraphicsView):
             super().mousePressEvent(fake_event)
             return
 
-        if self._mode is ViewerMode.PAN:
+        if self._mode in (ViewerMode.SELECT, ViewerMode.PAN):
             super().mousePressEvent(event)
             return
 
@@ -735,14 +674,12 @@ class PdfCanvasView(QGraphicsView):
                 event.modifiers(),
             )
             super().mouseReleaseEvent(fake_event)
-            if self._mode is not ViewerMode.PAN:
-                self.setDragMode(QGraphicsView.DragMode.NoDrag)
-                self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+            self._apply_mode_cursor()
             return
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        """Finish an active polyline or polygon area measurement on double click."""
+        """Finish an active polyline/area draft on double click; pass through otherwise."""
         if (
             event.button() == Qt.MouseButton.LeftButton
             and self._mode in (ViewerMode.POLYLINE, ViewerMode.AREA)
@@ -754,7 +691,7 @@ class PdfCanvasView(QGraphicsView):
         super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        """Support Enter to finish and Escape to cancel in-progress drafts."""
+        """Support Enter to finish, Escape to cancel drafts, and Delete for selected overlays."""
         if event.key() == Qt.Key.Key_Escape:
             self.cancel_draft()
             event.accept()
@@ -765,6 +702,10 @@ class PdfCanvasView(QGraphicsView):
             and self._draft_points
         ):
             self._finish_draft()
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self._scene.selectedItems():
+            self.delete_selected_requested.emit()
             event.accept()
             return
         super().keyPressEvent(event)

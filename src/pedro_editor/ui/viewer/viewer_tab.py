@@ -1,15 +1,13 @@
-"""Interactive A1/A0 PDF Viewer & Editor tab with tiled rendering, measuring, and stamping."""
+"""Interactive A1/A0 PDF Viewer & Editor tab with in-memory session and live properties."""
 
 from __future__ import annotations
 
-import shutil
-import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
-import pymupdf
 from PySide6.QtCore import Qt, QThreadPool
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -17,6 +15,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -35,33 +34,23 @@ from PySide6.QtWidgets import (
 )
 
 from pedro_editor.core import (
-    FlattenConfig,
-    FlattenMode,
     InvalidInputError,
+    MeasurementKind,
     MeasurementSpec,
     MeasureUnit,
     OperationResult,
-    OperationStatus,
     Point2D,
     ScaleCalibration,
     StampKind,
     StampPlacement,
     StampPreset,
     StampSpec,
-    apply_measurements,
-    apply_stamps,
-    atomic_output_path,
-    delete_pages,
-    ensure_safe_output_path,
     evaluate_measurement,
-    flatten_pdf,
     get_preset_stamp_text,
-    open_pdf,
-    reorder_pages,
-    rotate_pages,
 )
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
-from pedro_editor.ui.viewer.canvas import PdfCanvasView, ViewerMode
+from pedro_editor.ui.viewer.canvas import PdfCanvasView, ViewerMode, extract_dropped_pdf
+from pedro_editor.ui.viewer.document_session import DocumentSession
 from pedro_editor.ui.viewer.thumbnails import ThumbnailSidebar
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
 from pedro_editor.ui.worker import CoreTaskWorker
@@ -80,7 +69,7 @@ def _stamp_display_label(spec: StampSpec, lang: str) -> str:
 
 
 class PdfViewerTab(QWidget):
-    """Tab widget combining tiled PDF viewer, thumbnail sidebar, measuring, and stamping."""
+    """Tab widget combining tiled PDF viewer, thumbnail sidebar, and collapsible properties."""
 
     def __init__(
         self,
@@ -97,22 +86,20 @@ class PdfViewerTab(QWidget):
         self._thread_pool = QThreadPool.globalInstance()
         self._active_worker: CoreTaskWorker | None = None
 
-        self._doc: pymupdf.Document | None = None
-        self._doc_path: Path | None = None
-        self._doc_key: str = ""
+        self._session = DocumentSession()
         self._current_page_index: int = 0
         self._tile_cache = PdfTileCache()
 
-        self._calibration: ScaleCalibration = ScaleCalibration.from_ratio(1.0)
-        self._unit: MeasureUnit = MeasureUnit.M
-        self._measurements: list[MeasurementSpec] = []
-        self._stamps: list[StampSpec] = []
+        self._editing_target: tuple[str, int] | None = None
+        self._syncing_controls: bool = False
 
+        self.setAcceptDrops(True)
         self._build_ui()
         self._connect_signals()
         self.retranslate_ui(self._lang)
         self._update_doc_controls()
         self._update_stamp_kind_ui()
+        self._update_edit_mode_ui()
 
     def _t(self, key: str) -> str:
         return tr(key, self._lang)
@@ -126,7 +113,7 @@ class PdfViewerTab(QWidget):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
 
-        # Row 1: file / page nav / zoom toolbar
+        # Row 1: file / page nav / zoom / panel toggles
         top_bar = QHBoxLayout()
         top_bar.setSpacing(6)
 
@@ -137,7 +124,7 @@ class PdfViewerTab(QWidget):
         top_bar.addWidget(self._save_btn)
         top_bar.addWidget(self._flatten_save_cb)
 
-        top_bar.addSpacing(12)
+        top_bar.addSpacing(10)
         self._prev_btn = QPushButton("<")
         self._prev_btn.setFixedWidth(30)
         self._page_spin = QSpinBox()
@@ -167,6 +154,18 @@ class PdfViewerTab(QWidget):
         top_bar.addWidget(self._zoom_in_btn)
         top_bar.addWidget(self._fit_width_btn)
         top_bar.addWidget(self._fit_page_btn)
+
+        top_bar.addSpacing(8)
+        self._toggle_thumbs_btn = QToolButton()
+        self._toggle_thumbs_btn.setCheckable(True)
+        self._toggle_thumbs_btn.setChecked(True)
+        self._toggle_thumbs_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._toggle_props_btn = QToolButton()
+        self._toggle_props_btn.setCheckable(True)
+        self._toggle_props_btn.setChecked(False)
+        self._toggle_props_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        top_bar.addWidget(self._toggle_thumbs_btn)
+        top_bar.addWidget(self._toggle_props_btn)
         root.addLayout(top_bar)
 
         # Row 2: tool mode toolbar
@@ -176,6 +175,7 @@ class PdfViewerTab(QWidget):
         self._mode_group.setExclusive(True)
         self._mode_buttons: dict[ViewerMode, QToolButton] = {}
         for mode in (
+            ViewerMode.SELECT,
             ViewerMode.PAN,
             ViewerMode.CALIBRATE,
             ViewerMode.DISTANCE,
@@ -189,32 +189,71 @@ class PdfViewerTab(QWidget):
             self._mode_group.addButton(btn)
             self._mode_buttons[mode] = btn
             tool_bar.addWidget(btn)
-        self._mode_buttons[ViewerMode.PAN].setChecked(True)
+        self._mode_buttons[ViewerMode.SELECT].setChecked(True)
         tool_bar.addStretch(1)
         self._doc_info_label = QLabel()
         tool_bar.addWidget(self._doc_info_label)
         root.addLayout(tool_bar)
 
-        # Main 3-pane splitter: thumbnails | canvas | inspector
-        splitter = QSplitter(Qt.Orientation.Horizontal)
+        # PDF-XChange 3-pane horizontal splitter: Thumbnails | Properties (hidden) | Canvas
+        self._splitter = QSplitter(Qt.Orientation.Horizontal)
         self._thumbnails = ThumbnailSidebar(self._lang)
+        self._properties_panel = self._build_properties_panel()
+        self._properties_panel.setVisible(False)
         self._canvas = PdfCanvasView()
-        inspector_scroll = self._build_inspector()
 
-        splitter.addWidget(self._thumbnails)
-        splitter.addWidget(self._canvas)
-        splitter.addWidget(inspector_scroll)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setStretchFactor(2, 0)
-        splitter.setSizes([185, 680, 290])
-        root.addWidget(splitter, stretch=1)
+        self._splitter.addWidget(self._thumbnails)
+        self._splitter.addWidget(self._properties_panel)
+        self._splitter.addWidget(self._canvas)
+        self._splitter.setCollapsible(0, True)
+        self._splitter.setCollapsible(1, True)
+        self._splitter.setCollapsible(2, False)
+        self._splitter.setStretchFactor(0, 0)
+        self._splitter.setStretchFactor(1, 0)
+        self._splitter.setStretchFactor(2, 1)
+        self._splitter.setSizes([185, 0, 900])
+        root.addWidget(self._splitter, stretch=1)
 
-    def _build_inspector(self) -> QScrollArea:
+    def _build_properties_panel(self) -> QWidget:
+        panel = QWidget()
+        panel.setMinimumWidth(0)
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        panel_layout.setSpacing(4)
+
+        # Header row with context title + close button
+        header = QHBoxLayout()
+        header.setContentsMargins(6, 4, 4, 0)
+        header.setSpacing(4)
+        self._props_title_label = QLabel()
+        title_font = self._props_title_label.font()
+        title_font.setBold(True)
+        self._props_title_label.setFont(title_font)
+        header.addWidget(self._props_title_label, stretch=1)
+
+        self._props_close_btn = QToolButton()
+        self._props_close_btn.setText("×")
+        self._props_close_btn.setAutoRaise(True)
+        self._props_close_btn.setFixedSize(22, 22)
+        header.addWidget(self._props_close_btn)
+        panel_layout.addLayout(header)
+
+        # Context banner when editing an existing overlay
+        self._edit_banner = QFrame()
+        self._edit_banner.setFrameShape(QFrame.Shape.StyledPanel)
+        banner_layout = QHBoxLayout(self._edit_banner)
+        banner_layout.setContentsMargins(6, 4, 6, 4)
+        self._edit_banner_lbl = QLabel()
+        self._done_edit_btn = QPushButton()
+        banner_layout.addWidget(self._edit_banner_lbl, stretch=1)
+        banner_layout.addWidget(self._done_edit_btn)
+        self._edit_banner.setVisible(False)
+        panel_layout.addWidget(self._edit_banner)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setMinimumWidth(260)
-        scroll.setMaximumWidth(340)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setMinimumWidth(0)
 
         container = QWidget()
         layout = QVBoxLayout(container)
@@ -227,13 +266,12 @@ class PdfViewerTab(QWidget):
         self._scale_preset_lbl = QLabel()
         self._scale_combo = QComboBox()
         for ratio in _SCALE_PRESETS:
-            label = f"1:{int(ratio)}"
-            self._scale_combo.addItem(label, ratio)
+            self._scale_combo.addItem(f"1:{int(ratio)}", ratio)
         self._scale_combo.addItem("Custom", None)
         scale_form.addRow(self._scale_preset_lbl, self._scale_combo)
 
         self._active_scale_lbl = QLabel()
-        self._active_scale_value = QLabel(self._calibration.label)
+        self._active_scale_value = QLabel(self._session.default_calibration.label)
         scale_form.addRow(self._active_scale_lbl, self._active_scale_value)
 
         self._unit_lbl = QLabel()
@@ -242,9 +280,47 @@ class PdfViewerTab(QWidget):
         self._unit_combo.addItem("cm", MeasureUnit.CM)
         self._unit_combo.addItem("mm", MeasureUnit.MM)
         scale_form.addRow(self._unit_lbl, self._unit_combo)
+
+        self._set_default_scale_btn = QPushButton()
+        scale_form.addRow(self._set_default_scale_btn)
         layout.addWidget(self._scale_group)
 
-        # Stamp builder
+        # Measurement editor (visible when editing a measurement)
+        self._meas_edit_group = QGroupBox()
+        meas_form = QFormLayout(self._meas_edit_group)
+
+        self._meas_unit_lbl = QLabel()
+        self._meas_unit_combo = QComboBox()
+        self._meas_unit_combo.addItem("m", MeasureUnit.M)
+        self._meas_unit_combo.addItem("cm", MeasureUnit.CM)
+        self._meas_unit_combo.addItem("mm", MeasureUnit.MM)
+        meas_form.addRow(self._meas_unit_lbl, self._meas_unit_combo)
+
+        self._meas_label_lbl = QLabel()
+        self._meas_label_edit = QLineEdit()
+        meas_form.addRow(self._meas_label_lbl, self._meas_label_edit)
+
+        self._meas_width_lbl = QLabel()
+        self._meas_width_spin = QDoubleSpinBox()
+        self._meas_width_spin.setRange(0.5, 12.0)
+        self._meas_width_spin.setSingleStep(0.5)
+        self._meas_width_spin.setValue(1.5)
+        self._meas_width_spin.setSuffix(" pt")
+        meas_form.addRow(self._meas_width_lbl, self._meas_width_spin)
+
+        self._meas_ref_lbl = QLabel()
+        self._meas_ref_spin = QDoubleSpinBox()
+        self._meas_ref_spin.setRange(0.001, 1_000_000.0)
+        self._meas_ref_spin.setDecimals(3)
+        self._meas_ref_spin.setValue(1.0)
+        meas_form.addRow(self._meas_ref_lbl, self._meas_ref_spin)
+
+        self._meas_apply_scale_btn = QPushButton()
+        meas_form.addRow(self._meas_apply_scale_btn)
+        self._meas_edit_group.setVisible(False)
+        layout.addWidget(self._meas_edit_group)
+
+        # Stamp builder / live editor
         self._stamp_group = QGroupBox()
         stamp_form = QFormLayout(self._stamp_group)
 
@@ -287,11 +363,11 @@ class PdfViewerTab(QWidget):
         size_layout = QHBoxLayout(size_row)
         size_layout.setContentsMargins(0, 0, 0, 0)
         self._stamp_width_spin = QDoubleSpinBox()
-        self._stamp_width_spin.setRange(24.0, 1200.0)
+        self._stamp_width_spin.setRange(16.0, 1200.0)
         self._stamp_width_spin.setValue(180.0)
         self._stamp_width_spin.setSuffix(" pt")
         self._stamp_height_spin = QDoubleSpinBox()
-        self._stamp_height_spin.setRange(16.0, 800.0)
+        self._stamp_height_spin.setRange(12.0, 800.0)
         self._stamp_height_spin.setValue(72.0)
         self._stamp_height_spin.setSuffix(" pt")
         size_layout.addWidget(self._stamp_width_spin)
@@ -322,7 +398,7 @@ class PdfViewerTab(QWidget):
         self._overlays_group = QGroupBox()
         ov_layout = QVBoxLayout(self._overlays_group)
         self._overlays_list = QListWidget()
-        self._overlays_list.setMinimumHeight(110)
+        self._overlays_list.setMinimumHeight(100)
         ov_layout.addWidget(self._overlays_list)
         ov_btns = QHBoxLayout()
         self._delete_overlay_btn = QPushButton()
@@ -334,7 +410,8 @@ class PdfViewerTab(QWidget):
 
         layout.addStretch(1)
         scroll.setWidget(container)
-        return scroll
+        panel_layout.addWidget(scroll, stretch=1)
+        return panel
 
     def _connect_signals(self) -> None:
         self._open_btn.clicked.connect(self._on_open_clicked)
@@ -349,6 +426,12 @@ class PdfViewerTab(QWidget):
         self._fit_page_btn.clicked.connect(self._canvas.fit_page)
         self._canvas.zoom_changed.connect(self._on_zoom_changed)
 
+        self._toggle_thumbs_btn.toggled.connect(self.set_thumbnails_visible)
+        self._toggle_props_btn.toggled.connect(self.set_properties_visible)
+        self._thumbnails.close_requested.connect(lambda: self.set_thumbnails_visible(False))
+        self._props_close_btn.clicked.connect(lambda: self.set_properties_visible(False))
+        self._done_edit_btn.clicked.connect(self._exit_edit_mode)
+
         for mode, btn in self._mode_buttons.items():
             btn.clicked.connect(lambda checked, m=mode: self.set_mode(m) if checked else None)
 
@@ -359,17 +442,42 @@ class PdfViewerTab(QWidget):
 
         self._scale_combo.currentIndexChanged.connect(self._on_scale_preset_changed)
         self._unit_combo.currentIndexChanged.connect(self._on_unit_changed)
+        self._set_default_scale_btn.clicked.connect(self._on_set_default_scale_clicked)
 
-        self._stamp_kind_combo.currentIndexChanged.connect(self._update_stamp_kind_ui)
+        # Measurement live editor signals
+        self._meas_unit_combo.currentIndexChanged.connect(self._on_meas_editor_changed)
+        self._meas_label_edit.textEdited.connect(self._on_meas_editor_changed)
+        self._meas_width_spin.valueChanged.connect(self._on_meas_editor_changed)
+        self._meas_apply_scale_btn.clicked.connect(self._on_apply_ref_length_scale)
+
+        # Stamp creation & live editor signals
+        self._stamp_kind_combo.currentIndexChanged.connect(self._on_stamp_kind_changed)
+        self._stamp_preset_combo.currentIndexChanged.connect(self._on_stamp_control_changed)
+        self._stamp_text_edit.textEdited.connect(self._on_stamp_control_changed)
+        self._stamp_image_edit.textEdited.connect(self._on_stamp_control_changed)
         self._stamp_image_browse_btn.clicked.connect(self._on_browse_stamp_image)
+        self._stamp_date_cb.toggled.connect(self._on_stamp_control_changed)
+        self._stamp_signer_edit.textEdited.connect(self._on_stamp_control_changed)
+        self._stamp_width_spin.valueChanged.connect(self._on_stamp_control_changed)
+        self._stamp_height_spin.valueChanged.connect(self._on_stamp_control_changed)
+        self._stamp_rot_spin.valueChanged.connect(self._on_stamp_control_changed)
+        self._stamp_opacity_spin.valueChanged.connect(self._on_stamp_control_changed)
+        self._stamp_as_annot_cb.toggled.connect(self._on_stamp_control_changed)
 
+        # Overlays list signals
         self._delete_overlay_btn.clicked.connect(self._on_delete_selected_overlay)
         self._clear_overlays_btn.clicked.connect(self.clear_overlays)
+        self._overlays_list.itemDoubleClicked.connect(self._on_overlay_list_double_clicked)
 
+        # Canvas signals
         self._canvas.calibration_segment_picked.connect(self._on_calibration_segment_picked)
         self._canvas.measurement_created.connect(self.add_measurement)
         self._canvas.stamp_place_requested.connect(self._on_stamp_place_requested)
-        self._canvas.stamp_moved.connect(self._on_stamp_moved)
+        self._canvas.stamp_changed.connect(self._on_canvas_stamp_changed)
+        self._canvas.element_edit_requested.connect(self.edit_element)
+        self._canvas.element_selected.connect(self._on_canvas_element_selected)
+        self._canvas.delete_selected_requested.connect(self._on_delete_selected_overlay)
+        self._canvas.pdf_file_dropped.connect(self._on_pdf_dropped)
 
     # ------------------------------------------------------------------
     # i18n
@@ -378,13 +486,18 @@ class PdfViewerTab(QWidget):
     def retranslate_ui(self, lang: str) -> None:
         """Retranslate all viewer labels, buttons, and preset combos to ``lang``."""
         self._lang = lang if lang in ("pl", "en") else "en"
+        self._update_save_button_label()
         self._open_btn.setText(self._t("viewer_open_pdf"))
-        self._save_btn.setText(self._t("viewer_save_copy"))
         self._flatten_save_cb.setText(self._t("viewer_flatten_on_save"))
         self._fit_width_btn.setText(self._t("viewer_fit_width"))
         self._fit_page_btn.setText(self._t("viewer_fit_page"))
+        self._toggle_thumbs_btn.setText(self._t("viewer_toggle_thumbs"))
+        self._toggle_props_btn.setText(self._t("viewer_toggle_props"))
+        self._props_close_btn.setToolTip(self._t("viewer_close_panel"))
+        self._done_edit_btn.setText(self._t("viewer_props_done_edit"))
 
         mode_keys = {
+            ViewerMode.SELECT: "viewer_mode_select",
             ViewerMode.PAN: "viewer_mode_pan",
             ViewerMode.CALIBRATE: "viewer_mode_calibrate",
             ViewerMode.DISTANCE: "viewer_mode_distance",
@@ -401,10 +514,19 @@ class PdfViewerTab(QWidget):
         self._scale_preset_lbl.setText(self._t("viewer_scale_preset"))
         self._active_scale_lbl.setText(self._t("viewer_scale_active"))
         self._unit_lbl.setText(self._t("viewer_unit"))
+        self._set_default_scale_btn.setText(self._t("viewer_scale_set_default"))
 
         custom_idx = self._scale_combo.count() - 1
         if custom_idx >= 0 and self._scale_combo.itemData(custom_idx) is None:
             self._scale_combo.setItemText(custom_idx, self._t("viewer_scale_custom"))
+
+        self._meas_edit_group.setTitle(self._t("viewer_meas_group"))
+        self._meas_unit_lbl.setText(self._t("viewer_unit"))
+        self._meas_label_lbl.setText(self._t("viewer_meas_label_override"))
+        self._meas_label_edit.setPlaceholderText(self._t("viewer_meas_label_placeholder"))
+        self._meas_width_lbl.setText(self._t("viewer_meas_line_width"))
+        self._meas_ref_lbl.setText(self._t("viewer_meas_ref_length"))
+        self._meas_apply_scale_btn.setText(self._t("viewer_meas_apply_scale"))
 
         self._stamp_group.setTitle(self._t("viewer_stamp_group"))
         self._stamp_kind_lbl.setText(self._t("viewer_stamp_kind"))
@@ -452,6 +574,7 @@ class PdfViewerTab(QWidget):
         self._delete_overlay_btn.setText(self._t("viewer_delete_overlay"))
         self._clear_overlays_btn.setText(self._t("viewer_clear_overlays"))
 
+        self._update_edit_mode_ui()
         self._refresh_doc_info()
         self._refresh_overlays_list()
 
@@ -460,14 +583,19 @@ class PdfViewerTab(QWidget):
     # ------------------------------------------------------------------
 
     @property
+    def session(self) -> DocumentSession:
+        """Underlying in-memory :class:`DocumentSession`."""
+        return self._session
+
+    @property
     def document_path(self) -> Path | None:
         """Path of the currently opened PDF document, if any."""
-        return self._doc_path
+        return self._session.path
 
     @property
     def page_count(self) -> int:
-        """Number of pages in the currently opened PDF document."""
-        return self._doc.page_count if self._doc is not None else 0
+        """Number of logical pages in the currently opened session."""
+        return self._session.page_count
 
     @property
     def current_page_index(self) -> int:
@@ -476,57 +604,87 @@ class PdfViewerTab(QWidget):
 
     @property
     def calibration(self) -> ScaleCalibration:
-        """Active measurement scale calibration."""
-        return self._calibration
+        """Active default measurement scale calibration."""
+        return self._session.default_calibration
 
     @property
     def unit(self) -> MeasureUnit:
         """Active measurement display unit."""
-        return self._unit
+        return self._session.unit
 
     @property
     def measurements(self) -> tuple[MeasurementSpec, ...]:
         """Tuple of currently staged measurement specifications."""
-        return tuple(self._measurements)
+        return tuple(item.spec for item in self._session.all_measurements())
 
     @property
     def stamps(self) -> tuple[StampSpec, ...]:
         """Tuple of currently staged stamp specifications."""
-        return tuple(self._stamps)
+        return tuple(item.spec for item in self._session.all_stamps())
 
     def open_document(self, path: Path | str, password: str | None = None) -> int:
-        """Open ``path`` for tiled viewing, returning the page count."""
+        """Open ``path`` into a fresh in-memory session, returning the page count."""
         target = Path(path)
-        new_doc = open_pdf(target, password=password)
-        self.close_document()
-        self._doc = new_doc
-        self._doc_path = target.resolve()
-        self._doc_key = f"{self._doc_path}:{uuid.uuid4().hex}"
-        self._current_page_index = 0
+        self._canvas.clear_page()
+        self._thumbnails.clear()
+        self._tile_cache.clear()
+        self._editing_target = None
 
-        self._thumbnails.populate(self._doc, self._doc_key, self._tile_cache)
+        self._session.open(target, password=password)
+        self._current_page_index = 0
+        self._sync_scale_controls(self._session.default_calibration)
+        self._canvas.set_calibration(self._session.default_calibration)
+        self._canvas.set_unit(self._session.unit)
+
+        self._refresh_thumbnails()
         self._load_current_page()
         self._canvas.fit_page()
         self._update_doc_controls()
+        self._update_edit_mode_ui()
         self._refresh_doc_info()
-        return self._doc.page_count
+        self._refresh_overlays_list()
+        return self._session.page_count
 
     def close_document(self) -> None:
-        """Close the active PDF handle and clear caches cleanly (safe on Windows)."""
+        """Close the active session handle and clear caches cleanly (safe on Windows)."""
         self._canvas.clear_page()
         self._thumbnails.clear()
-        self._measurements.clear()
-        self._stamps.clear()
         self._overlays_list.clear()
         self._tile_cache.clear()
-        if self._doc is not None:
-            self._doc.close()
-            self._doc = None
-        self._doc_path = None
-        self._doc_key = ""
+        self._session.close()
         self._current_page_index = 0
+        self._editing_target = None
         self._update_doc_controls()
+        self._update_edit_mode_ui()
         self._refresh_doc_info()
+
+    def set_thumbnails_visible(self, visible: bool) -> None:
+        """Show or hide the left thumbnail sidebar and keep toggle button synced."""
+        self._thumbnails.setVisible(visible)
+        self._toggle_thumbs_btn.blockSignals(True)
+        self._toggle_thumbs_btn.setChecked(visible)
+        self._toggle_thumbs_btn.blockSignals(False)
+        if visible:
+            sizes = self._splitter.sizes()
+            if len(sizes) == 3 and sizes[0] < 120:
+                total = sum(sizes)
+                props_w = sizes[1] if self._properties_panel.isVisible() else 0
+                thumb_w = 185
+                self._splitter.setSizes([thumb_w, props_w, max(200, total - thumb_w - props_w)])
+
+    def set_properties_visible(self, visible: bool) -> None:
+        """Show or hide the Properties panel and keep toggle button synced."""
+        self._properties_panel.setVisible(visible)
+        self._toggle_props_btn.blockSignals(True)
+        self._toggle_props_btn.setChecked(visible)
+        self._toggle_props_btn.blockSignals(False)
+        if visible:
+            sizes = self._splitter.sizes()
+            if len(sizes) == 3 and sizes[1] < 200:
+                total = sum(sizes)
+                thumb_w = sizes[0] if self._thumbnails.isVisible() else 0
+                props_w = 290
+                self._splitter.setSizes([thumb_w, props_w, max(200, total - thumb_w - props_w)])
 
     def set_mode(self, mode: ViewerMode) -> None:
         """Set the active canvas interaction mode."""
@@ -536,9 +694,235 @@ class PdfViewerTab(QWidget):
             btn.setChecked(True)
 
     def set_calibration(self, calibration: ScaleCalibration) -> None:
-        """Apply ``calibration`` to both the tab state and canvas."""
-        self._calibration = calibration
+        """Apply ``calibration`` as active scale without overwriting existing measurements."""
         self._canvas.set_calibration(calibration)
+        self._sync_scale_controls(calibration)
+        self._refresh_doc_info()
+
+    def set_default_file_scale(
+        self,
+        calibration: ScaleCalibration,
+        *,
+        update_existing: bool = True,
+    ) -> None:
+        """Persist ``calibration`` on the session and optionally recalculate existing overlays."""
+        self._session.set_default_calibration(calibration, update_existing=update_existing)
+        self._canvas.set_calibration(calibration)
+        self._sync_scale_controls(calibration)
+        self._reload_current_page_overlays()
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+
+    def set_unit(self, unit: MeasureUnit) -> None:
+        """Set the active measurement display unit."""
+        self._session.set_unit(unit)
+        self._canvas.set_unit(unit)
+        idx = self._unit_combo.findData(unit)
+        if idx >= 0 and self._unit_combo.currentIndex() != idx:
+            self._unit_combo.blockSignals(True)
+            self._unit_combo.setCurrentIndex(idx)
+            self._unit_combo.blockSignals(False)
+
+    def go_to_page(self, index_0based: int) -> None:
+        """Navigate to ``index_0based`` if valid."""
+        if self._session.page_count == 0:
+            return
+        if index_0based < 0 or index_0based >= self._session.page_count:
+            return
+        if index_0based == self._current_page_index and self._canvas.page_item is not None:
+            return
+        self._current_page_index = index_0based
+        self._load_current_page()
+        self._thumbnails.select_page(index_0based)
+        self._update_doc_controls()
+        self._refresh_doc_info()
+
+    def add_measurement(self, spec: MeasurementSpec) -> int:
+        """Add a measurement spec to the session and render its overlay if visible."""
+        if self._session.page_count == 0:
+            raise InvalidInputError("No PDF document is currently open.")
+        page_idx = max(0, min(self._session.page_count - 1, spec.page_number - 1))
+        page_uid = self._session.page_uid_at(page_idx)
+        entry = self._session.add_measurement(page_uid, spec, uses_default_scale=True)
+        if page_idx == self._current_page_index:
+            self._canvas.add_measurement_overlay(entry.uid, entry.spec)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+        return entry.uid
+
+    def add_stamp(self, spec: StampSpec) -> int:
+        """Add a stamp spec to the session and render its transformable overlay if visible."""
+        if self._session.page_count == 0:
+            raise InvalidInputError("No PDF document is currently open.")
+        page_idx = max(0, min(self._session.page_count - 1, spec.placement.page_number - 1))
+        page_uid = self._session.page_uid_at(page_idx)
+        entry = self._session.add_stamp(page_uid, spec)
+        if page_idx == self._current_page_index:
+            self._canvas.add_stamp_overlay(entry.uid, entry.spec)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+        return entry.uid
+
+    def edit_element(self, kind: str, uid: int) -> None:
+        """Open the Properties panel in live-edit mode for ``(kind, uid)``."""
+        if kind == "stamp":
+            entry = self._session.get_stamp(uid)
+            if entry is None:
+                return
+            self._editing_target = ("stamp", uid)
+            self._load_stamp_into_controls(entry.spec)
+        elif kind == "measurement":
+            meas = self._session.get_measurement(uid)
+            if meas is None:
+                return
+            self._editing_target = ("measurement", uid)
+            self._load_measurement_into_controls(meas.spec)
+        else:
+            return
+
+        self._canvas.select_overlay(kind, uid)
+        self._update_edit_mode_ui()
+        self.set_properties_visible(True)
+
+    def rotate_current_page(self, degrees: int = 90) -> None:
+        """Rotate the current page in memory without modifying the source file on disk."""
+        if self._session.page_count == 0:
+            return
+        self._session.rotate_page(self._current_page_index, degrees)
+        self._refresh_thumbnails()
+        self._load_current_page()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+
+    def delete_current_page(self) -> None:
+        """Delete the current page in memory without modifying the source file on disk."""
+        if self._session.page_count <= 1:
+            return
+        try:
+            new_idx = self._session.delete_page(self._current_page_index)
+        except Exception as exc:
+            self._emit_error(str(exc))
+            return
+        self._current_page_index = new_idx
+        self._editing_target = None
+        self._refresh_thumbnails()
+        self._load_current_page()
+        self._update_doc_controls()
+        self._update_edit_mode_ui()
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+
+    def move_current_page(self, delta: int) -> None:
+        """Move the current page up/down in memory without modifying the source file on disk."""
+        if self._session.page_count == 0:
+            return
+        new_idx = self._session.move_page(self._current_page_index, delta)
+        if new_idx == self._current_page_index:
+            return
+        self._current_page_index = new_idx
+        self._refresh_thumbnails()
+        self._load_current_page()
+        self._update_doc_controls()
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+
+    def clear_overlays(self) -> None:
+        """Remove all staged measurements and stamps from the session."""
+        self._session.clear_overlays()
+        self._canvas.clear_overlays()
+        self._editing_target = None
+        self._update_edit_mode_ui()
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+
+    def save_annotated_copy(
+        self,
+        output_path: Path,
+        *,
+        flatten: bool = False,
+        allow_overwrite: bool = False,
+    ) -> OperationResult:
+        """Write a non-destructive copy of the current session state to ``output_path``."""
+        return self._session.save_copy(
+            Path(output_path),
+            flatten=flatten,
+            allow_overwrite=allow_overwrite,
+        )
+
+    # ------------------------------------------------------------------
+    # Drag & drop on tab
+    # ------------------------------------------------------------------
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        """Accept drag operations containing a local PDF file."""
+        if extract_dropped_pdf(event.mimeData().urls()) is not None:
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        """Keep accepting drag moves for local PDF files."""
+        if extract_dropped_pdf(event.mimeData().urls()) is not None:
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        """Open a dropped local PDF file in the session."""
+        pdf_path = extract_dropped_pdf(event.mimeData().urls())
+        if pdf_path is not None:
+            event.acceptProposedAction()
+            self._on_pdf_dropped(pdf_path)
+            return
+        super().dropEvent(event)
+
+    def _on_pdf_dropped(self, path: Path) -> None:
+        try:
+            self.open_document(path)
+        except Exception as exc:
+            self._emit_error(str(exc))
+
+    # ------------------------------------------------------------------
+    # Internal helpers & slots
+    # ------------------------------------------------------------------
+
+    def _doc_key(self) -> str:
+        return f"{self._session.path}::r{self._session.revision}"
+
+    def _refresh_thumbnails(self) -> None:
+        if self._session.page_count == 0:
+            self._thumbnails.clear()
+            return
+        self._thumbnails.populate_session(
+            self._session,
+            self._tile_cache,
+            selected_index=self._current_page_index,
+        )
+
+    def _load_current_page(self) -> None:
+        if self._session.page_count == 0:
+            return
+        page = self._session.get_pymupdf_page(self._current_page_index)
+        self._canvas.set_page(page, self._doc_key(), self._current_page_index, self._tile_cache)
+        self._reload_current_page_overlays()
+
+    def _reload_current_page_overlays(self) -> None:
+        self._canvas.clear_overlays()
+        if self._session.page_count == 0:
+            return
+        page_uid = self._session.page_uid_at(self._current_page_index)
+        for meas in self._session.measurements_for_page(page_uid):
+            self._canvas.add_measurement_overlay(meas.uid, meas.spec)
+        for stamp in self._session.stamps_for_page(page_uid):
+            self._canvas.add_stamp_overlay(stamp.uid, stamp.spec)
+
+    def _sync_scale_controls(self, calibration: ScaleCalibration) -> None:
         self._active_scale_value.setText(calibration.label)
         self._scale_combo.blockSignals(True)
         matched = False
@@ -553,171 +937,14 @@ class PdfViewerTab(QWidget):
             self._scale_combo.setCurrentIndex(self._scale_combo.count() - 1)
         self._scale_combo.blockSignals(False)
 
-    def set_unit(self, unit: MeasureUnit) -> None:
-        """Set the active measurement display unit."""
-        self._unit = unit
-        self._canvas.set_unit(unit)
-        idx = self._unit_combo.findData(unit)
-        if idx >= 0 and self._unit_combo.currentIndex() != idx:
-            self._unit_combo.blockSignals(True)
-            self._unit_combo.setCurrentIndex(idx)
-            self._unit_combo.blockSignals(False)
-
-    def go_to_page(self, index_0based: int) -> None:
-        """Navigate to ``index_0based`` if valid."""
-        if self._doc is None:
-            return
-        if index_0based < 0 or index_0based >= self._doc.page_count:
-            return
-        if index_0based == self._current_page_index and self._canvas.page_item is not None:
-            return
-        self._current_page_index = index_0based
-        self._load_current_page()
-        self._thumbnails.select_page(index_0based)
-        self._update_doc_controls()
-        self._refresh_doc_info()
-
-    def add_measurement(self, spec: MeasurementSpec) -> None:
-        """Add a measurement spec and render its overlay if on the visible page."""
-        idx = len(self._measurements)
-        self._measurements.append(spec)
-        if spec.page_number == self._current_page_index + 1:
-            self._canvas.add_measurement_overlay(spec, idx)
-        self._refresh_overlays_list()
-
-    def add_stamp(self, spec: StampSpec) -> None:
-        """Add a stamp spec and render its movable overlay if on the visible page."""
-        idx = len(self._stamps)
-        self._stamps.append(spec)
-        if spec.placement.page_number == self._current_page_index + 1:
-            self._canvas.add_stamp_overlay(spec, idx)
-        self._refresh_overlays_list()
-
-    def clear_overlays(self) -> None:
-        """Remove all staged measurements and stamps."""
-        self._measurements.clear()
-        self._stamps.clear()
-        self._canvas.clear_overlays()
-        self._refresh_overlays_list()
-
-    def save_annotated_copy(
-        self,
-        output_path: Path,
-        *,
-        flatten: bool = False,
-        allow_overwrite: bool = False,
-    ) -> OperationResult:
-        """Write a non-destructive copy with staged overlays and optional flattening."""
-        if self._doc_path is None:
-            raise InvalidInputError("No PDF document is currently open.")
-
-        input_path = self._doc_path
-        resolved_output = ensure_safe_output_path(
-            Path(output_path),
-            [input_path],
-            allow_overwrite=allow_overwrite,
-        )
-
-        measurements = list(self._measurements)
-        stamps = list(self._stamps)
-
-        steps: list[str] = []
-        if measurements:
-            steps.append("measurements")
-        if stamps:
-            steps.append("stamps")
-        if flatten:
-            steps.append("flatten")
-
-        if not steps:
-            with atomic_output_path(resolved_output) as tmp_path:
-                shutil.copy2(input_path, tmp_path)
-            return OperationResult(
-                operation="save_annotated_copy",
-                input_paths=(input_path,),
-                output_paths=(resolved_output,),
-                status=OperationStatus.SUCCESS,
-                metrics={"steps_executed": 0, "measurements_applied": 0, "stamps_applied": 0},
-            )
-
-        temp_files: list[Path] = []
-        current_in = input_path
-        last_result: OperationResult | None = None
-        try:
-            for idx, step in enumerate(steps):
-                is_last = idx == len(steps) - 1
-                if is_last:
-                    step_out = resolved_output
-                    step_overwrite = allow_overwrite
-                else:
-                    step_out = resolved_output.parent / (
-                        f".{resolved_output.stem}.tmp.{uuid.uuid4().hex}.pdf"
-                    )
-                    temp_files.append(step_out)
-                    step_overwrite = True
-
-                if step == "measurements":
-                    last_result = apply_measurements(
-                        current_in,
-                        step_out,
-                        measurements,
-                        allow_overwrite=step_overwrite,
-                    )
-                elif step == "stamps":
-                    last_result = apply_stamps(
-                        current_in,
-                        step_out,
-                        stamps,
-                        allow_overwrite=step_overwrite,
-                    )
-                elif step == "flatten":
-                    last_result = flatten_pdf(
-                        current_in,
-                        step_out,
-                        FlattenConfig(
-                            mode=FlattenMode.VECTOR,
-                            allow_overwrite=step_overwrite,
-                        ),
-                    )
-                current_in = step_out
-        finally:
-            for tmp in temp_files:
-                tmp.unlink(missing_ok=True)
-
-        assert last_result is not None
-        merged_metrics = dict(last_result.metrics)
-        merged_metrics["measurements_applied"] = len(measurements)
-        merged_metrics["stamps_applied"] = len(stamps)
-        merged_metrics["flattened"] = flatten
-        return OperationResult(
-            operation=last_result.operation,
-            input_paths=(input_path,),
-            output_paths=(resolved_output,),
-            status=last_result.status,
-            warnings=last_result.warnings,
-            metrics=merged_metrics,
-        )
-
-    # ------------------------------------------------------------------
-    # Internal helpers & slots
-    # ------------------------------------------------------------------
-
-    def _load_current_page(self) -> None:
-        if self._doc is None:
-            return
-        page = self._doc[self._current_page_index]
-        self._canvas.set_page(page, self._doc_key, self._current_page_index, self._tile_cache)
-        page_num = self._current_page_index + 1
-        for idx, spec in enumerate(self._measurements):
-            if spec.page_number == page_num:
-                self._canvas.add_measurement_overlay(spec, idx)
-        for idx, spec in enumerate(self._stamps):
-            if spec.placement.page_number == page_num:
-                self._canvas.add_stamp_overlay(spec, idx)
+    def _update_save_button_label(self) -> None:
+        base = self._t("viewer_save_copy")
+        suffix = " *" if self._session.is_dirty else ""
+        self._save_btn.setText(f"{base}{suffix}")
 
     def _update_doc_controls(self) -> None:
-        has_doc = self._doc is not None and self._doc.page_count > 0
-        count = self._doc.page_count if self._doc is not None else 0
+        count = self._session.page_count
+        has_doc = count > 0
         self._save_btn.setEnabled(has_doc)
         self._prev_btn.setEnabled(has_doc and self._current_page_index > 0)
         self._next_btn.setEnabled(has_doc and self._current_page_index < count - 1)
@@ -734,27 +961,63 @@ class PdfViewerTab(QWidget):
         self._page_total_label.setText(f"/ {count}")
 
     def _refresh_doc_info(self) -> None:
-        if self._doc is None or self._doc_path is None:
+        if self._session.page_count == 0 or self._session.path is None:
             self._doc_info_label.setText(self._t("viewer_no_document"))
             return
-        page = self._doc[self._current_page_index]
+        page = self._session.get_pymupdf_page(self._current_page_index)
         w_mm = page.rect.width * 25.4 / 72.0
         h_mm = page.rect.height * 25.4 / 72.0
-        self._doc_info_label.setText(f"{self._doc_path.name} — {w_mm:.0f} × {h_mm:.0f} mm")
+        dirty_mark = "*" if self._session.is_dirty else ""
+        scale_lbl = self._session.default_calibration.label
+        self._doc_info_label.setText(
+            f"{self._session.path.name}{dirty_mark} — {w_mm:.0f} × {h_mm:.0f} mm — {scale_lbl}"
+        )
 
     def _refresh_overlays_list(self) -> None:
         self._overlays_list.clear()
-        for idx, spec in enumerate(self._measurements):
-            val = evaluate_measurement(spec)
-            label = f"P{spec.page_number} | {spec.kind.value}: {val.formatted}"
+        for meas in self._session.all_measurements():
+            disp_idx = self._session.display_index_for_uid(meas.page_uid)
+            page_num = (disp_idx + 1) if disp_idx is not None else meas.spec.page_number
+            val = evaluate_measurement(meas.spec)
+            shown = meas.spec.label_override if meas.spec.label_override else val.formatted
+            label = f"P{page_num} | {meas.spec.kind.value}: {shown}"
             item = QListWidgetItem(label)
-            item.setData(Qt.ItemDataRole.UserRole, ("measurement", idx))
+            item.setData(Qt.ItemDataRole.UserRole, ("measurement", meas.uid))
             self._overlays_list.addItem(item)
-        for idx, spec in enumerate(self._stamps):
-            label = f"P{spec.placement.page_number} | {_stamp_display_label(spec, self._lang)}"
+        for stamp in self._session.all_stamps():
+            disp_idx = self._session.display_index_for_uid(stamp.page_uid)
+            page_num = (disp_idx + 1) if disp_idx is not None else stamp.spec.placement.page_number
+            label = f"P{page_num} | {_stamp_display_label(stamp.spec, self._lang)}"
             item = QListWidgetItem(label)
-            item.setData(Qt.ItemDataRole.UserRole, ("stamp", idx))
+            item.setData(Qt.ItemDataRole.UserRole, ("stamp", stamp.uid))
             self._overlays_list.addItem(item)
+
+    def _update_edit_mode_ui(self) -> None:
+        if self._editing_target is None:
+            self._props_title_label.setText(self._t("viewer_props_title"))
+            self._edit_banner.setVisible(False)
+            self._meas_edit_group.setVisible(False)
+            self._stamp_group.setVisible(True)
+            return
+
+        kind, _uid = self._editing_target
+        self._edit_banner.setVisible(True)
+        if kind == "stamp":
+            title = self._t("viewer_props_edit_stamp")
+            self._props_title_label.setText(title)
+            self._edit_banner_lbl.setText(title)
+            self._meas_edit_group.setVisible(False)
+            self._stamp_group.setVisible(True)
+        else:
+            title = self._t("viewer_props_edit_measurement")
+            self._props_title_label.setText(title)
+            self._edit_banner_lbl.setText(title)
+            self._meas_edit_group.setVisible(True)
+            self._stamp_group.setVisible(False)
+
+    def _exit_edit_mode(self) -> None:
+        self._editing_target = None
+        self._update_edit_mode_ui()
 
     def _update_stamp_kind_ui(self) -> None:
         kind = self._stamp_kind_combo.currentData()
@@ -772,6 +1035,49 @@ class PdfViewerTab(QWidget):
         self._stamp_date_cb.setVisible(not is_image)
         self._stamp_signer_lbl.setVisible(not is_image)
         self._stamp_signer_edit.setVisible(not is_image)
+
+    def _load_stamp_into_controls(self, spec: StampSpec) -> None:
+        self._syncing_controls = True
+        try:
+            idx = self._stamp_kind_combo.findData(spec.kind)
+            if idx >= 0:
+                self._stamp_kind_combo.setCurrentIndex(idx)
+            if spec.preset is not None:
+                p_idx = self._stamp_preset_combo.findData(spec.preset)
+                if p_idx >= 0:
+                    self._stamp_preset_combo.setCurrentIndex(p_idx)
+            self._stamp_text_edit.setText(spec.text or "")
+            self._stamp_image_edit.setText(str(spec.image_path) if spec.image_path else "")
+            self._stamp_date_cb.setChecked(spec.include_date)
+            self._stamp_signer_edit.setText(spec.signer or "")
+            self._stamp_width_spin.setValue(float(spec.placement.width))
+            self._stamp_height_spin.setValue(float(spec.placement.height))
+            self._stamp_rot_spin.setValue(float(spec.placement.rotation))
+            self._stamp_opacity_spin.setValue(round(spec.placement.opacity * 100))
+            self._stamp_as_annot_cb.setChecked(spec.as_annotation)
+            self._update_stamp_kind_ui()
+        finally:
+            self._syncing_controls = False
+
+    def _load_measurement_into_controls(self, spec: MeasurementSpec) -> None:
+        self._syncing_controls = True
+        try:
+            u_idx = self._meas_unit_combo.findData(spec.unit)
+            if u_idx >= 0:
+                self._meas_unit_combo.setCurrentIndex(u_idx)
+            self._meas_label_edit.setText(spec.label_override or "")
+            self._meas_width_spin.setValue(float(spec.line_width))
+
+            is_distance = spec.kind is MeasurementKind.DISTANCE
+            self._meas_ref_lbl.setVisible(is_distance)
+            self._meas_ref_spin.setVisible(is_distance)
+            self._meas_apply_scale_btn.setVisible(is_distance)
+            if is_distance:
+                val = evaluate_measurement(spec)
+                self._meas_ref_spin.setValue(max(0.001, val.value_in_unit))
+                self._meas_ref_spin.setSuffix(f" {spec.unit.value}")
+        finally:
+            self._syncing_controls = False
 
     def _on_zoom_changed(self, factor: float) -> None:
         self._zoom_label.setText(f"{round(factor * 100)}%")
@@ -791,7 +1097,7 @@ class PdfViewerTab(QWidget):
             self._emit_error(str(exc))
 
     def _on_save_clicked(self) -> None:
-        if self._doc_path is None:
+        if self._session.path is None:
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -808,21 +1114,29 @@ class PdfViewerTab(QWidget):
     def _on_scale_preset_changed(self, _index: int) -> None:
         data = self._scale_combo.currentData()
         if isinstance(data, (int, float)):
-            self._calibration = ScaleCalibration.from_ratio(float(data))
-            self._canvas.set_calibration(self._calibration)
-            self._active_scale_value.setText(self._calibration.label)
+            cal = ScaleCalibration.from_ratio(float(data))
+            self._canvas.set_calibration(cal)
+            self._active_scale_value.setText(cal.label)
+
+    def _on_set_default_scale_clicked(self) -> None:
+        data = self._scale_combo.currentData()
+        if isinstance(data, (int, float)):
+            cal = ScaleCalibration.from_ratio(float(data))
+        else:
+            cal = self._session.default_calibration
+        self.set_default_file_scale(cal, update_existing=True)
 
     def _on_unit_changed(self, _index: int) -> None:
         unit = self._unit_combo.currentData()
         if isinstance(unit, MeasureUnit):
-            self._unit = unit
+            self._session.set_unit(unit)
             self._canvas.set_unit(unit)
 
     def _on_calibration_segment_picked(self, p1: Point2D, p2: Point2D) -> None:
         length, ok = QInputDialog.getDouble(
             self,
             self._t("viewer_calibrate_dialog_title"),
-            self._t("viewer_calibrate_dialog_prompt").format(unit=self._unit.value),
+            self._t("viewer_calibrate_dialog_prompt").format(unit=self._session.unit.value),
             1.0,
             0.0001,
             1_000_000.0,
@@ -831,12 +1145,133 @@ class PdfViewerTab(QWidget):
         if not ok:
             return
         try:
-            cal = ScaleCalibration.from_reference_segment(p1, p2, length, self._unit)
+            cal = ScaleCalibration.from_reference_segment(p1, p2, length, self._session.unit)
         except Exception as exc:
             self._emit_error(str(exc))
             return
-        self.set_calibration(cal)
+        self.set_default_file_scale(cal, update_existing=True)
         self.set_mode(ViewerMode.DISTANCE)
+
+    def _on_meas_editor_changed(self, *_args: object) -> None:
+        if self._syncing_controls:
+            return
+        if self._editing_target is None or self._editing_target[0] != "measurement":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_measurement(uid)
+        if entry is None:
+            return
+
+        unit_data = self._meas_unit_combo.currentData()
+        new_unit = unit_data if isinstance(unit_data, MeasureUnit) else entry.spec.unit
+        raw_label = self._meas_label_edit.text().strip()
+        new_label = raw_label if raw_label else None
+        new_width = float(self._meas_width_spin.value())
+
+        updated = replace(
+            entry.spec,
+            unit=new_unit,
+            label_override=new_label,
+            line_width=new_width,
+        )
+        self._session.update_measurement(uid, updated)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_measurement_overlay(uid, updated)
+        if updated.kind is MeasurementKind.DISTANCE:
+            self._meas_ref_spin.setSuffix(f" {new_unit.value}")
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+
+    def _on_apply_ref_length_scale(self) -> None:
+        if self._editing_target is None or self._editing_target[0] != "measurement":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_measurement(uid)
+        if entry is None or entry.spec.kind is not MeasurementKind.DISTANCE:
+            return
+        p1, p2 = entry.spec.points
+        length = float(self._meas_ref_spin.value())
+        unit = entry.spec.unit
+        try:
+            cal = ScaleCalibration.from_reference_segment(p1, p2, length, unit)
+        except Exception as exc:
+            self._emit_error(str(exc))
+            return
+        self.set_default_file_scale(cal, update_existing=True)
+
+    def _on_stamp_kind_changed(self, _index: int) -> None:
+        self._update_stamp_kind_ui()
+        self._on_stamp_control_changed()
+
+    def _on_stamp_control_changed(self, *_args: object) -> None:
+        if self._syncing_controls:
+            return
+        if self._editing_target is None or self._editing_target[0] != "stamp":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_stamp(uid)
+        if entry is None:
+            return
+
+        kind_data = self._stamp_kind_combo.currentData()
+        kind = kind_data if isinstance(kind_data, StampKind) else entry.spec.kind
+        new_placement = replace(
+            entry.spec.placement,
+            width=float(self._stamp_width_spin.value()),
+            height=float(self._stamp_height_spin.value()),
+            rotation=float(self._stamp_rot_spin.value()),
+            opacity=self._stamp_opacity_spin.value() / 100.0,
+        )
+
+        if kind is StampKind.PRESET:
+            preset_data = self._stamp_preset_combo.currentData()
+            preset = preset_data if isinstance(preset_data, StampPreset) else StampPreset.APPROVED
+            updated = StampSpec(
+                kind=StampKind.PRESET,
+                placement=new_placement,
+                preset=preset,
+                lang=self._lang,
+                include_date=self._stamp_date_cb.isChecked(),
+                date_str=entry.spec.date_str,
+                signer=self._stamp_signer_edit.text().strip() or None,
+                as_annotation=self._stamp_as_annot_cb.isChecked(),
+                color=entry.spec.color,
+            )
+        elif kind is StampKind.TEXT:
+            text = self._stamp_text_edit.text().strip()
+            if not text:
+                return
+            updated = StampSpec(
+                kind=StampKind.TEXT,
+                placement=new_placement,
+                text=text,
+                lang=self._lang,
+                include_date=self._stamp_date_cb.isChecked(),
+                date_str=entry.spec.date_str,
+                signer=self._stamp_signer_edit.text().strip() or None,
+                as_annotation=self._stamp_as_annot_cb.isChecked(),
+                color=entry.spec.color,
+            )
+        else:
+            img_text = self._stamp_image_edit.text().strip()
+            if not img_text:
+                return
+            updated = StampSpec(
+                kind=StampKind.IMAGE,
+                placement=new_placement,
+                image_path=Path(img_text),
+                lang=self._lang,
+                as_annotation=self._stamp_as_annot_cb.isChecked(),
+                color=entry.spec.color,
+            )
+
+        self._session.update_stamp(uid, updated)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_stamp_overlay(uid, updated)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
 
     def _on_browse_stamp_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -847,6 +1282,7 @@ class PdfViewerTab(QWidget):
         )
         if path:
             self._stamp_image_edit.setText(path)
+            self._on_stamp_control_changed()
 
     def _build_stamp_spec(self, pt: Point2D) -> StampSpec | None:
         kind = self._stamp_kind_combo.currentData()
@@ -904,7 +1340,7 @@ class PdfViewerTab(QWidget):
         )
 
     def _on_stamp_place_requested(self, pt: Point2D) -> None:
-        if self._doc is None:
+        if self._session.page_count == 0:
             return
         try:
             spec = self._build_stamp_spec(pt)
@@ -914,9 +1350,34 @@ class PdfViewerTab(QWidget):
         if spec is not None:
             self.add_stamp(spec)
 
-    def _on_stamp_moved(self, index: int, updated_spec: object) -> None:
-        if 0 <= index < len(self._stamps) and isinstance(updated_spec, StampSpec):
-            self._stamps[index] = updated_spec
+    def _on_canvas_stamp_changed(self, uid: int, updated_spec: object) -> None:
+        if not isinstance(updated_spec, StampSpec):
+            return
+        if self._session.get_stamp(uid) is None:
+            return
+        self._session.update_stamp(uid, updated_spec)
+        if self._editing_target == ("stamp", uid):
+            self._load_stamp_into_controls(updated_spec)
+        self._update_save_button_label()
+        self._refresh_doc_info()
+
+    def _on_canvas_element_selected(self, kind: str, uid: int) -> None:
+        # Highlight matching row in the overlays list without opening properties automatically.
+        for row in range(self._overlays_list.count()):
+            item = self._overlays_list.item(row)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == (kind, uid):
+                self._overlays_list.blockSignals(True)
+                self._overlays_list.setCurrentRow(row)
+                self._overlays_list.blockSignals(False)
+                break
+
+    def _on_overlay_list_double_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, tuple) or len(data) != 2:
+            return
+        kind, uid = data
+        if isinstance(kind, str) and isinstance(uid, int):
+            self.edit_element(kind, uid)
 
     def _on_delete_selected_overlay(self) -> None:
         item = self._overlays_list.currentItem()
@@ -925,59 +1386,74 @@ class PdfViewerTab(QWidget):
         data = item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(data, tuple) or len(data) != 2:
             return
-        kind, idx = data
-        if kind == "measurement" and 0 <= idx < len(self._measurements):
-            self._measurements.pop(idx)
-        elif kind == "stamp" and 0 <= idx < len(self._stamps):
-            self._stamps.pop(idx)
-        self._load_current_page()
-        self._refresh_overlays_list()
+        kind, uid = data
+        removed = False
+        if kind == "measurement":
+            removed = self._session.remove_measurement(uid)
+        elif kind == "stamp":
+            removed = self._session.remove_stamp(uid)
+        if removed:
+            self._canvas.remove_overlay(kind, uid)
+            if self._editing_target == (kind, uid):
+                self._editing_target = None
+                self._update_edit_mode_ui()
+            self._refresh_overlays_list()
+            self._update_save_button_label()
+            self._refresh_doc_info()
+
+    def _current_page_uid(self) -> int | None:
+        if self._session.page_count == 0:
+            return None
+        return self._session.page_uid_at(self._current_page_index)
 
     # ------------------------------------------------------------------
-    # Thumbnail quick-edit actions (always non-destructive)
+    # Thumbnail quick-edit actions (in-memory, NO save dialog!)
     # ------------------------------------------------------------------
-
-    def _prompt_save_path(self) -> Path | None:
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            self._t("dialog_save_pdf"),
-            "",
-            self._t("filter_pdf"),
-        )
-        return Path(path) if path else None
 
     def _on_thumb_rotate(self, page_num: int, angle: int) -> None:
-        if self._doc_path is None:
+        idx = page_num - 1
+        if idx < 0 or idx >= self._session.page_count:
             return
-        out_path = self._prompt_save_path()
-        if out_path is None:
-            return
-        in_path = self._doc_path
-        self._start_worker(lambda: rotate_pages(in_path, out_path, angle, pages=str(page_num)))
+        self._session.rotate_page(idx, angle)
+        self._refresh_thumbnails()
+        if idx == self._current_page_index:
+            self._load_current_page()
+        self._update_save_button_label()
+        self._refresh_doc_info()
 
     def _on_thumb_move(self, page_num: int, delta: int) -> None:
-        if self._doc_path is None or self._doc is None:
+        idx = page_num - 1
+        if idx < 0 or idx >= self._session.page_count:
             return
-        target_idx = (page_num - 1) + delta
-        if target_idx < 0 or target_idx >= self._doc.page_count:
+        new_idx = self._session.move_page(idx, delta)
+        if new_idx == idx:
             return
-        out_path = self._prompt_save_path()
-        if out_path is None:
-            return
-        order = list(range(1, self._doc.page_count + 1))
-        src_idx = page_num - 1
-        order[src_idx], order[target_idx] = order[target_idx], order[src_idx]
-        in_path = self._doc_path
-        self._start_worker(lambda: reorder_pages(in_path, out_path, order))
+        self._current_page_index = new_idx
+        self._refresh_thumbnails()
+        self._load_current_page()
+        self._update_doc_controls()
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
 
     def _on_thumb_delete(self, page_num: int) -> None:
-        if self._doc_path is None or self._doc is None or self._doc.page_count <= 1:
+        idx = page_num - 1
+        if idx < 0 or idx >= self._session.page_count or self._session.page_count <= 1:
             return
-        out_path = self._prompt_save_path()
-        if out_path is None:
+        try:
+            new_idx = self._session.delete_page(idx)
+        except Exception as exc:
+            self._emit_error(str(exc))
             return
-        in_path = self._doc_path
-        self._start_worker(lambda: delete_pages(in_path, out_path, str(page_num)))
+        self._current_page_index = new_idx
+        self._editing_target = None
+        self._refresh_thumbnails()
+        self._load_current_page()
+        self._update_doc_controls()
+        self._update_edit_mode_ui()
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
 
     # ------------------------------------------------------------------
     # Background worker bridge & cleanup

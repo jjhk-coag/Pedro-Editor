@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pymupdf
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QGridLayout,
+    QHBoxLayout,
     QLabel,
     QListView,
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.viewer.tile_cache import DEFAULT_THUMBNAIL_MAX_DIM, PdfTileCache
+
+if TYPE_CHECKING:
+    from pedro_editor.ui.viewer.document_session import DocumentSession
 
 
 class ThumbnailSidebar(QWidget):
@@ -27,23 +34,34 @@ class ThumbnailSidebar(QWidget):
     rotate_requested = Signal(int, int)
     move_requested = Signal(int, int)
     delete_requested = Signal(int)
+    close_requested = Signal()
 
     def __init__(self, lang: str = DEFAULT_LANGUAGE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._lang = lang
         self._page_count = 0
-        self.setMinimumWidth(168)
-        self.setMaximumWidth(230)
+        self.setMinimumWidth(0)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(6)
 
+        header = QHBoxLayout()
+        header.setContentsMargins(2, 0, 0, 0)
+        header.setSpacing(4)
         self._title_label = QLabel()
         font = self._title_label.font()
         font.setBold(True)
         self._title_label.setFont(font)
-        layout.addWidget(self._title_label)
+        header.addWidget(self._title_label, stretch=1)
+
+        self._close_btn = QToolButton()
+        self._close_btn.setText("×")
+        self._close_btn.setAutoRaise(True)
+        self._close_btn.setFixedSize(22, 22)
+        self._close_btn.clicked.connect(self.close_requested.emit)
+        header.addWidget(self._close_btn)
+        layout.addLayout(header)
 
         self._list = QListWidget()
         self._list.setViewMode(QListView.ViewMode.IconMode)
@@ -78,6 +96,32 @@ class ThumbnailSidebar(QWidget):
         layout.addLayout(btn_grid)
 
         self.retranslate_ui(lang)
+        self._update_button_states()
+
+    def populate_session(
+        self,
+        session: DocumentSession,
+        cache: PdfTileCache,
+        *,
+        max_dim: int = DEFAULT_THUMBNAIL_MAX_DIM,
+        selected_index: int = 0,
+    ) -> None:
+        """Populate thumbnail list from an in-memory :class:`DocumentSession`."""
+        self._list.blockSignals(True)
+        self._list.clear()
+        self._page_count = session.page_count
+        doc_key = f"{session.path}::r{session.revision}"
+        for idx in range(session.page_count):
+            page = session.get_pymupdf_page(idx)
+            thumb_img = cache.get_thumbnail(page, doc_key, idx, max_dim=max_dim)
+            pixmap = QPixmap.fromImage(thumb_img)
+            item = QListWidgetItem(QIcon(pixmap), str(idx + 1))
+            item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
+            self._list.addItem(item)
+        if session.page_count > 0:
+            clamped = max(0, min(session.page_count - 1, selected_index))
+            self._list.setCurrentRow(clamped)
+        self._list.blockSignals(False)
         self._update_button_states()
 
     def populate(
@@ -126,6 +170,7 @@ class ThumbnailSidebar(QWidget):
         """Update sidebar labels and button captions for ``lang``."""
         self._lang = lang
         self._title_label.setText(tr("viewer_pages_title", lang))
+        self._close_btn.setToolTip(tr("viewer_close_panel", lang))
         self._rotate_btn.setText(tr("viewer_thumb_rotate", lang))
         self._move_up_btn.setText(tr("viewer_thumb_up", lang))
         self._move_down_btn.setText(tr("viewer_thumb_down", lang))

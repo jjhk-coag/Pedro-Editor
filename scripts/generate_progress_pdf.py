@@ -15,8 +15,8 @@ import pymupdf
 from pedro_editor.core.io_utils import atomic_output_path
 
 FONTS_DIR = Path("C:/Windows/Fonts")
-DEFAULT_DATA_PATH = Path("docs/milestones/progress_data.json")
-DEFAULT_OUTPUT_PATH = Path("docs/milestones/PROGRESS_REPORT.pdf")
+DEFAULT_DATA_PATH = Path("reports/milestones/progress_data.json")
+DEFAULT_OUTPUT_PATH = Path("reports/milestones/PROGRESS_REPORT.pdf")
 
 STATUS_META: dict[str, tuple[str, str, str, str]] = {
     "done": ("DONE", "#14532D", "#DCFCE7", "#86EFAC"),
@@ -351,10 +351,10 @@ def _render_html(data: dict[str, Any]) -> str:
   {test_history_html}
 
   <div class="note">
-    Auto-generated from <b>docs/milestones/progress_data.json</b>.
+    Auto-generated from <b>reports/milestones/progress_data.json</b>.
     Technical details, architecture decisions (ADRs), and commit history are maintained in
     <b>docs/ARCHITECTURE.md</b>, <b>docs/DECISIONS_LOG.md</b>, and
-    <b>docs/milestones/MILESTONE_REPORT.md</b>.
+    <b>reports/milestones/MILESTONE_REPORT.md</b>.
   </div>
 </body>
 </html>"""

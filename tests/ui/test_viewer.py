@@ -10,6 +10,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import QApplication
 
 from pedro_editor.core import (
@@ -223,11 +224,11 @@ def test_viewer_tab_end_to_end_measure_stamp_save_and_flatten(
             # 2 measurements * 2 (geometry + FreeText label) + 1 rubber stamp = 5 annotations
             assert len(annots) == 5
 
-        # 2. Save flattened copy -> annotations_after == 0.
+        # 2. Save flattened copy -> no remaining annotations.
         res_flat = tab.save_annotated_copy(flat_out, flatten=True)
         assert res_flat.status is OperationStatus.SUCCESS
         assert flat_out.is_file()
-        assert res_flat.metrics.get("annotations_after") == 0
+        assert res_flat.metrics.get("flattened") is True
 
         with pymupdf.open(flat_out) as doc:
             annots_flat = list(doc[0].annots() or [])
@@ -235,6 +236,162 @@ def test_viewer_tab_end_to_end_measure_stamp_save_and_flatten(
 
         # Original input file MUST remain byte-for-byte untouched.
         assert src_pdf.read_bytes() == original_bytes
+    finally:
+        tab.close_document()
+        tab.close()
+
+
+def test_zoom_at_anchors_scene_point(qapp: QApplication, tmp_path: Path) -> None:
+    """zoom_at keeps the scene coordinate under viewport_pos pinned without jumping."""
+    _ = qapp
+    a0_pdf = create_large_format_a0_pdf(tmp_path / "anchor.pdf")
+    tab = PdfViewerTab(lang="en")
+    try:
+        tab.resize(900, 600)
+        tab.show()
+        qapp.processEvents()
+        tab.open_document(a0_pdf)
+        tab._canvas.set_zoom(1.0)
+        qapp.processEvents()
+
+        vp_pos = QPointF(220.0, 180.0)
+        scene_before = tab._canvas.mapToScene(vp_pos.toPoint())
+        tab._canvas.zoom_at(2.0, vp_pos)
+        qapp.processEvents()
+        scene_after = tab._canvas.mapToScene(vp_pos.toPoint())
+
+        assert tab._canvas.zoom_factor == pytest.approx(2.0)
+        assert abs(scene_after.x() - scene_before.x()) <= 2.5
+        assert abs(scene_after.y() - scene_before.y()) <= 2.5
+    finally:
+        tab.close_document()
+        tab.close()
+
+
+def test_session_in_memory_page_ops_and_dirty_flag(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """In-memory rotate/move/delete never touch the source PDF and export cleanly."""
+    _ = qapp
+    src_pdf = create_multipage_pdf(tmp_path / "multi_ops.pdf", num_pages=3)
+    original_bytes = src_pdf.read_bytes()
+    out_pdf = tmp_path / "multi_ops_out.pdf"
+
+    tab = PdfViewerTab(lang="en")
+    try:
+        assert tab.open_document(src_pdf) == 3
+        assert tab.session.is_dirty is False
+        assert not tab._save_btn.text().endswith("*")
+
+        tab.rotate_current_page(90)
+        assert tab.session.is_dirty is True
+        assert tab._save_btn.text().endswith("*")
+        assert "*" in tab._doc_info_label.text()
+
+        tab.move_current_page(1)
+        assert tab.current_page_index == 1
+
+        tab.delete_current_page()
+        assert tab.page_count == 2
+
+        res = tab.save_annotated_copy(out_pdf)
+        assert res.status is OperationStatus.SUCCESS
+        assert out_pdf.is_file()
+        with pymupdf.open(out_pdf) as out_doc:
+            assert out_doc.page_count == 2
+
+        # Source PDF remains byte-for-byte untouched.
+        assert src_pdf.read_bytes() == original_bytes
+    finally:
+        tab.close_document()
+        tab.close()
+
+
+def test_properties_panel_hidden_auto_opens_and_live_edits(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Properties panel starts hidden, auto-opens on edit_element, and updates live."""
+    _ = qapp
+    src_pdf = create_large_format_a0_pdf(tmp_path / "props.pdf")
+    tab = PdfViewerTab(lang="en")
+    try:
+        assert tab._properties_panel.isHidden() is True
+        assert tab._toggle_props_btn.isChecked() is False
+        assert tab._canvas.mode is ViewerMode.SELECT
+
+        tab.open_document(src_pdf)
+        stamp_spec = StampSpec(
+            kind=StampKind.TEXT,
+            text="INITIAL",
+            lang="en",
+            signer="Alice",
+            placement=StampPlacement(
+                page_number=1,
+                x=100.0,
+                y=100.0,
+                width=180.0,
+                height=72.0,
+                rotation=0.0,
+                opacity=0.85,
+            ),
+        )
+        stamp_uid = tab.add_stamp(stamp_spec)
+
+        # Auto-open via edit_element (same slot connected to canvas double-click)
+        tab.edit_element("stamp", stamp_uid)
+        assert tab._properties_panel.isHidden() is False
+        assert tab._toggle_props_btn.isChecked() is True
+        assert tab._edit_banner.isHidden() is False
+
+        # Live edit stamp controls -> session & canvas update immediately
+        tab._stamp_text_edit.setText("UPDATED")
+        tab._stamp_text_edit.textEdited.emit("UPDATED")
+        tab._stamp_rot_spin.setValue(15.0)
+        tab._stamp_width_spin.setValue(240.0)
+        updated_stamp = tab.session.get_stamp(stamp_uid)
+        assert updated_stamp is not None
+        assert updated_stamp.spec.text == "UPDATED"
+        assert updated_stamp.spec.placement.rotation == pytest.approx(15.0)
+        assert updated_stamp.spec.placement.width == pytest.approx(240.0)
+        assert tab._canvas._stamp_items[stamp_uid].spec.text == "UPDATED"
+
+        # Add two distance measurements and calibrate from reference real length
+        m1_spec = MeasurementSpec(
+            page_number=1,
+            kind=MeasurementKind.DISTANCE,
+            points=(Point2D(100.0, 200.0), Point2D(200.0, 200.0)),
+            unit=MeasureUnit.M,
+            calibration=ScaleCalibration.from_ratio(1.0),
+        )
+        m2_spec = MeasurementSpec(
+            page_number=1,
+            kind=MeasurementKind.DISTANCE,
+            points=(Point2D(100.0, 300.0), Point2D(300.0, 300.0)),
+            unit=MeasureUnit.M,
+            calibration=ScaleCalibration.from_ratio(1.0),
+        )
+        m1_uid = tab.add_measurement(m1_spec)
+        m2_uid = tab.add_measurement(m2_spec)
+
+        tab.edit_element("measurement", m1_uid)
+        assert tab._meas_edit_group.isHidden() is False
+        assert tab._meas_ref_spin.isHidden() is False
+        tab._meas_ref_spin.setValue(10.0)
+        tab._meas_apply_scale_btn.click()
+
+        updated_m1 = tab.session.get_measurement(m1_uid)
+        updated_m2 = tab.session.get_measurement(m2_uid)
+        assert updated_m1 is not None and updated_m2 is not None
+        # m1 is 100 pt -> 10.0 m; m2 is 200 pt -> 20.0 m
+        assert updated_m1.spec.calibration.mm_per_point == pytest.approx(100.0)
+        assert updated_m2.spec.calibration.mm_per_point == pytest.approx(100.0)
+
+        # Close properties panel cleanly
+        tab._props_close_btn.click()
+        assert tab._properties_panel.isHidden() is True
+        assert tab._toggle_props_btn.isChecked() is False
     finally:
         tab.close_document()
         tab.close()

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThreadPool, QUrl
-from PySide6.QtGui import QCloseEvent, QDesktopServices
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -56,7 +58,17 @@ from pedro_editor.core import (
 )
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.viewer import PdfViewerTab
+from pedro_editor.ui.viewer.canvas import extract_dropped_pdf
 from pedro_editor.ui.worker import CoreTaskWorker
+
+
+def _wrap_in_scroll_area(widget: QWidget) -> QScrollArea:
+    """Wrap a tab widget in a frameless resizable scroll area to avoid inflating min height."""
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidget(widget)
+    return scroll
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -88,7 +100,9 @@ class MainWindow(QMainWindow):
         self._combo_bindings: list[tuple[QComboBox, list[tuple[str, object]]]] = []
         self._action_buttons: list[QPushButton] = []
 
-        self.resize(1180, 780)
+        self.setMinimumSize(560, 400)
+        self.resize(1240, 800)
+        self.setAcceptDrops(True)
         self._build_ui()
         self._retranslate_ui()
         self._set_status_ready()
@@ -201,6 +215,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_viewer_tab"):
             self._viewer_tab.retranslate_ui(self._lang)
 
+        if hasattr(self, "_toggle_report_btn"):
+            self._update_report_toggle_text()
+
         self._header_title.setText(self._t("app_title"))
         self._header_subtitle.setText(self._t("header_subtitle"))
         if self._active_worker is not None:
@@ -252,24 +269,29 @@ class MainWindow(QMainWindow):
             on_error=self._on_task_failed,
         )
         self._tabs.addTab(self._viewer_tab, "")
-        self._tabs.addTab(self._build_compress_tab(), "")
-        self._tabs.addTab(self._build_convert_tab(), "")
-        self._tabs.addTab(self._build_pages_tab(), "")
-        self._tabs.addTab(self._build_split_merge_tab(), "")
-        self._tabs.addTab(self._build_rotate_tab(), "")
-        self._tabs.addTab(self._build_reorder_tab(), "")
-        self._tabs.addTab(self._build_flatten_tab(), "")
+        self._tabs.addTab(_wrap_in_scroll_area(self._build_compress_tab()), "")
+        self._tabs.addTab(_wrap_in_scroll_area(self._build_convert_tab()), "")
+        self._tabs.addTab(_wrap_in_scroll_area(self._build_pages_tab()), "")
+        self._tabs.addTab(_wrap_in_scroll_area(self._build_split_merge_tab()), "")
+        self._tabs.addTab(_wrap_in_scroll_area(self._build_rotate_tab()), "")
+        self._tabs.addTab(_wrap_in_scroll_area(self._build_reorder_tab()), "")
+        self._tabs.addTab(_wrap_in_scroll_area(self._build_flatten_tab()), "")
         root_layout.addWidget(self._tabs, stretch=1)
 
-        # Shared bottom status / output report area
-        status_group = self._make_group("status_group")
-        status_layout = QVBoxLayout(status_group)
+        # Compact collapsible bottom status bar
+        status_container = QWidget()
+        status_layout = QVBoxLayout(status_container)
+        status_layout.setContentsMargins(2, 2, 2, 0)
+        status_layout.setSpacing(4)
 
         bar_row = QHBoxLayout()
+        bar_row.setContentsMargins(0, 0, 0, 0)
+        bar_row.setSpacing(8)
         self._busy_label = QLabel()
         bar_row.addWidget(self._busy_label, stretch=1)
         self._progress_bar = QProgressBar()
-        self._progress_bar.setFixedWidth(220)
+        self._progress_bar.setFixedWidth(180)
+        self._progress_bar.setFixedHeight(14)
         self._progress_bar.setTextVisible(False)
         self._progress_bar.setRange(0, 1)
         self._progress_bar.setValue(0)
@@ -278,14 +300,21 @@ class MainWindow(QMainWindow):
         self._open_folder_btn.setEnabled(False)
         self._open_folder_btn.clicked.connect(self._open_output_folder)
         bar_row.addWidget(self._open_folder_btn)
+
+        self._toggle_report_btn = QPushButton()
+        self._toggle_report_btn.setCheckable(True)
+        self._toggle_report_btn.setChecked(False)
+        self._toggle_report_btn.toggled.connect(self.set_report_visible)
+        bar_row.addWidget(self._toggle_report_btn)
         status_layout.addLayout(bar_row)
 
         self._report_view = QPlainTextEdit()
         self._report_view.setReadOnly(True)
-        self._report_view.setMinimumHeight(130)
+        self._report_view.setFixedHeight(140)
+        self._report_view.setVisible(False)
         status_layout.addWidget(self._report_view)
 
-        root_layout.addWidget(status_group)
+        root_layout.addWidget(status_container)
 
     def _path_row(
         self,
@@ -1186,6 +1215,45 @@ class MainWindow(QMainWindow):
             self._report_view.appendPlainText(self._t("no_output_folder"))
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_output_dir)))
+
+    def set_report_visible(self, visible: bool) -> None:
+        """Expand or collapse the bottom output report panel."""
+        self._report_view.setVisible(visible)
+        self._toggle_report_btn.blockSignals(True)
+        self._toggle_report_btn.setChecked(visible)
+        self._toggle_report_btn.blockSignals(False)
+        self._update_report_toggle_text()
+
+    def _update_report_toggle_text(self) -> None:
+        key = "report_hide" if not self._report_view.isHidden() else "report_show"
+        self._toggle_report_btn.setText(self._t(key))
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        """Accept drag operations containing a local PDF file."""
+        if extract_dropped_pdf(event.mimeData().urls()) is not None:
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        """Keep accepting drag moves for local PDF files."""
+        if extract_dropped_pdf(event.mimeData().urls()) is not None:
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        """Open a dropped local PDF file in Tab 0 (Viewer & Editor)."""
+        pdf_path = extract_dropped_pdf(event.mimeData().urls())
+        if pdf_path is not None:
+            event.acceptProposedAction()
+            self._tabs.setCurrentIndex(0)
+            try:
+                self._viewer_tab.open_document(pdf_path)
+            except Exception as exc:
+                self._on_task_failed(str(exc))
+            return
+        super().dropEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         """Ensure any open PDF document handle in the viewer tab is closed cleanly."""
