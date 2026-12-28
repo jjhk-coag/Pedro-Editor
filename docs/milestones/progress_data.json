@@ -1,10 +1,10 @@
 {
   "project": "Pedro-Editor",
-  "version": "v0.1.0-m3",
-  "milestone": "Milestone 3 — CLI & Bilingual MVP UI (Stage 1 Complete)",
+  "version": "v0.2.0-m4",
+  "milestone": "Milestone 4 — Interactive A1/A0 Viewer, Measurements & Stamps",
   "date": "2026-12-28",
-  "git_tag": "v0.1.0-m3",
-  "tests_summary": "201 / 201 automated tests (PASS) • ruff: 0 errors",
+  "git_tag": "v0.2.0-m4",
+  "tests_summary": "280 / 280 automated tests (PASS) • ruff: 0 errors",
   "test_history": [
     {
       "task": "1. Foundation & safe I/O",
@@ -77,7 +77,35 @@
       "summary": "201/201 passed (7.37s) — ruff clean on main after M3 merge."
     },
     {
-      "task": "10–16. Upcoming tasks (Stages 2–3)",
+      "task": "10. Interactive A1/A0 viewer & thumbnails",
+      "commit": "f994052",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "7/7 UI tests passed (0.49s) — LRU tile cache, A0 clip render, PL/EN, Tab 0."
+    },
+    {
+      "task": "11. Measurement engine (scale, dist, area)",
+      "commit": "1d1a9d5",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "43/43 passed (0.39s) — ratio/ref calibration, Shoelace area, flatten-safe annot."
+    },
+    {
+      "task": "12. Stamp engine (PL/EN, PNG/SVG, /AP /N)",
+      "commit": "f7f2e9c",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "33/33 passed (0.64s) — 6 presets, SVG/PNG/text, custom /AP /N, flatten-safe."
+    },
+    {
+      "task": "Full M4 suite (Tasks 1–12)",
+      "commit": "7df9b8b",
+      "date": "2026-12-28",
+      "result": "PASS",
+      "summary": "280/280 passed (9.10s) — ruff clean on main after M4 merge."
+    },
+    {
+      "task": "13–16. Upcoming tasks (M5 & Stage 3)",
       "commit": "—",
       "date": "—",
       "result": "UNTESTED",
@@ -182,20 +210,32 @@
         {
           "id": 10,
           "title": "PDF viewer window (zoom, pan, thumbnails, smooth A1/A0 scans)",
-          "status": "not_started",
-          "subtasks": []
+          "status": "done",
+          "subtasks": [
+            "Implemented bounded LRU PdfTileCache for clipped 512x512 tile and thumbnail rendering (safe on A0 drawings).",
+            "Built QGraphicsView canvas (TiledPageItem) with mouse-anchored zoom (0.1–8.0×), pan, fit width/page, and ThumbnailSidebar quick actions.",
+            "Integrated PdfViewerTab as Tab 0 in MainWindow with live PL/EN retranslation, background save/flatten, and safe Windows handle cleanup."
+          ]
         },
         {
           "id": 11,
           "title": "Measurement tools (scale calibration, distance, area, PDF markup)",
-          "status": "not_started",
-          "subtasks": []
+          "status": "done",
+          "subtasks": [
+            "Added pure-Python ScaleCalibration (ratio 1:N and reference segment) plus mm/cm/m unit conversions.",
+            "Implemented distance, polyline length, and Shoelace polygon area/perimeter math with interactive canvas drafting.",
+            "Persisted measurements as real PDF annotations (line/polyline/polygon + FreeText callout with superscript ²) surviving vector flattening (43 tests)."
+          ]
         },
         {
           "id": 12,
           "title": "Office & construction stamps (built-in and custom text/PNG/SVG)",
-          "status": "not_started",
-          "subtasks": []
+          "status": "done",
+          "subtasks": [
+            "Added 6 bilingual construction/office presets with Polish UTF-8 TTF rendering, optional date, subtitle, and signer.",
+            "Supported custom text, raster images (PNG/JPG/BMP/WEBP/TIFF), and native PyMuPDF SVG rendering with rotation and opacity.",
+            "Embedded editable PDF_ANNOT_STAMP annotations with custom /AP /N Form XObject surviving vector flattening; draggable live overlays in viewer (33 tests)."
+          ]
         },
         {
           "id": 13,
