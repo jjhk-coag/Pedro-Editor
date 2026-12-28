@@ -192,6 +192,7 @@ class PdfCanvasView(QGraphicsView):
     stamp_place_requested = Signal(object)
     stamp_changed = Signal(int, object)
     measurement_changed = Signal(int, object)
+    measurement_preview = Signal(int, object)
     annotation_created = Signal(object)
     annotation_changed = Signal(int, object)
     redaction_created = Signal(object)
@@ -200,6 +201,7 @@ class PdfCanvasView(QGraphicsView):
     element_selected = Signal(str, int)
     selection_changed_keys = Signal(object)
     selection_cleared = Signal()
+    context_menu_requested = Signal(object, object)
     delete_selected_requested = Signal()
     paste_requested = Signal()
     group_requested = Signal()
@@ -418,6 +420,7 @@ class PdfCanvasView(QGraphicsView):
         item.set_locked(locked)
         item.set_group_id(group_id)
         item.spec_changed.connect(self.measurement_changed.emit)
+        item.spec_preview.connect(self.measurement_preview.emit)
         item.edit_requested.connect(self.element_edit_requested.emit)
         self._measurement_items[uid] = item
         self._scene.addItem(item)
@@ -771,6 +774,22 @@ class PdfCanvasView(QGraphicsView):
             return
 
         if self._mode in (ViewerMode.SELECT, ViewerMode.PAN):
+            if event.button() == Qt.MouseButton.RightButton and self._mode is ViewerMode.SELECT:
+                hit_item = self.itemAt(event.position().toPoint())
+                if hit_item is not None:
+                    data = hit_item.data(0)
+                    if (
+                        isinstance(data, tuple)
+                        and len(data) == 2
+                        and isinstance(data[0], str)
+                        and isinstance(data[1], int)
+                    ) and not hit_item.isSelected():
+                        self.select_overlay(data[0], data[1])
+                keys = self.selected_overlay_keys()
+                if keys:
+                    self.context_menu_requested.emit(event.globalPosition().toPoint(), keys)
+                    event.accept()
+                    return
             super().mousePressEvent(event)
             return
 

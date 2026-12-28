@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -36,6 +36,16 @@ class MeasurementKind(StrEnum):
     DISTANCE = "distance"
     POLYLINE = "polyline"
     AREA = "area"
+
+
+class LineStyle(StrEnum):
+    """Visual stroke style for measurement lines."""
+
+    SOLID = "solid"
+    DASHED = "dashed"
+    DOTTED = "dotted"
+    WAVY = "wavy"
+    DOUBLE = "double"
 
 
 _LENGTH_MM_PER_UNIT.update(
@@ -154,6 +164,9 @@ class MeasurementSpec:
     calibration: ScaleCalibration = field(default_factory=lambda: ScaleCalibration.from_ratio(1.0))
     color: tuple[float, float, float] = (0.85, 0.12, 0.12)
     line_width: float = 1.5
+    line_style: LineStyle = LineStyle.SOLID
+    opacity: float = 1.0
+    comment: str | None = None
     label_override: str | None = None
     author: str = "Pedro-Editor"
 
@@ -183,6 +196,14 @@ class MeasurementSpec:
 
         lw = _validate_positive_number(self.line_width, "line_width")
         object.__setattr__(self, "line_width", lw)
+
+        op = _validate_finite_number(self.opacity, "opacity")
+        if not (0.05 <= op <= 1.0):
+            raise InvalidInputError(f"opacity must be in [0.05, 1.0], got {self.opacity!r}")
+        object.__setattr__(self, "opacity", op)
+
+        if isinstance(self.line_style, str) and not isinstance(self.line_style, LineStyle):
+            object.__setattr__(self, "line_style", LineStyle(self.line_style))
 
         if len(self.color) != 3:
             raise InvalidInputError(
@@ -350,6 +371,52 @@ def _clamped_label_rect(
     return pymupdf.Rect(x0, y0, x0 + width, y0 + height)
 
 
+def resize_measurement_to_length(spec: MeasurementSpec, target_length: float) -> MeasurementSpec:
+    """Return a copy of ``spec`` resized to match ``target_length`` in ``spec.unit``.
+
+    For ``DISTANCE``, keeps ``points[0]`` anchored and moves ``points[1]`` along the
+    current segment direction. For ``POLYLINE``, scales all vertices uniformly around
+    ``points[0]`` to match the requested cumulative length.
+    """
+    length = _validate_positive_number(target_length, "target_length")
+    if spec.kind not in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE):
+        raise InvalidInputError(
+            f"resize_measurement_to_length supports only DISTANCE/POLYLINE, got {spec.kind.value}"
+        )
+    target_pt = (length * _LENGTH_MM_PER_UNIT[spec.unit]) / spec.calibration.mm_per_point
+    pts = spec.points
+    anchor = pts[0]
+
+    if spec.kind is MeasurementKind.DISTANCE:
+        dx = pts[1].x - anchor.x
+        dy = pts[1].y - anchor.y
+        cur_pt = math.hypot(dx, dy)
+        ux, uy = (dx / cur_pt, dy / cur_pt) if cur_pt > 1e-9 else (1.0, 0.0)
+        new_end = Point2D(anchor.x + ux * target_pt, anchor.y + uy * target_pt)
+        return replace(spec, points=(anchor, new_end))
+
+    cur_pt = sum(
+        math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+        for i in range(len(pts) - 1)
+    )
+    if cur_pt <= 1e-9:
+        raise InvalidInputError("Cannot resize a zero-length polyline.")
+    factor = target_pt / cur_pt
+    scaled = tuple(
+        Point2D(anchor.x + (p.x - anchor.x) * factor, anchor.y + (p.y - anchor.y) * factor)
+        for p in pts
+    )
+    return replace(spec, points=scaled)
+
+
+def _border_kwargs(spec: MeasurementSpec) -> dict[str, object]:
+    if spec.line_style is LineStyle.DASHED:
+        return {"width": spec.line_width, "dashes": [6, 4]}
+    if spec.line_style is LineStyle.DOTTED:
+        return {"width": spec.line_width, "dashes": [2, 3]}
+    return {"width": spec.line_width}
+
+
 def apply_measurements(
     input_path: Path,
     output_path: Path,
@@ -392,28 +459,36 @@ def apply_measurements(
                 spec.label_override if spec.label_override is not None else value.formatted
             )
 
+            content_text = (
+                f"{label_text}\n{spec.comment.strip()}"
+                if spec.comment and spec.comment.strip()
+                else label_text
+            )
+
             if spec.kind is MeasurementKind.DISTANCE:
                 p1, p2 = spec.points
                 annot = page.add_line_annot((p1.x, p1.y), (p2.x, p2.y))
                 annot.set_line_ends(pymupdf.PDF_ANNOT_LE_BUTT, pymupdf.PDF_ANNOT_LE_BUTT)
                 annot.set_colors(stroke=spec.color)
-                annot.set_border(width=spec.line_width)
-                annot.set_info(title=spec.author, content=label_text)
+                annot.set_border(**_border_kwargs(spec))
+                annot.set_opacity(spec.opacity)
+                annot.set_info(title=spec.author, content=content_text)
                 annot.update()
                 annotations_added += 1
             elif spec.kind is MeasurementKind.POLYLINE:
                 annot = page.add_polyline_annot([(p.x, p.y) for p in spec.points])
                 annot.set_colors(stroke=spec.color)
-                annot.set_border(width=spec.line_width)
-                annot.set_info(title=spec.author, content=label_text)
+                annot.set_border(**_border_kwargs(spec))
+                annot.set_opacity(spec.opacity)
+                annot.set_info(title=spec.author, content=content_text)
                 annot.update()
                 annotations_added += 1
             else:
                 annot = page.add_polygon_annot([(p.x, p.y) for p in spec.points])
                 annot.set_colors(stroke=spec.color, fill=spec.color)
-                annot.set_opacity(0.22)
-                annot.set_border(width=spec.line_width)
-                annot.set_info(title=spec.author, content=label_text)
+                annot.set_opacity(min(0.22, spec.opacity))
+                annot.set_border(**_border_kwargs(spec))
+                annot.set_info(title=spec.author, content=content_text)
                 annot.update()
                 annotations_added += 1
 

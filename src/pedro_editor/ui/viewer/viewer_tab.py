@@ -7,9 +7,11 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QIODevice, Qt, QThreadPool
+from PySide6.QtCore import QBuffer, QIODevice, QPoint, Qt, QThreadPool
 from PySide6.QtGui import (
     QCloseEvent,
+    QColor,
+    QCursor,
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDockWidget,
     QDoubleSpinBox,
@@ -37,6 +40,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -52,6 +56,7 @@ from pedro_editor.core import (
     AnnotationSpec,
     BookmarkEntry,
     InvalidInputError,
+    LineStyle,
     MeasurementKind,
     MeasurementSpec,
     MeasureUnit,
@@ -63,8 +68,10 @@ from pedro_editor.core import (
     StampPlacement,
     StampPreset,
     StampSpec,
+    TextAlign,
     evaluate_measurement,
     get_preset_stamp_text,
+    resize_measurement_to_length,
 )
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.viewer.canvas import PdfCanvasView, ViewerMode, extract_dropped_pdf
@@ -242,8 +249,11 @@ class PdfViewerTab(QWidget):
         self._toggle_props_btn.setCheckable(True)
         self._toggle_props_btn.setChecked(False)
         self._toggle_props_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._reset_layout_btn = QToolButton()
+        self._reset_layout_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         top_bar.addWidget(self._toggle_thumbs_btn)
         top_bar.addWidget(self._toggle_props_btn)
+        top_bar.addWidget(self._reset_layout_btn)
         root.addLayout(top_bar)
 
         # Row 2: tool mode toolbar (measure, stamp, annotations, redaction)
@@ -425,19 +435,67 @@ class PdfViewerTab(QWidget):
         scale_form.addRow(self._independent_scale_combo)
         layout.addWidget(self._scale_group)
 
-        # Measurement live editor
-        self._meas_edit_group = QGroupBox()
-        meas_form = QFormLayout(self._meas_edit_group)
+        # Measurement live editor — 3 focused categories: Scale, Length, Visual Effects
+        self._meas_edit_group = QWidget()
+        meas_outer = QVBoxLayout(self._meas_edit_group)
+        meas_outer.setContentsMargins(0, 0, 0, 0)
+        meas_outer.setSpacing(6)
+
+        # Category 1: Scale
+        self._meas_cat_scale = QGroupBox()
+        m_scale_form = QFormLayout(self._meas_cat_scale)
         self._meas_unit_lbl = QLabel()
         self._meas_unit_combo = QComboBox()
         self._meas_unit_combo.addItem("m", MeasureUnit.M)
         self._meas_unit_combo.addItem("cm", MeasureUnit.CM)
         self._meas_unit_combo.addItem("mm", MeasureUnit.MM)
-        meas_form.addRow(self._meas_unit_lbl, self._meas_unit_combo)
+        m_scale_form.addRow(self._meas_unit_lbl, self._meas_unit_combo)
 
-        self._meas_label_lbl = QLabel()
-        self._meas_label_edit = QLineEdit()
-        meas_form.addRow(self._meas_label_lbl, self._meas_label_edit)
+        self._meas_scale_combo = QComboBox()
+        for ratio in _SCALE_PRESETS:
+            self._meas_scale_combo.addItem(f"1:{int(ratio)}", ratio)
+        self._meas_scale_combo.addItem("Custom", None)
+        self._meas_scale_lbl = QLabel()
+        m_scale_form.addRow(self._meas_scale_lbl, self._meas_scale_combo)
+
+        self._meas_independent_cb = QCheckBox()
+        m_scale_form.addRow(self._meas_independent_cb)
+
+        self._meas_ref_lbl = QLabel()
+        self._meas_ref_spin = QDoubleSpinBox()
+        self._meas_ref_spin.setRange(0.001, 1_000_000.0)
+        self._meas_ref_spin.setDecimals(3)
+        self._meas_ref_spin.setValue(1.0)
+        m_scale_form.addRow(self._meas_ref_lbl, self._meas_ref_spin)
+
+        self._meas_apply_scale_btn = QPushButton()
+        m_scale_form.addRow(self._meas_apply_scale_btn)
+        meas_outer.addWidget(self._meas_cat_scale)
+
+        # Category 2: Length (exact length resize, ZERO scale options)
+        self._meas_cat_length = QGroupBox()
+        m_len_form = QFormLayout(self._meas_cat_length)
+        self._meas_exact_length_lbl = QLabel()
+        self._meas_exact_length_spin = QDoubleSpinBox()
+        self._meas_exact_length_spin.setRange(0.001, 1_000_000.0)
+        self._meas_exact_length_spin.setDecimals(3)
+        self._meas_exact_length_spin.setValue(1.0)
+        m_len_form.addRow(self._meas_exact_length_lbl, self._meas_exact_length_spin)
+        self._meas_apply_length_btn = QPushButton()
+        m_len_form.addRow(self._meas_apply_length_btn)
+        meas_outer.addWidget(self._meas_cat_length)
+
+        # Category 3: Visual Effects
+        self._meas_cat_visual = QGroupBox()
+        m_vis_form = QFormLayout(self._meas_cat_visual)
+        self._meas_line_style_lbl = QLabel()
+        self._meas_line_style_combo = QComboBox()
+        self._meas_line_style_combo.addItem("", LineStyle.SOLID)
+        self._meas_line_style_combo.addItem("", LineStyle.DASHED)
+        self._meas_line_style_combo.addItem("", LineStyle.DOTTED)
+        self._meas_line_style_combo.addItem("", LineStyle.WAVY)
+        self._meas_line_style_combo.addItem("", LineStyle.DOUBLE)
+        m_vis_form.addRow(self._meas_line_style_lbl, self._meas_line_style_combo)
 
         self._meas_width_lbl = QLabel()
         self._meas_width_spin = QDoubleSpinBox()
@@ -445,34 +503,110 @@ class PdfViewerTab(QWidget):
         self._meas_width_spin.setSingleStep(0.5)
         self._meas_width_spin.setValue(1.5)
         self._meas_width_spin.setSuffix(" pt")
-        meas_form.addRow(self._meas_width_lbl, self._meas_width_spin)
+        m_vis_form.addRow(self._meas_width_lbl, self._meas_width_spin)
 
-        self._meas_independent_cb = QCheckBox()
-        meas_form.addRow(self._meas_independent_cb)
+        self._meas_color_lbl = QLabel()
+        self._meas_color_btn = QPushButton()
+        m_vis_form.addRow(self._meas_color_lbl, self._meas_color_btn)
 
-        self._meas_ref_lbl = QLabel()
-        self._meas_ref_spin = QDoubleSpinBox()
-        self._meas_ref_spin.setRange(0.001, 1_000_000.0)
-        self._meas_ref_spin.setDecimals(3)
-        self._meas_ref_spin.setValue(1.0)
-        meas_form.addRow(self._meas_ref_lbl, self._meas_ref_spin)
+        self._meas_opacity_lbl = QLabel()
+        self._meas_opacity_spin = QSpinBox()
+        self._meas_opacity_spin.setRange(5, 100)
+        self._meas_opacity_spin.setValue(100)
+        self._meas_opacity_spin.setSuffix("%")
+        m_vis_form.addRow(self._meas_opacity_lbl, self._meas_opacity_spin)
 
-        self._meas_apply_scale_btn = QPushButton()
-        meas_form.addRow(self._meas_apply_scale_btn)
+        self._meas_label_lbl = QLabel()
+        self._meas_label_edit = QLineEdit()
+        m_vis_form.addRow(self._meas_label_lbl, self._meas_label_edit)
+
+        self._meas_comment_lbl = QLabel()
+        self._meas_comment_edit = QLineEdit()
+        m_vis_form.addRow(self._meas_comment_lbl, self._meas_comment_edit)
+        meas_outer.addWidget(self._meas_cat_visual)
+
         self._meas_edit_group.setVisible(False)
         layout.addWidget(self._meas_edit_group)
 
-        # Annotation live editor
+        # Annotation live editor (rich typography for TEXT/CALLOUT, filtered by kind)
         self._annot_edit_group = QGroupBox()
         annot_form = QFormLayout(self._annot_edit_group)
         self._annot_text_lbl = QLabel()
         self._annot_text_edit = QLineEdit()
         annot_form.addRow(self._annot_text_lbl, self._annot_text_edit)
+
+        self._annot_font_family_lbl = QLabel()
+        self._annot_font_family_combo = QComboBox()
+        for fam in ("Arial", "Calibri", "Segoe UI", "Times New Roman", "Courier New", "Verdana"):
+            self._annot_font_family_combo.addItem(fam, fam)
+        annot_form.addRow(self._annot_font_family_lbl, self._annot_font_family_combo)
+
         self._annot_font_lbl = QLabel()
         self._annot_font_spin = QDoubleSpinBox()
         self._annot_font_spin.setRange(6.0, 72.0)
         self._annot_font_spin.setValue(12.0)
         annot_form.addRow(self._annot_font_lbl, self._annot_font_spin)
+
+        self._annot_style_lbl = QLabel()
+        style_row = QWidget()
+        style_layout = QHBoxLayout(style_row)
+        style_layout.setContentsMargins(0, 0, 0, 0)
+        style_layout.setSpacing(4)
+        self._annot_bold_btn = QToolButton()
+        self._annot_bold_btn.setText("B")
+        self._annot_bold_btn.setCheckable(True)
+        bf = self._annot_bold_btn.font()
+        bf.setBold(True)
+        self._annot_bold_btn.setFont(bf)
+        self._annot_italic_btn = QToolButton()
+        self._annot_italic_btn.setText("I")
+        self._annot_italic_btn.setCheckable(True)
+        itf = self._annot_italic_btn.font()
+        itf.setItalic(True)
+        self._annot_italic_btn.setFont(itf)
+        self._annot_underline_btn = QToolButton()
+        self._annot_underline_btn.setText("U")
+        self._annot_underline_btn.setCheckable(True)
+        uf = self._annot_underline_btn.font()
+        uf.setUnderline(True)
+        self._annot_underline_btn.setFont(uf)
+        style_layout.addWidget(self._annot_bold_btn)
+        style_layout.addWidget(self._annot_italic_btn)
+        style_layout.addWidget(self._annot_underline_btn)
+        style_layout.addStretch(1)
+        annot_form.addRow(self._annot_style_lbl, style_row)
+
+        self._annot_align_lbl = QLabel()
+        self._annot_align_combo = QComboBox()
+        self._annot_align_combo.addItem("", TextAlign.LEFT)
+        self._annot_align_combo.addItem("", TextAlign.CENTER)
+        self._annot_align_combo.addItem("", TextAlign.RIGHT)
+        self._annot_align_combo.addItem("", TextAlign.JUSTIFY)
+        annot_form.addRow(self._annot_align_lbl, self._annot_align_combo)
+
+        self._annot_text_color_lbl = QLabel()
+        self._annot_text_color_btn = QPushButton()
+        annot_form.addRow(self._annot_text_color_lbl, self._annot_text_color_btn)
+
+        self._annot_bg_color_lbl = QLabel()
+        self._annot_bg_color_btn = QPushButton()
+        annot_form.addRow(self._annot_bg_color_lbl, self._annot_bg_color_btn)
+
+        self._annot_bg_opacity_lbl = QLabel()
+        self._annot_bg_opacity_spin = QSpinBox()
+        self._annot_bg_opacity_spin.setRange(0, 100)
+        self._annot_bg_opacity_spin.setValue(85)
+        self._annot_bg_opacity_spin.setSuffix("%")
+        annot_form.addRow(self._annot_bg_opacity_lbl, self._annot_bg_opacity_spin)
+
+        self._annot_line_width_lbl = QLabel()
+        self._annot_line_width_spin = QDoubleSpinBox()
+        self._annot_line_width_spin.setRange(0.5, 12.0)
+        self._annot_line_width_spin.setSingleStep(0.5)
+        self._annot_line_width_spin.setValue(1.5)
+        self._annot_line_width_spin.setSuffix(" pt")
+        annot_form.addRow(self._annot_line_width_lbl, self._annot_line_width_spin)
+
         self._annot_opacity_lbl = QLabel()
         self._annot_opacity_spin = QSpinBox()
         self._annot_opacity_spin.setRange(10, 100)
@@ -488,6 +622,9 @@ class PdfViewerTab(QWidget):
         self._redact_overlay_lbl = QLabel()
         self._redact_overlay_edit = QLineEdit()
         redact_form.addRow(self._redact_overlay_lbl, self._redact_overlay_edit)
+        self._redact_fill_color_lbl = QLabel()
+        self._redact_fill_color_btn = QPushButton()
+        redact_form.addRow(self._redact_fill_color_lbl, self._redact_fill_color_btn)
         self._redact_edit_group.setVisible(False)
         layout.addWidget(self._redact_edit_group)
 
@@ -626,10 +763,17 @@ class PdfViewerTab(QWidget):
 
         self._toggle_thumbs_btn.toggled.connect(self.set_thumbnails_visible)
         self._toggle_props_btn.toggled.connect(self.set_properties_visible)
+        self._reset_layout_btn.clicked.connect(self.reset_dock_layout)
         self._thumbs_dock.toggleViewAction().toggled.connect(self._on_thumbs_dock_toggled)
         self._props_dock.toggleViewAction().toggled.connect(self._on_props_dock_toggled)
         self._thumbs_dock.dockLocationChanged.connect(self._on_thumbs_dock_location_changed)
         self._props_dock.dockLocationChanged.connect(self._on_props_dock_location_changed)
+        self._thumbs_dock.topLevelChanged.connect(
+            lambda fl: self._on_dock_top_level_changed(self._thumbs_dock, fl)
+        )
+        self._props_dock.topLevelChanged.connect(
+            lambda fl: self._on_dock_top_level_changed(self._props_dock, fl)
+        )
         self._thumbnails.close_requested.connect(lambda: self.set_thumbnails_visible(False))
         self._props_close_btn.clicked.connect(lambda: self.set_properties_visible(False))
         self._done_edit_btn.clicked.connect(self._exit_edit_mode)
@@ -651,15 +795,31 @@ class PdfViewerTab(QWidget):
         self._set_default_scale_btn.clicked.connect(self._on_set_default_scale_clicked)
 
         self._meas_unit_combo.currentIndexChanged.connect(self._on_meas_editor_changed)
+        self._meas_scale_combo.currentIndexChanged.connect(self._on_meas_scale_preset_changed)
+        self._meas_line_style_combo.currentIndexChanged.connect(self._on_meas_editor_changed)
         self._meas_label_edit.textEdited.connect(self._on_meas_editor_changed)
+        self._meas_comment_edit.textEdited.connect(self._on_meas_editor_changed)
         self._meas_width_spin.valueChanged.connect(self._on_meas_editor_changed)
+        self._meas_opacity_spin.valueChanged.connect(self._on_meas_editor_changed)
+        self._meas_color_btn.clicked.connect(self._on_pick_meas_color)
         self._meas_independent_cb.toggled.connect(self._on_meas_independent_toggled)
         self._meas_apply_scale_btn.clicked.connect(self._on_apply_ref_length_scale)
+        self._meas_apply_length_btn.clicked.connect(self._on_apply_exact_length_clicked)
 
         self._annot_text_edit.textEdited.connect(self._on_annot_editor_changed)
+        self._annot_font_family_combo.currentIndexChanged.connect(self._on_annot_editor_changed)
         self._annot_font_spin.valueChanged.connect(self._on_annot_editor_changed)
+        self._annot_bold_btn.toggled.connect(self._on_annot_editor_changed)
+        self._annot_italic_btn.toggled.connect(self._on_annot_editor_changed)
+        self._annot_underline_btn.toggled.connect(self._on_annot_editor_changed)
+        self._annot_align_combo.currentIndexChanged.connect(self._on_annot_editor_changed)
+        self._annot_text_color_btn.clicked.connect(self._on_pick_annot_text_color)
+        self._annot_bg_color_btn.clicked.connect(self._on_pick_annot_bg_color)
+        self._annot_bg_opacity_spin.valueChanged.connect(self._on_annot_editor_changed)
+        self._annot_line_width_spin.valueChanged.connect(self._on_annot_editor_changed)
         self._annot_opacity_spin.valueChanged.connect(self._on_annot_editor_changed)
         self._redact_overlay_edit.textEdited.connect(self._on_redact_editor_changed)
+        self._redact_fill_color_btn.clicked.connect(self._on_pick_redact_color)
 
         self._stamp_kind_combo.currentIndexChanged.connect(self._on_stamp_kind_changed)
         self._stamp_preset_combo.currentIndexChanged.connect(self._on_stamp_control_changed)
@@ -688,7 +848,9 @@ class PdfViewerTab(QWidget):
 
         self._canvas.calibration_segment_picked.connect(self._on_calibration_segment_picked)
         self._canvas.measurement_created.connect(self._on_canvas_measurement_created)
+        self._canvas.measurement_preview.connect(self._on_canvas_measurement_preview)
         self._canvas.measurement_changed.connect(self._on_canvas_measurement_changed)
+        self._canvas.context_menu_requested.connect(self._on_canvas_context_menu)
         self._canvas.stamp_place_requested.connect(self._on_stamp_place_requested)
         self._canvas.stamp_changed.connect(self._on_canvas_stamp_changed)
         self._canvas.annotation_created.connect(self._on_canvas_annotation_created)
@@ -720,6 +882,7 @@ class PdfViewerTab(QWidget):
         self._fit_page_btn.setText(self._t("viewer_fit_page"))
         self._toggle_thumbs_btn.setText(self._t("viewer_toggle_thumbs"))
         self._toggle_props_btn.setText(self._t("viewer_toggle_props"))
+        self._reset_layout_btn.setText(self._t("viewer_reset_layout"))
         self._props_close_btn.setToolTip(self._t("viewer_close_panel"))
         self._done_edit_btn.setText(self._t("viewer_props_done_edit"))
 
@@ -759,10 +922,34 @@ class PdfViewerTab(QWidget):
         if custom_idx >= 0 and self._scale_combo.itemData(custom_idx) is None:
             self._scale_combo.setItemText(custom_idx, self._t("viewer_scale_custom"))
 
-        self._meas_edit_group.setTitle(self._t("viewer_meas_group"))
+        self._meas_cat_scale.setTitle(self._t("viewer_meas_cat_scale"))
+        self._meas_cat_length.setTitle(self._t("viewer_meas_cat_length"))
+        self._meas_cat_visual.setTitle(self._t("viewer_meas_cat_visual"))
         self._meas_unit_lbl.setText(self._t("viewer_unit"))
+        self._meas_scale_lbl.setText(self._t("viewer_scale_preset"))
+        meas_custom_idx = self._meas_scale_combo.count() - 1
+        if meas_custom_idx >= 0 and self._meas_scale_combo.itemData(meas_custom_idx) is None:
+            self._meas_scale_combo.setItemText(meas_custom_idx, self._t("viewer_scale_custom"))
+        self._meas_exact_length_lbl.setText(self._t("viewer_meas_exact_length"))
+        self._meas_apply_length_btn.setText(self._t("viewer_meas_apply_length"))
+        self._meas_line_style_lbl.setText(self._t("viewer_meas_line_style"))
+        line_style_keys = {
+            LineStyle.SOLID: "viewer_line_solid",
+            LineStyle.DASHED: "viewer_line_dashed",
+            LineStyle.DOTTED: "viewer_line_dotted",
+            LineStyle.WAVY: "viewer_line_wavy",
+            LineStyle.DOUBLE: "viewer_line_double",
+        }
+        for i in range(self._meas_line_style_combo.count()):
+            data = self._meas_line_style_combo.itemData(i)
+            ls = data if isinstance(data, LineStyle) else LineStyle(data)
+            self._meas_line_style_combo.setItemText(i, self._t(line_style_keys[ls]))
+        self._meas_color_lbl.setText(self._t("viewer_meas_line_color"))
+        self._meas_color_btn.setText(self._t("viewer_choose_color"))
+        self._meas_opacity_lbl.setText(self._t("viewer_meas_line_opacity"))
         self._meas_label_lbl.setText(self._t("viewer_meas_label_override"))
         self._meas_label_edit.setPlaceholderText(self._t("viewer_meas_label_placeholder"))
+        self._meas_comment_lbl.setText(self._t("viewer_meas_comment"))
         self._meas_width_lbl.setText(self._t("viewer_meas_line_width"))
         self._meas_independent_cb.setText(self._t("viewer_meas_independent"))
         self._meas_ref_lbl.setText(self._t("viewer_meas_ref_length"))
@@ -770,10 +957,31 @@ class PdfViewerTab(QWidget):
 
         self._annot_edit_group.setTitle(self._t("viewer_annot_group"))
         self._annot_text_lbl.setText(self._t("viewer_annot_text"))
+        self._annot_font_family_lbl.setText(self._t("viewer_annot_font_family"))
         self._annot_font_lbl.setText(self._t("viewer_annot_font_size"))
+        self._annot_style_lbl.setText(self._t("viewer_annot_style"))
+        self._annot_align_lbl.setText(self._t("viewer_annot_align"))
+        align_keys = {
+            TextAlign.LEFT: "viewer_align_left",
+            TextAlign.CENTER: "viewer_align_center",
+            TextAlign.RIGHT: "viewer_align_right",
+            TextAlign.JUSTIFY: "viewer_align_justify",
+        }
+        for i in range(self._annot_align_combo.count()):
+            data = self._annot_align_combo.itemData(i)
+            ta = data if isinstance(data, TextAlign) else TextAlign(data)
+            self._annot_align_combo.setItemText(i, self._t(align_keys[ta]))
+        self._annot_text_color_lbl.setText(self._t("viewer_annot_text_color"))
+        self._annot_text_color_btn.setText(self._t("viewer_choose_color"))
+        self._annot_bg_color_lbl.setText(self._t("viewer_annot_bg_color"))
+        self._annot_bg_color_btn.setText(self._t("viewer_choose_color"))
+        self._annot_bg_opacity_lbl.setText(self._t("viewer_annot_bg_opacity"))
+        self._annot_line_width_lbl.setText(self._t("viewer_annot_line_width"))
         self._annot_opacity_lbl.setText(self._t("viewer_annot_opacity"))
         self._redact_edit_group.setTitle(self._t("viewer_redact_group"))
         self._redact_overlay_lbl.setText(self._t("viewer_redact_overlay"))
+        self._redact_fill_color_lbl.setText(self._t("viewer_redact_fill_color"))
+        self._redact_fill_color_btn.setText(self._t("viewer_choose_color"))
 
         self._stamp_group.setTitle(self._t("viewer_stamp_group"))
         self._stamp_kind_lbl.setText(self._t("viewer_stamp_kind"))
@@ -965,6 +1173,54 @@ class PdfViewerTab(QWidget):
         finally:
             self._syncing_docks = False
 
+    def _on_dock_top_level_changed(self, dock: QDockWidget, floating: bool) -> None:
+        if not floating:
+            return
+        target_w = min(340, max(240, dock.width()))
+        target_h = min(520, max(320, dock.height()))
+        dock.resize(target_w, target_h)
+        cursor = QCursor.pos()
+        dock.move(cursor.x() - target_w // 2, max(0, cursor.y() - 14))
+
+    def _ensure_dock_reachable(
+        self,
+        dock: QDockWidget,
+        default_area: Qt.DockWidgetArea,
+        default_width: int,
+    ) -> None:
+        if dock.isFloating():
+            geo = dock.frameGeometry()
+            screens = QApplication.screens()
+            on_screen = False
+            for scr in screens:
+                inter = scr.availableGeometry().intersected(geo)
+                if inter.width() >= 40 and inter.height() >= 40:
+                    on_screen = True
+                    break
+            if not on_screen or dock.width() < 120 or dock.height() < 80:
+                dock.setFloating(False)
+                self._workspace.addDockWidget(default_area, dock)
+                self._workspace.resizeDocks([dock], [default_width], Qt.Orientation.Horizontal)
+        elif dock.width() < 80 or dock.height() < 60:
+            self._workspace.resizeDocks([dock], [default_width], Qt.Orientation.Horizontal)
+        dock.raise_()
+
+    def reset_dock_layout(self) -> None:
+        """Reset both dock widgets back to the default left side-by-side layout."""
+        self._thumbs_dock.setFloating(False)
+        self._props_dock.setFloating(False)
+        self._workspace.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._thumbs_dock)
+        self._workspace.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._props_dock)
+        self._workspace.splitDockWidget(
+            self._thumbs_dock, self._props_dock, Qt.Orientation.Horizontal
+        )
+        self._thumbnails.set_horizontal_mode(False)
+        self.set_thumbnails_visible(True)
+        self.set_properties_visible(True)
+        self._workspace.resizeDocks(
+            [self._thumbs_dock, self._props_dock], [200, 300], Qt.Orientation.Horizontal
+        )
+
     def set_thumbnails_visible(self, visible: bool) -> None:
         if self._syncing_docks:
             return
@@ -972,6 +1228,10 @@ class PdfViewerTab(QWidget):
         try:
             self._left_tabs.setVisible(visible)
             self._thumbs_dock.setVisible(visible)
+            if visible:
+                self._ensure_dock_reachable(
+                    self._thumbs_dock, Qt.DockWidgetArea.LeftDockWidgetArea, 200
+                )
             self._toggle_thumbs_btn.blockSignals(True)
             self._toggle_thumbs_btn.setChecked(visible)
             self._toggle_thumbs_btn.blockSignals(False)
@@ -985,6 +1245,10 @@ class PdfViewerTab(QWidget):
         try:
             self._properties_panel.setVisible(visible)
             self._props_dock.setVisible(visible)
+            if visible:
+                self._ensure_dock_reachable(
+                    self._props_dock, Qt.DockWidgetArea.LeftDockWidgetArea, 300
+                )
             self._toggle_props_btn.blockSignals(True)
             self._toggle_props_btn.setChecked(visible)
             self._toggle_props_btn.blockSignals(False)
@@ -1609,12 +1873,17 @@ class PdfViewerTab(QWidget):
             self._props_title_label.setText(title)
             self._props_dock.setWindowTitle(title)
             self._edit_banner.setVisible(False)
+            self._scale_group.setVisible(True)
             self._stamp_group.setVisible(True)
+            self._overlays_group.setVisible(True)
             return
 
         kind, _uid = self._editing_target
         self._edit_banner.setVisible(True)
+        # Focused properties view: hide unrelated panels while editing a specific element.
+        self._scale_group.setVisible(False)
         self._stamp_group.setVisible(kind == "stamp")
+        self._overlays_group.setVisible(False)
         if kind == "stamp":
             title = self._t("viewer_props_edit_stamp")
         elif kind == "measurement":
@@ -1681,26 +1950,81 @@ class PdfViewerTab(QWidget):
             u_idx = self._meas_unit_combo.findData(spec.unit)
             if u_idx >= 0:
                 self._meas_unit_combo.setCurrentIndex(u_idx)
+
+            # Sync measurement scale combo
+            matched = False
+            if spec.calibration.scale_ratio is not None:
+                for i in range(self._meas_scale_combo.count()):
+                    d = self._meas_scale_combo.itemData(i)
+                    if isinstance(d, (int, float)) and abs(d - spec.calibration.scale_ratio) < 1e-6:
+                        self._meas_scale_combo.setCurrentIndex(i)
+                        matched = True
+                        break
+            if not matched:
+                self._meas_scale_combo.setCurrentIndex(self._meas_scale_combo.count() - 1)
+
             self._meas_label_edit.setText(spec.label_override or "")
+            self._meas_comment_edit.setText(spec.comment or "")
             self._meas_width_spin.setValue(float(spec.line_width))
+            self._meas_opacity_spin.setValue(round(spec.opacity * 100))
+            ls_idx = self._meas_line_style_combo.findData(spec.line_style)
+            if ls_idx >= 0:
+                self._meas_line_style_combo.setCurrentIndex(ls_idx)
             self._meas_independent_cb.setChecked(not uses_default_scale)
 
-            supports_ref = spec.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE)
-            self._meas_ref_lbl.setVisible(supports_ref)
-            self._meas_ref_spin.setVisible(supports_ref)
-            self._meas_apply_scale_btn.setVisible(supports_ref)
-            if supports_ref:
+            supports_len = spec.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE)
+            self._meas_cat_length.setVisible(supports_len)
+            self._meas_ref_lbl.setVisible(supports_len)
+            self._meas_ref_spin.setVisible(supports_len)
+            self._meas_apply_scale_btn.setVisible(supports_len)
+            if supports_len:
                 val = evaluate_measurement(spec)
                 self._meas_ref_spin.setValue(max(0.001, val.value_in_unit))
                 self._meas_ref_spin.setSuffix(f" {spec.unit.value}")
+                self._meas_exact_length_spin.setValue(max(0.001, val.value_in_unit))
+                self._meas_exact_length_spin.setSuffix(f" {spec.unit.value}")
         finally:
             self._syncing_controls = False
 
     def _load_annotation_into_controls(self, spec: AnnotationSpec) -> None:
         self._syncing_controls = True
         try:
+            is_text = spec.kind in (AnnotationKind.TEXT, AnnotationKind.CALLOUT)
+            is_arrow = spec.kind is AnnotationKind.ARROW
+            is_highlight = spec.kind is AnnotationKind.HIGHLIGHT
+
+            self._annot_text_lbl.setVisible(not is_highlight)
+            self._annot_text_edit.setVisible(not is_highlight)
+            self._annot_font_family_lbl.setVisible(is_text)
+            self._annot_font_family_combo.setVisible(is_text)
+            self._annot_font_lbl.setVisible(is_text)
+            self._annot_font_spin.setVisible(is_text)
+            self._annot_style_lbl.setVisible(is_text)
+            self._annot_bold_btn.parentWidget().setVisible(is_text)
+            self._annot_align_lbl.setVisible(is_text)
+            self._annot_align_combo.setVisible(is_text)
+            self._annot_text_color_lbl.setVisible(not is_highlight)
+            self._annot_text_color_btn.setVisible(not is_highlight)
+            self._annot_bg_color_lbl.setVisible(is_text or is_highlight)
+            self._annot_bg_color_btn.setVisible(is_text or is_highlight)
+            self._annot_bg_opacity_lbl.setVisible(is_text)
+            self._annot_bg_opacity_spin.setVisible(is_text)
+            self._annot_line_width_lbl.setVisible(is_arrow or is_text)
+            self._annot_line_width_spin.setVisible(is_arrow or is_text)
+
             self._annot_text_edit.setText(spec.text)
+            fi = self._annot_font_family_combo.findData(spec.font_family)
+            if fi >= 0:
+                self._annot_font_family_combo.setCurrentIndex(fi)
             self._annot_font_spin.setValue(float(spec.font_size))
+            self._annot_bold_btn.setChecked(spec.bold)
+            self._annot_italic_btn.setChecked(spec.italic)
+            self._annot_underline_btn.setChecked(spec.underline)
+            ai = self._annot_align_combo.findData(spec.text_align)
+            if ai >= 0:
+                self._annot_align_combo.setCurrentIndex(ai)
+            self._annot_bg_opacity_spin.setValue(round(spec.bg_opacity * 100))
+            self._annot_line_width_spin.setValue(float(spec.line_width))
             self._annot_opacity_spin.setValue(round(spec.opacity * 100))
         finally:
             self._syncing_controls = False
@@ -1814,6 +2138,208 @@ class PdfViewerTab(QWidget):
         self._refresh_overlays_list()
         self._update_save_button_label()
 
+    def _on_meas_scale_preset_changed(self, _index: int) -> None:
+        if self._syncing_controls:
+            return
+        if self._editing_target is None or self._editing_target[0] != "measurement":
+            return
+        data = self._meas_scale_combo.currentData()
+        if not isinstance(data, (int, float)):
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_measurement(uid)
+        if entry is None:
+            return
+        cal = ScaleCalibration.from_ratio(float(data))
+        if entry.uses_default_scale:
+            self.set_default_file_scale(cal, update_existing=True)
+        else:
+            before = self._session.capture_snapshot()
+            updated = replace(entry.spec, calibration=cal)
+            self._session.update_measurement(uid, updated, uses_default_scale=False)
+            if entry.page_uid == self._current_page_uid():
+                self._canvas.update_measurement_overlay(uid, updated)
+            self._push_snapshot(before, "Set independent measurement scale")
+            self._load_measurement_into_controls(updated, False)
+            self._refresh_overlays_list()
+            self._update_save_button_label()
+
+    def _on_apply_exact_length_clicked(self) -> None:
+        if self._editing_target is None or self._editing_target[0] != "measurement":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_measurement(uid)
+        if entry is None or entry.spec.kind not in (
+            MeasurementKind.DISTANCE,
+            MeasurementKind.POLYLINE,
+        ):
+            return
+        target_len = float(self._meas_exact_length_spin.value())
+        try:
+            resized = resize_measurement_to_length(entry.spec, target_len)
+        except Exception as exc:
+            self._emit_error(str(exc))
+            return
+        before = self._session.capture_snapshot()
+        self._session.update_measurement(uid, resized)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_measurement_overlay(uid, resized)
+        self._push_snapshot(before, "Resize measurement to length")
+        self._load_measurement_into_controls(resized, entry.uses_default_scale)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+
+    def _on_canvas_measurement_preview(self, uid: int, preview_spec: object) -> None:
+        if not isinstance(preview_spec, MeasurementSpec):
+            return
+        if self._editing_target != ("measurement", uid):
+            return
+        if preview_spec.kind not in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE):
+            return
+        val = evaluate_measurement(preview_spec)
+        self._syncing_controls = True
+        try:
+            self._meas_exact_length_spin.setValue(max(0.001, val.value_in_unit))
+        finally:
+            self._syncing_controls = False
+
+    def _on_pick_meas_color(self) -> None:
+        if self._editing_target is None or self._editing_target[0] != "measurement":
+            return
+        entry = self._session.get_measurement(self._editing_target[1])
+        if entry is None:
+            return
+        r, g, b = (round(c * 255) for c in entry.spec.color)
+        chosen = QColorDialog.getColor(QColor(r, g, b), self)
+        if chosen.isValid():
+            self._apply_measurement_color((chosen.redF(), chosen.greenF(), chosen.blueF()))
+
+    def _apply_measurement_color(self, rgb: tuple[float, float, float]) -> None:
+        if self._editing_target is None or self._editing_target[0] != "measurement":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_measurement(uid)
+        if entry is None:
+            return
+        updated = replace(entry.spec, color=rgb)
+        self._session.update_measurement(uid, updated)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_measurement_overlay(uid, updated)
+        self._update_save_button_label()
+
+    def _on_pick_annot_text_color(self) -> None:
+        if self._editing_target is None or self._editing_target[0] != "annotation":
+            return
+        entry = self._session.get_annotation(self._editing_target[1])
+        if entry is None:
+            return
+        r, g, b = (round(c * 255) for c in entry.spec.color)
+        chosen = QColorDialog.getColor(QColor(r, g, b), self)
+        if chosen.isValid():
+            self._apply_annotation_colors(color=(chosen.redF(), chosen.greenF(), chosen.blueF()))
+
+    def _on_pick_annot_bg_color(self) -> None:
+        if self._editing_target is None or self._editing_target[0] != "annotation":
+            return
+        entry = self._session.get_annotation(self._editing_target[1])
+        if entry is None:
+            return
+        base = entry.spec.fill_color or (1.0, 1.0, 0.92)
+        r, g, b = (round(c * 255) for c in base)
+        chosen = QColorDialog.getColor(QColor(r, g, b), self)
+        if chosen.isValid():
+            self._apply_annotation_colors(
+                fill_color=(chosen.redF(), chosen.greenF(), chosen.blueF())
+            )
+
+    def _apply_annotation_colors(
+        self,
+        *,
+        color: tuple[float, float, float] | None = None,
+        fill_color: tuple[float, float, float] | None = None,
+    ) -> None:
+        if self._editing_target is None or self._editing_target[0] != "annotation":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_annotation(uid)
+        if entry is None:
+            return
+        updated = replace(
+            entry.spec,
+            color=color if color is not None else entry.spec.color,
+            fill_color=fill_color if fill_color is not None else entry.spec.fill_color,
+        )
+        self._session.update_annotation(uid, updated)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_annotation_overlay(uid, updated)
+        self._update_save_button_label()
+
+    def _on_pick_redact_color(self) -> None:
+        if self._editing_target is None or self._editing_target[0] != "redaction":
+            return
+        entry = self._session.get_redaction(self._editing_target[1])
+        if entry is None:
+            return
+        r, g, b = (round(c * 255) for c in entry.spec.fill_color)
+        chosen = QColorDialog.getColor(QColor(r, g, b), self)
+        if chosen.isValid():
+            updated = replace(
+                entry.spec, fill_color=(chosen.redF(), chosen.greenF(), chosen.blueF())
+            )
+            self._session.update_redaction(self._editing_target[1], updated)
+            if entry.page_uid == self._current_page_uid():
+                self._canvas.update_redaction_overlay(self._editing_target[1], updated)
+            self._update_save_button_label()
+
+    def _build_context_menu(self, keys: list[tuple[str, int]]) -> QMenu:
+        menu = QMenu(self)
+        act_props = menu.addAction(self._t("viewer_ctx_properties"))
+        if keys:
+            k0, u0 = keys[0]
+            act_props.triggered.connect(lambda: self.edit_element(k0, u0))
+        else:
+            act_props.setEnabled(False)
+
+        menu.addSeparator()
+        act_group = menu.addAction(self._t("viewer_group_btn"))
+        act_group.setEnabled(len(keys) >= 2)
+        act_group.triggered.connect(self.group_selected)
+
+        has_group = any(
+            (meta := self._session.get_overlay_meta(k, u)) is not None and meta[2] is not None
+            for k, u in keys
+        )
+        act_ungroup = menu.addAction(self._t("viewer_ungroup_btn"))
+        act_ungroup.setEnabled(has_group)
+        act_ungroup.triggered.connect(self.ungroup_selected)
+
+        all_locked = bool(keys) and all(self._session.is_locked(k, u) for k, u in keys)
+        lock_key = "viewer_ctx_unlock" if all_locked else "viewer_ctx_lock"
+        act_lock = menu.addAction(self._t(lock_key))
+        act_lock.triggered.connect(self.toggle_lock_selected)
+
+        layer_menu = menu.addMenu(self._t("viewer_ctx_layer"))
+        for label_key, z_action in (
+            ("viewer_z_front", "front"),
+            ("viewer_z_forward", "forward"),
+            ("viewer_z_backward", "backward"),
+            ("viewer_z_back", "back"),
+        ):
+            act = layer_menu.addAction(self._t(label_key))
+            act.triggered.connect(
+                lambda _checked=False, a=z_action: self.change_selected_z_order(a)
+            )
+
+        menu.addSeparator()
+        act_del = menu.addAction(self._t("viewer_delete_overlay"))
+        act_del.setEnabled(any(not self._session.is_locked(k, u) for k, u in keys))
+        act_del.triggered.connect(self._on_delete_selected_overlay)
+        return menu
+
+    def _on_canvas_context_menu(self, global_pos: QPoint, keys: list[tuple[str, int]]) -> None:
+        menu = self._build_context_menu(keys)
+        menu.exec(global_pos)
+
     def _on_meas_editor_changed(self, *_args: object) -> None:
         if self._syncing_controls:
             return
@@ -1825,11 +2351,17 @@ class PdfViewerTab(QWidget):
             return
         unit_data = self._meas_unit_combo.currentData()
         new_unit = unit_data if isinstance(unit_data, MeasureUnit) else entry.spec.unit
+        ls_data = self._meas_line_style_combo.currentData()
+        new_style = ls_data if isinstance(ls_data, LineStyle) else LineStyle(ls_data)
         raw_label = self._meas_label_edit.text().strip()
+        raw_comment = self._meas_comment_edit.text().strip()
         updated = replace(
             entry.spec,
             unit=new_unit,
+            line_style=new_style,
+            opacity=self._meas_opacity_spin.value() / 100.0,
             label_override=raw_label if raw_label else None,
+            comment=raw_comment if raw_comment else None,
             line_width=float(self._meas_width_spin.value()),
         )
         self._session.update_measurement(uid, updated)
@@ -1837,6 +2369,7 @@ class PdfViewerTab(QWidget):
             self._canvas.update_measurement_overlay(uid, updated)
         if updated.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE):
             self._meas_ref_spin.setSuffix(f" {new_unit.value}")
+            self._meas_exact_length_spin.setSuffix(f" {new_unit.value}")
         self._refresh_overlays_list()
         self._update_save_button_label()
         self._refresh_doc_info()
@@ -1850,10 +2383,20 @@ class PdfViewerTab(QWidget):
         entry = self._session.get_annotation(uid)
         if entry is None:
             return
+        fam = self._annot_font_family_combo.currentData()
+        align_data = self._annot_align_combo.currentData()
+        align = align_data if isinstance(align_data, TextAlign) else TextAlign(align_data)
         updated = replace(
             entry.spec,
             text=self._annot_text_edit.text(),
+            font_family=str(fam) if fam else "Arial",
             font_size=float(self._annot_font_spin.value()),
+            bold=self._annot_bold_btn.isChecked(),
+            italic=self._annot_italic_btn.isChecked(),
+            underline=self._annot_underline_btn.isChecked(),
+            text_align=align,
+            bg_opacity=self._annot_bg_opacity_spin.value() / 100.0,
+            line_width=float(self._annot_line_width_spin.value()),
             opacity=self._annot_opacity_spin.value() / 100.0,
         )
         self._session.update_annotation(uid, updated)

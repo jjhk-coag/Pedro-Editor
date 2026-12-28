@@ -28,8 +28,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pedro_editor.core.annotations import AnnotationKind, AnnotationSpec
+from pedro_editor.core.annotations import AnnotationKind, AnnotationSpec, TextAlign
 from pedro_editor.core.measure import (
+    LineStyle,
     MeasurementKind,
     MeasurementSpec,
     Point2D,
@@ -673,6 +674,7 @@ class SelectableMeasurementItem(QGraphicsObject):
 
     edit_requested = Signal(str, int)
     spec_changed = Signal(int, object)
+    spec_preview = Signal(int, object)
 
     def __init__(
         self,
@@ -880,7 +882,8 @@ class SelectableMeasurementItem(QGraphicsObject):
         _ = (option, widget)
         spec = self._spec
         r, g, b = (round(c * 255) for c in spec.color)
-        stroke_color = QColor(r, g, b)
+        alpha = max(12, min(255, round(spec.opacity * 255)))
+        stroke_color = QColor(r, g, b, alpha)
         selected = self.isSelected()
         inv = self._inv_zoom()
 
@@ -893,17 +896,30 @@ class SelectableMeasurementItem(QGraphicsObject):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(self._geometry_path)
 
-        pen = QPen(stroke_color, spec.line_width + (0.8 if selected else 0.0))
+        pen_style = Qt.PenStyle.SolidLine
+        if spec.line_style is LineStyle.DASHED:
+            pen_style = Qt.PenStyle.DashLine
+        elif spec.line_style is LineStyle.DOTTED:
+            pen_style = Qt.PenStyle.DotLine
+        pen = QPen(stroke_color, spec.line_width + (0.8 if selected else 0.0), pen_style)
         pen.setCosmetic(True)
         painter.setPen(pen)
 
         if spec.kind is MeasurementKind.AREA:
             poly = QPolygonF([QPointF(p.x, p.y) for p in spec.points])
-            painter.setBrush(QBrush(QColor(r, g, b, 72 if selected else 56)))
+            fill_alpha = round((72 if selected else 56) * spec.opacity)
+            painter.setBrush(QBrush(QColor(r, g, b, fill_alpha)))
             painter.drawPolygon(poly)
         else:
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(self._geometry_path)
+            if spec.line_style is LineStyle.WAVY:
+                painter.drawPath(_build_wavy_path(spec.points, spec.line_width))
+            elif spec.line_style is LineStyle.DOUBLE:
+                p_left, p_right = _build_double_paths(spec.points, spec.line_width)
+                painter.drawPath(p_left)
+                painter.drawPath(p_right)
+            else:
+                painter.drawPath(self._geometry_path)
 
         if selected:
             handle_color = QColor(120, 120, 120) if self._locked else QColor(25, 118, 210)
@@ -1074,6 +1090,7 @@ class SelectableMeasurementItem(QGraphicsObject):
             self._spec = replace(self._spec, points=tuple(pts))
             self._rebuild_geometry()
             self._spec_dirty_during_drag = True
+            self.spec_preview.emit(self._uid, self._spec)
             event.accept()
             return
 
@@ -1102,6 +1119,7 @@ class SelectableMeasurementItem(QGraphicsObject):
             self._spec = replace(self._spec, points=scaled)
             self._rebuild_geometry()
             self._spec_dirty_during_drag = True
+            self.spec_preview.emit(self._uid, self._spec)
             event.accept()
             return
 
@@ -1152,6 +1170,55 @@ class SelectableMeasurementItem(QGraphicsObject):
         """Emit ``edit_requested`` so the viewer can open the measurement editor dialog."""
         self.edit_requested.emit("measurement", self._uid)
         event.accept()
+
+
+def _build_wavy_path(points: tuple[Point2D, ...], line_width: float) -> QPainterPath:
+    path = QPainterPath()
+    if len(points) < 2:
+        return path
+    amp = max(2.0, line_width * 1.4)
+    wavelength = 10.0
+    path.moveTo(points[0].x, points[0].y)
+    for i in range(len(points) - 1):
+        p0, p1 = points[i], points[i + 1]
+        dx = p1.x - p0.x
+        dy = p1.y - p0.y
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-3:
+            continue
+        nx, ny = -dy / seg_len, dx / seg_len
+        steps = max(4, int(seg_len / 2.5))
+        for s in range(1, steps + 1):
+            t = s / steps
+            wave = math.sin(t * seg_len * 2.0 * math.pi / wavelength) * amp
+            path.lineTo(p0.x + dx * t + nx * wave, p0.y + dy * t + ny * wave)
+    return path
+
+
+def _build_double_paths(
+    points: tuple[Point2D, ...], line_width: float
+) -> tuple[QPainterPath, QPainterPath]:
+    offset = max(1.6, line_width * 0.9)
+    left = QPainterPath()
+    right = QPainterPath()
+    if len(points) < 2:
+        return (left, right)
+    for i in range(len(points) - 1):
+        p0, p1 = points[i], points[i + 1]
+        dx, dy = p1.x - p0.x, p1.y - p0.y
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-3:
+            continue
+        nx, ny = -dy / seg_len * offset, dx / seg_len * offset
+        if i == 0:
+            left.moveTo(p0.x + nx, p0.y + ny)
+            right.moveTo(p0.x - nx, p0.y - ny)
+        else:
+            left.lineTo(p0.x + nx, p0.y + ny)
+            right.lineTo(p0.x - nx, p0.y - ny)
+        left.lineTo(p1.x + nx, p1.y + ny)
+        right.lineTo(p1.x - nx, p1.y - ny)
+    return (left, right)
 
 
 def _draw_arrowhead(
@@ -1362,17 +1429,28 @@ class TransformableAnnotationItem(QGraphicsObject):
             box_pen = QPen(stroke, s.line_width)
             box_pen.setCosmetic(True)
             painter.setPen(box_pen)
-            painter.setBrush(QBrush(QColor(fr, fg, fb, round(s.opacity * 255))))
+            if s.bg_opacity > 0.01:
+                painter.setBrush(QBrush(QColor(fr, fg, fb, round(s.bg_opacity * 255))))
+            else:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(rect)
-            font = QFont()
+            font = QFont(s.font_family or "Arial")
             font.setPointSizeF(max(6.0, s.font_size))
+            font.setBold(s.bold)
+            font.setItalic(s.italic)
+            font.setUnderline(s.underline)
             painter.setFont(font)
             painter.setPen(QPen(stroke))
+            align_map = {
+                TextAlign.LEFT: Qt.AlignmentFlag.AlignLeft,
+                TextAlign.CENTER: Qt.AlignmentFlag.AlignHCenter,
+                TextAlign.RIGHT: Qt.AlignmentFlag.AlignRight,
+                TextAlign.JUSTIFY: Qt.AlignmentFlag.AlignJustify,
+            }
+            h_align = align_map.get(s.text_align, Qt.AlignmentFlag.AlignLeft)
             painter.drawText(
                 rect.adjusted(4.0, 2.0, -4.0, -2.0),
-                Qt.AlignmentFlag.AlignLeft
-                | Qt.AlignmentFlag.AlignTop
-                | Qt.TextFlag.TextWordWrap,
+                h_align | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
                 s.text or "",
             )
 

@@ -242,3 +242,116 @@ def test_clipboard_paste_text_and_image_and_full_export(
     finally:
         tab.close_document()
         tab.close()
+
+
+def test_m55_dock_recovery_exact_length_visual_effects_typography_and_context_menu(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from pedro_editor.core import LineStyle, TextAlign, evaluate_measurement
+
+    _ = qapp
+    pdf = create_large_format_a0_pdf(tmp_path / "m55.pdf")
+    tab = PdfViewerTab(lang="pl")
+    try:
+        tab.open_document(pdf)
+
+        # 1. Dock recovery from off-screen floating position
+        tab.set_properties_visible(True)
+        tab.props_dock.setFloating(True)
+        tab.props_dock.move(-9000, -9000)
+        qapp.processEvents()
+        tab.set_properties_visible(False)
+        tab.set_properties_visible(True)
+        assert tab.props_dock.isFloating() is False
+        assert tab.props_dock.isHidden() is False
+
+        tab.reset_dock_layout()
+        assert tab.thumbs_dock.isFloating() is False
+        assert tab.props_dock.isFloating() is False
+
+        # 2. Focused Measurement Properties: 3 categories + exact length resize + Undo
+        cal = ScaleCalibration.from_ratio(100.0)
+        tab.set_default_file_scale(cal, update_existing=True)
+        m_uid = tab.add_measurement(
+            MeasurementSpec(
+                page_number=1,
+                kind=MeasurementKind.DISTANCE,
+                points=(Point2D(50.0, 50.0), Point2D(150.0, 50.0)),
+                unit=MeasureUnit.M,
+                calibration=cal,
+            )
+        )
+        tab.edit_element("measurement", m_uid)
+        assert tab._scale_group.isHidden() is True
+        assert tab._stamp_group.isHidden() is True
+        assert tab._meas_cat_scale.isHidden() is False
+        assert tab._meas_cat_length.isHidden() is False
+        assert tab._meas_cat_visual.isHidden() is False
+
+        tab._meas_exact_length_spin.setValue(25.0)
+        tab._meas_apply_length_btn.click()
+        resized = tab.session.get_measurement(m_uid).spec
+        assert evaluate_measurement(resized).value_in_unit == pytest.approx(25.0, abs=1e-3)
+        tab.undo_stack.undo()
+        restored = tab.session.get_measurement(m_uid).spec
+        assert evaluate_measurement(restored).value_in_unit != pytest.approx(25.0, abs=1e-2)
+
+        # Visual effects (line style, opacity, color, comment)
+        tab.edit_element("measurement", m_uid)
+        idx_wavy = tab._meas_line_style_combo.findData(LineStyle.WAVY)
+        tab._meas_line_style_combo.setCurrentIndex(idx_wavy)
+        tab._meas_opacity_spin.setValue(60)
+        tab._meas_comment_edit.setText("Sprawdzić osiowanie")
+        tab._meas_comment_edit.textEdited.emit("Sprawdzić osiowanie")
+        tab._apply_measurement_color((0.1, 0.2, 0.9))
+        updated_m = tab.session.get_measurement(m_uid).spec
+        assert updated_m.line_style is LineStyle.WAVY
+        assert updated_m.opacity == pytest.approx(0.6)
+        assert updated_m.comment == "Sprawdzić osiowanie"
+        assert updated_m.color == pytest.approx((0.1, 0.2, 0.9))
+
+        # 3. Focused Annotation typography
+        a_uid = tab.add_annotation(
+            AnnotationSpec(
+                page_number=1,
+                kind=AnnotationKind.TEXT,
+                x=60,
+                y=120,
+                width=200,
+                height=60,
+                text="Opis",
+            )
+        )
+        tab.edit_element("annotation", a_uid)
+        assert tab._meas_edit_group.isHidden() is True
+        assert tab._stamp_group.isHidden() is True
+        tab._annot_font_family_combo.setCurrentIndex(
+            tab._annot_font_family_combo.findData("Segoe UI")
+        )
+        tab._annot_bold_btn.setChecked(True)
+        tab._annot_italic_btn.setChecked(True)
+        tab._annot_underline_btn.setChecked(True)
+        tab._annot_align_combo.setCurrentIndex(
+            tab._annot_align_combo.findData(TextAlign.CENTER)
+        )
+        tab._annot_bg_opacity_spin.setValue(0)
+        tab._apply_annotation_colors(color=(0.0, 0.0, 0.5), fill_color=(1.0, 1.0, 0.0))
+        updated_a = tab.session.get_annotation(a_uid).spec
+        assert updated_a.font_family == "Segoe UI"
+        assert updated_a.bold is True
+        assert updated_a.italic is True
+        assert updated_a.underline is True
+        assert updated_a.text_align is TextAlign.CENTER
+        assert updated_a.bg_opacity == pytest.approx(0.0)
+        assert updated_a.color == pytest.approx((0.0, 0.0, 0.5))
+
+        # 4. RMB Context Menu structure
+        menu = tab._build_context_menu([("measurement", m_uid), ("annotation", a_uid)])
+        action_texts = [a.text() for a in menu.actions() if a.text()]
+        assert len(action_texts) >= 6
+        layer_actions = [a for a in menu.actions() if a.menu() is not None]
+        assert len(layer_actions) == 1
+        assert len(layer_actions[0].menu().actions()) == 4
+    finally:
+        tab.close_document()
+        tab.close()
