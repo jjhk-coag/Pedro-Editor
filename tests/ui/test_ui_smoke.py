@@ -61,6 +61,27 @@ def test_main_window_tabs_and_live_language_switch(qapp: QApplication) -> None:
         assert en_tab_labels[7] == tr("tab_flatten", "en")
         assert en_tab_labels != pl_tab_labels
         assert window.windowTitle() == tr("app_title", "en")
+
+        # Scroll-wrapped batch tabs must not inflate minimum height
+        assert window.minimumSizeHint().height() <= 600
+
+        # Report panel starts collapsed and toggles cleanly
+        assert window._report_view.isHidden() is True
+        assert window._toggle_report_btn.text() == tr("report_show", "en")
+        window.set_report_visible(True)
+        assert window._report_view.isHidden() is False
+        assert window._toggle_report_btn.text() == tr("report_hide", "en")
+        window.set_report_visible(False)
+        assert window._report_view.isHidden() is True
+        assert window._toggle_report_btn.text() == tr("report_show", "en")
+
+        # Retranslation updates new viewer toggle buttons
+        assert window._viewer_tab._toggle_thumbs_btn.text() == tr("viewer_toggle_thumbs", "en")
+        assert window._viewer_tab._toggle_props_btn.text() == tr("viewer_toggle_props", "en")
+        window.set_language("pl")
+        assert window._toggle_report_btn.text() == tr("report_show", "pl")
+        assert window._viewer_tab._toggle_thumbs_btn.text() == tr("viewer_toggle_thumbs", "pl")
+        assert window._viewer_tab._toggle_props_btn.text() == tr("viewer_toggle_props", "pl")
     finally:
         window.close()
 
