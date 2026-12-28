@@ -356,3 +356,24 @@ def test_measurement_item_body_vertex_and_rotate_drags() -> None:
     assert p0.x == pytest.approx(center.x(), abs=1e-4)
     assert p1.x == pytest.approx(center.x(), abs=1e-4)
     assert abs(p1.y - p0.y) == pytest.approx(200.0, abs=1e-4)
+
+
+def test_oriented_segment_outline_at_45_degrees() -> None:
+    from pedro_editor.ui.viewer.transform_handles import oriented_segment_outline
+
+    p0 = Point2D(0.0, 0.0)
+    p1 = Point2D(100.0, 100.0)
+    half_w = 5.0
+    corners = oriented_segment_outline(p0, p1, half_w)
+    assert len(corners) == 4
+
+    # Shoelace area of oriented corridor = length * (2 * half_w) = sqrt(2)*100 * 10 = ~1414
+    # vs axis-aligned bounding box area = 100 * 100 = 10000
+    area = 0.5 * abs(
+        sum(
+            corners[i].x * corners[(i + 1) % 4].y - corners[(i + 1) % 4].x * corners[i].y
+            for i in range(4)
+        )
+    )
+    assert area == pytest.approx((20000.0**0.5) * 10.0, rel=1e-3)
+    assert area < 10000.0 * 0.2
