@@ -1,4 +1,4 @@
-"""Interactive A1/A0 PDF Viewer & Editor tab with in-memory session and live properties."""
+"""Interactive A1/A0 PDF Viewer & Editor tab with Undo/Redo, annotations, and dockable panels."""
 
 from __future__ import annotations
 
@@ -7,9 +7,19 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThreadPool
-from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDragMoveEvent, QDropEvent
+from PySide6.QtCore import QBuffer, QIODevice, Qt, QThreadPool
+from PySide6.QtGui import (
+    QCloseEvent,
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QKeySequence,
+    QShortcut,
+    QUndoCommand,
+    QUndoStack,
+)
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -18,6 +28,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -30,18 +41,23 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from pedro_editor.core import (
+    AnnotationKind,
+    AnnotationSpec,
+    BookmarkEntry,
     InvalidInputError,
     MeasurementKind,
     MeasurementSpec,
     MeasureUnit,
     OperationResult,
     Point2D,
+    RedactionBox,
     ScaleCalibration,
     StampKind,
     StampPlacement,
@@ -52,7 +68,7 @@ from pedro_editor.core import (
 )
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.viewer.canvas import PdfCanvasView, ViewerMode, extract_dropped_pdf
-from pedro_editor.ui.viewer.document_session import DocumentSession
+from pedro_editor.ui.viewer.document_session import DocumentSession, SessionSnapshot
 from pedro_editor.ui.viewer.thumbnails import ThumbnailSidebar
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
 from pedro_editor.ui.worker import CoreTaskWorker
@@ -70,8 +86,34 @@ def _stamp_display_label(spec: StampSpec, lang: str) -> str:
     return "Stamp"
 
 
+class _SessionSnapshotCommand(QUndoCommand):
+    """Lightweight Undo/Redo command restoring before/after :class:`SessionSnapshot`."""
+
+    def __init__(
+        self,
+        tab: PdfViewerTab,
+        before: SessionSnapshot,
+        after: SessionSnapshot,
+        description: str,
+    ) -> None:
+        super().__init__(description)
+        self._tab = tab
+        self._before = before
+        self._after = after
+        self._first_redo = True
+
+    def undo(self) -> None:
+        self._tab._apply_snapshot(self._before)
+
+    def redo(self) -> None:
+        if self._first_redo:
+            self._first_redo = False
+            return
+        self._tab._apply_snapshot(self._after)
+
+
 class PdfViewerTab(QWidget):
-    """Tab widget combining tiled PDF viewer, thumbnail sidebar, and collapsible properties."""
+    """Tab widget combining tiled PDF viewer, dockable panels, Undo/Redo, and M5 tools."""
 
     def __init__(
         self,
@@ -89,12 +131,14 @@ class PdfViewerTab(QWidget):
         self._active_worker: CoreTaskWorker | None = None
 
         self._session = DocumentSession()
+        self._undo_stack = QUndoStack(self)
         self._current_page_index: int = 0
         self._tile_cache = PdfTileCache()
 
         self._editing_target: tuple[str, int] | None = None
         self._syncing_controls: bool = False
         self._syncing_docks: bool = False
+        self._drag_before_snapshot: SessionSnapshot | None = None
 
         self.setAcceptDrops(True)
         self._build_ui()
@@ -107,6 +151,29 @@ class PdfViewerTab(QWidget):
     def _t(self, key: str) -> str:
         return tr(key, self._lang)
 
+    def _push_snapshot(self, before: SessionSnapshot, desc: str) -> None:
+        after = self._session.capture_snapshot()
+        self._undo_stack.push(_SessionSnapshotCommand(self, before, after, desc))
+
+    def _apply_snapshot(self, snapshot: SessionSnapshot) -> None:
+        self._session.restore_snapshot(snapshot)
+        if self._session.page_count > 0:
+            self._current_page_index = min(self._current_page_index, self._session.page_count - 1)
+        else:
+            self._current_page_index = 0
+        self._editing_target = None
+        self._sync_scale_controls(self._session.default_calibration)
+        self._canvas.set_calibration(self._session.default_calibration)
+        self._canvas.set_unit(self._session.unit)
+        self._refresh_thumbnails()
+        self._refresh_bookmarks_list()
+        self._load_current_page()
+        self._update_doc_controls()
+        self._update_edit_mode_ui()
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
@@ -116,27 +183,35 @@ class PdfViewerTab(QWidget):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
 
-        # Row 1: file / page nav / zoom / panel toggles
+        # Row 1: file / undo-redo / paste / page nav / zoom / panel toggles
         top_bar = QHBoxLayout()
-        top_bar.setSpacing(6)
+        top_bar.setSpacing(5)
 
         self._open_btn = QPushButton()
         self._save_btn = QPushButton()
         self._flatten_save_cb = QCheckBox()
+        self._undo_btn = QPushButton()
+        self._redo_btn = QPushButton()
+        self._paste_btn = QPushButton()
+        self._undo_btn.setEnabled(False)
+        self._redo_btn.setEnabled(False)
         top_bar.addWidget(self._open_btn)
         top_bar.addWidget(self._save_btn)
         top_bar.addWidget(self._flatten_save_cb)
+        top_bar.addWidget(self._undo_btn)
+        top_bar.addWidget(self._redo_btn)
+        top_bar.addWidget(self._paste_btn)
 
-        top_bar.addSpacing(10)
+        top_bar.addSpacing(8)
         self._prev_btn = QPushButton("<")
-        self._prev_btn.setFixedWidth(30)
+        self._prev_btn.setFixedWidth(28)
         self._page_spin = QSpinBox()
         self._page_spin.setMinimum(1)
         self._page_spin.setMaximum(1)
-        self._page_spin.setFixedWidth(64)
+        self._page_spin.setFixedWidth(60)
         self._page_total_label = QLabel("/ 0")
         self._next_btn = QPushButton(">")
-        self._next_btn.setFixedWidth(30)
+        self._next_btn.setFixedWidth(28)
         top_bar.addWidget(self._prev_btn)
         top_bar.addWidget(self._page_spin)
         top_bar.addWidget(self._page_total_label)
@@ -144,12 +219,12 @@ class PdfViewerTab(QWidget):
 
         top_bar.addStretch(1)
         self._zoom_out_btn = QPushButton("-")
-        self._zoom_out_btn.setFixedWidth(30)
+        self._zoom_out_btn.setFixedWidth(28)
         self._zoom_label = QLabel("100%")
-        self._zoom_label.setMinimumWidth(48)
+        self._zoom_label.setMinimumWidth(46)
         self._zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._zoom_in_btn = QPushButton("+")
-        self._zoom_in_btn.setFixedWidth(30)
+        self._zoom_in_btn.setFixedWidth(28)
         self._fit_width_btn = QPushButton()
         self._fit_page_btn = QPushButton()
         top_bar.addWidget(self._zoom_out_btn)
@@ -158,7 +233,7 @@ class PdfViewerTab(QWidget):
         top_bar.addWidget(self._fit_width_btn)
         top_bar.addWidget(self._fit_page_btn)
 
-        top_bar.addSpacing(8)
+        top_bar.addSpacing(6)
         self._toggle_thumbs_btn = QToolButton()
         self._toggle_thumbs_btn.setCheckable(True)
         self._toggle_thumbs_btn.setChecked(True)
@@ -171,9 +246,9 @@ class PdfViewerTab(QWidget):
         top_bar.addWidget(self._toggle_props_btn)
         root.addLayout(top_bar)
 
-        # Row 2: tool mode toolbar
+        # Row 2: tool mode toolbar (measure, stamp, annotations, redaction)
         tool_bar = QHBoxLayout()
-        tool_bar.setSpacing(4)
+        tool_bar.setSpacing(3)
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
         self._mode_buttons: dict[ViewerMode, QToolButton] = {}
@@ -185,6 +260,12 @@ class PdfViewerTab(QWidget):
             ViewerMode.POLYLINE,
             ViewerMode.AREA,
             ViewerMode.STAMP,
+            ViewerMode.TEXT,
+            ViewerMode.CALLOUT,
+            ViewerMode.ARROW,
+            ViewerMode.HIGHLIGHT,
+            ViewerMode.NOTE,
+            ViewerMode.REDACT,
         ):
             btn = QToolButton()
             btn.setCheckable(True)
@@ -218,18 +299,26 @@ class PdfViewerTab(QWidget):
             | QDockWidget.DockWidgetFeature.DockWidgetClosable
         )
 
+        # Left dock hosts Pages (Thumbnails) + Bookmarks tabs
         self._thumbnails = ThumbnailSidebar(self._lang, show_header=False)
+        self._bookmarks_panel = self._build_bookmarks_panel()
+        self._left_tabs = QTabWidget()
+        self._left_tabs.addTab(self._thumbnails, "")
+        self._left_tabs.addTab(self._bookmarks_panel, "")
+
         self._thumbs_dock = QDockWidget(self._workspace)
         self._thumbs_dock.setObjectName("thumbs_dock")
         self._thumbs_dock.setAllowedAreas(dock_areas)
         self._thumbs_dock.setFeatures(dock_features)
-        self._thumbs_dock.setWidget(self._thumbnails)
+        self._thumbs_dock.setMinimumSize(0, 0)
+        self._thumbs_dock.setWidget(self._left_tabs)
 
         self._properties_panel = self._build_properties_panel()
         self._props_dock = QDockWidget(self._workspace)
         self._props_dock.setObjectName("props_dock")
         self._props_dock.setAllowedAreas(dock_areas)
         self._props_dock.setFeatures(dock_features)
+        self._props_dock.setMinimumSize(0, 0)
         self._props_dock.setWidget(self._properties_panel)
 
         self._workspace.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._thumbs_dock)
@@ -238,12 +327,27 @@ class PdfViewerTab(QWidget):
             self._thumbs_dock, self._props_dock, Qt.Orientation.Horizontal
         )
         self._workspace.resizeDocks(
-            [self._thumbs_dock, self._props_dock], [185, 290], Qt.Orientation.Horizontal
+            [self._thumbs_dock, self._props_dock], [200, 300], Qt.Orientation.Horizontal
         )
 
         self._props_dock.setVisible(False)
         self._properties_panel.setVisible(False)
         root.addWidget(self._workspace, stretch=1)
+
+    def _build_bookmarks_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+        self._bookmarks_list = QListWidget()
+        layout.addWidget(self._bookmarks_list, stretch=1)
+        row = QHBoxLayout()
+        self._bm_add_btn = QPushButton()
+        self._bm_del_btn = QPushButton()
+        row.addWidget(self._bm_add_btn)
+        row.addWidget(self._bm_del_btn)
+        layout.addLayout(row)
+        return panel
 
     def _build_properties_panel(self) -> QWidget:
         panel = QWidget()
@@ -252,18 +356,12 @@ class PdfViewerTab(QWidget):
         panel_layout.setContentsMargins(0, 0, 0, 0)
         panel_layout.setSpacing(4)
 
-        # Inner header kept hidden (QDockWidget provides the draggable title bar)
-        # while _props_close_btn remains wired for programmatic/test close actions.
+        # Hidden inner header (QDockWidget provides the draggable title bar)
         self._props_header = QWidget()
         header = QHBoxLayout(self._props_header)
         header.setContentsMargins(6, 4, 4, 0)
-        header.setSpacing(4)
         self._props_title_label = QLabel()
-        title_font = self._props_title_label.font()
-        title_font.setBold(True)
-        self._props_title_label.setFont(title_font)
         header.addWidget(self._props_title_label, stretch=1)
-
         self._props_close_btn = QToolButton()
         self._props_close_btn.setText("×")
         self._props_close_btn.setAutoRaise(True)
@@ -272,7 +370,6 @@ class PdfViewerTab(QWidget):
         self._props_header.setVisible(False)
         panel_layout.addWidget(self._props_header)
 
-        # Context banner when editing an existing overlay
         self._edit_banner = QFrame()
         self._edit_banner.setFrameShape(QFrame.Shape.StyledPanel)
         banner_layout = QHBoxLayout(self._edit_banner)
@@ -317,12 +414,20 @@ class PdfViewerTab(QWidget):
 
         self._set_default_scale_btn = QPushButton()
         scale_form.addRow(self._set_default_scale_btn)
+
+        self._new_meas_independent_cb = QCheckBox()
+        self._independent_scale_combo = QComboBox()
+        for ratio in _SCALE_PRESETS:
+            self._independent_scale_combo.addItem(f"1:{int(ratio)}", ratio)
+        self._independent_scale_combo.setEnabled(False)
+        self._new_meas_independent_cb.toggled.connect(self._independent_scale_combo.setEnabled)
+        scale_form.addRow(self._new_meas_independent_cb)
+        scale_form.addRow(self._independent_scale_combo)
         layout.addWidget(self._scale_group)
 
-        # Measurement editor (visible when editing a measurement)
+        # Measurement live editor
         self._meas_edit_group = QGroupBox()
         meas_form = QFormLayout(self._meas_edit_group)
-
         self._meas_unit_lbl = QLabel()
         self._meas_unit_combo = QComboBox()
         self._meas_unit_combo.addItem("m", MeasureUnit.M)
@@ -342,6 +447,9 @@ class PdfViewerTab(QWidget):
         self._meas_width_spin.setSuffix(" pt")
         meas_form.addRow(self._meas_width_lbl, self._meas_width_spin)
 
+        self._meas_independent_cb = QCheckBox()
+        meas_form.addRow(self._meas_independent_cb)
+
         self._meas_ref_lbl = QLabel()
         self._meas_ref_spin = QDoubleSpinBox()
         self._meas_ref_spin.setRange(0.001, 1_000_000.0)
@@ -354,10 +462,38 @@ class PdfViewerTab(QWidget):
         self._meas_edit_group.setVisible(False)
         layout.addWidget(self._meas_edit_group)
 
+        # Annotation live editor
+        self._annot_edit_group = QGroupBox()
+        annot_form = QFormLayout(self._annot_edit_group)
+        self._annot_text_lbl = QLabel()
+        self._annot_text_edit = QLineEdit()
+        annot_form.addRow(self._annot_text_lbl, self._annot_text_edit)
+        self._annot_font_lbl = QLabel()
+        self._annot_font_spin = QDoubleSpinBox()
+        self._annot_font_spin.setRange(6.0, 72.0)
+        self._annot_font_spin.setValue(12.0)
+        annot_form.addRow(self._annot_font_lbl, self._annot_font_spin)
+        self._annot_opacity_lbl = QLabel()
+        self._annot_opacity_spin = QSpinBox()
+        self._annot_opacity_spin.setRange(10, 100)
+        self._annot_opacity_spin.setValue(100)
+        self._annot_opacity_spin.setSuffix("%")
+        annot_form.addRow(self._annot_opacity_lbl, self._annot_opacity_spin)
+        self._annot_edit_group.setVisible(False)
+        layout.addWidget(self._annot_edit_group)
+
+        # Redaction live editor
+        self._redact_edit_group = QGroupBox()
+        redact_form = QFormLayout(self._redact_edit_group)
+        self._redact_overlay_lbl = QLabel()
+        self._redact_overlay_edit = QLineEdit()
+        redact_form.addRow(self._redact_overlay_lbl, self._redact_overlay_edit)
+        self._redact_edit_group.setVisible(False)
+        layout.addWidget(self._redact_edit_group)
+
         # Stamp builder / live editor
         self._stamp_group = QGroupBox()
         stamp_form = QFormLayout(self._stamp_group)
-
         self._stamp_kind_lbl = QLabel()
         self._stamp_kind_combo = QComboBox()
         self._stamp_kind_combo.addItem("", StampKind.PRESET)
@@ -428,12 +564,31 @@ class PdfViewerTab(QWidget):
         stamp_form.addRow("", self._stamp_as_annot_cb)
         layout.addWidget(self._stamp_group)
 
-        # Overlays list
+        # Overlays list + Group / Lock / Z-order controls
         self._overlays_group = QGroupBox()
         ov_layout = QVBoxLayout(self._overlays_group)
         self._overlays_list = QListWidget()
-        self._overlays_list.setMinimumHeight(100)
+        self._overlays_list.setMinimumHeight(110)
         ov_layout.addWidget(self._overlays_list)
+
+        org_grid = QGridLayout()
+        org_grid.setSpacing(3)
+        self._group_btn = QPushButton()
+        self._ungroup_btn = QPushButton()
+        self._lock_btn = QPushButton()
+        self._z_front_btn = QPushButton()
+        self._z_up_btn = QPushButton()
+        self._z_down_btn = QPushButton()
+        self._z_back_btn = QPushButton()
+        org_grid.addWidget(self._group_btn, 0, 0)
+        org_grid.addWidget(self._ungroup_btn, 0, 1)
+        org_grid.addWidget(self._lock_btn, 1, 0, 1, 2)
+        org_grid.addWidget(self._z_front_btn, 2, 0)
+        org_grid.addWidget(self._z_up_btn, 2, 1)
+        org_grid.addWidget(self._z_down_btn, 3, 0)
+        org_grid.addWidget(self._z_back_btn, 3, 1)
+        ov_layout.addLayout(org_grid)
+
         ov_btns = QHBoxLayout()
         self._delete_overlay_btn = QPushButton()
         self._clear_overlays_btn = QPushButton()
@@ -450,6 +605,15 @@ class PdfViewerTab(QWidget):
     def _connect_signals(self) -> None:
         self._open_btn.clicked.connect(self._on_open_clicked)
         self._save_btn.clicked.connect(self._on_save_clicked)
+        self._undo_btn.clicked.connect(self._undo_stack.undo)
+        self._redo_btn.clicked.connect(self._undo_stack.redo)
+        self._paste_btn.clicked.connect(self.paste_from_clipboard)
+        self._undo_stack.canUndoChanged.connect(self._undo_btn.setEnabled)
+        self._undo_stack.canRedoChanged.connect(self._redo_btn.setEnabled)
+
+        QShortcut(QKeySequence.StandardKey.Undo, self, self._undo_stack.undo)
+        QShortcut(QKeySequence.StandardKey.Redo, self, self._undo_stack.redo)
+
         self._prev_btn.clicked.connect(lambda: self.go_to_page(self._current_page_index - 1))
         self._next_btn.clicked.connect(lambda: self.go_to_page(self._current_page_index + 1))
         self._page_spin.valueChanged.connect(lambda val: self.go_to_page(val - 1))
@@ -465,6 +629,7 @@ class PdfViewerTab(QWidget):
         self._thumbs_dock.toggleViewAction().toggled.connect(self._on_thumbs_dock_toggled)
         self._props_dock.toggleViewAction().toggled.connect(self._on_props_dock_toggled)
         self._thumbs_dock.dockLocationChanged.connect(self._on_thumbs_dock_location_changed)
+        self._props_dock.dockLocationChanged.connect(self._on_props_dock_location_changed)
         self._thumbnails.close_requested.connect(lambda: self.set_thumbnails_visible(False))
         self._props_close_btn.clicked.connect(lambda: self.set_properties_visible(False))
         self._done_edit_btn.clicked.connect(self._exit_edit_mode)
@@ -477,17 +642,25 @@ class PdfViewerTab(QWidget):
         self._thumbnails.move_requested.connect(self._on_thumb_move)
         self._thumbnails.delete_requested.connect(self._on_thumb_delete)
 
+        self._bookmarks_list.itemClicked.connect(self._on_bookmark_clicked)
+        self._bm_add_btn.clicked.connect(self._on_add_bookmark_clicked)
+        self._bm_del_btn.clicked.connect(self._on_delete_bookmark_clicked)
+
         self._scale_combo.currentIndexChanged.connect(self._on_scale_preset_changed)
         self._unit_combo.currentIndexChanged.connect(self._on_unit_changed)
         self._set_default_scale_btn.clicked.connect(self._on_set_default_scale_clicked)
 
-        # Measurement live editor signals
         self._meas_unit_combo.currentIndexChanged.connect(self._on_meas_editor_changed)
         self._meas_label_edit.textEdited.connect(self._on_meas_editor_changed)
         self._meas_width_spin.valueChanged.connect(self._on_meas_editor_changed)
+        self._meas_independent_cb.toggled.connect(self._on_meas_independent_toggled)
         self._meas_apply_scale_btn.clicked.connect(self._on_apply_ref_length_scale)
 
-        # Stamp creation & live editor signals
+        self._annot_text_edit.textEdited.connect(self._on_annot_editor_changed)
+        self._annot_font_spin.valueChanged.connect(self._on_annot_editor_changed)
+        self._annot_opacity_spin.valueChanged.connect(self._on_annot_editor_changed)
+        self._redact_overlay_edit.textEdited.connect(self._on_redact_editor_changed)
+
         self._stamp_kind_combo.currentIndexChanged.connect(self._on_stamp_kind_changed)
         self._stamp_preset_combo.currentIndexChanged.connect(self._on_stamp_control_changed)
         self._stamp_text_edit.textEdited.connect(self._on_stamp_control_changed)
@@ -501,20 +674,34 @@ class PdfViewerTab(QWidget):
         self._stamp_opacity_spin.valueChanged.connect(self._on_stamp_control_changed)
         self._stamp_as_annot_cb.toggled.connect(self._on_stamp_control_changed)
 
-        # Overlays list signals
+        self._group_btn.clicked.connect(self.group_selected)
+        self._ungroup_btn.clicked.connect(self.ungroup_selected)
+        self._lock_btn.clicked.connect(self.toggle_lock_selected)
+        self._z_front_btn.clicked.connect(lambda: self.change_selected_z_order("front"))
+        self._z_up_btn.clicked.connect(lambda: self.change_selected_z_order("forward"))
+        self._z_down_btn.clicked.connect(lambda: self.change_selected_z_order("backward"))
+        self._z_back_btn.clicked.connect(lambda: self.change_selected_z_order("back"))
+
         self._delete_overlay_btn.clicked.connect(self._on_delete_selected_overlay)
         self._clear_overlays_btn.clicked.connect(self.clear_overlays)
         self._overlays_list.itemDoubleClicked.connect(self._on_overlay_list_double_clicked)
 
-        # Canvas signals
         self._canvas.calibration_segment_picked.connect(self._on_calibration_segment_picked)
-        self._canvas.measurement_created.connect(self.add_measurement)
+        self._canvas.measurement_created.connect(self._on_canvas_measurement_created)
         self._canvas.measurement_changed.connect(self._on_canvas_measurement_changed)
         self._canvas.stamp_place_requested.connect(self._on_stamp_place_requested)
         self._canvas.stamp_changed.connect(self._on_canvas_stamp_changed)
+        self._canvas.annotation_created.connect(self._on_canvas_annotation_created)
+        self._canvas.annotation_changed.connect(self._on_canvas_annotation_changed)
+        self._canvas.redaction_created.connect(self._on_canvas_redaction_created)
+        self._canvas.redaction_changed.connect(self._on_canvas_redaction_changed)
         self._canvas.element_edit_requested.connect(self.edit_element)
         self._canvas.element_selected.connect(self._on_canvas_element_selected)
         self._canvas.delete_selected_requested.connect(self._on_delete_selected_overlay)
+        self._canvas.paste_requested.connect(self.paste_from_clipboard)
+        self._canvas.group_requested.connect(self.group_selected)
+        self._canvas.ungroup_requested.connect(self.ungroup_selected)
+        self._canvas.lock_toggle_requested.connect(self.toggle_lock_selected)
         self._canvas.pdf_file_dropped.connect(self._on_pdf_dropped)
 
     # ------------------------------------------------------------------
@@ -522,11 +709,13 @@ class PdfViewerTab(QWidget):
     # ------------------------------------------------------------------
 
     def retranslate_ui(self, lang: str) -> None:
-        """Retranslate all viewer labels, buttons, and preset combos to ``lang``."""
         self._lang = lang if lang in ("pl", "en") else "en"
         self._update_save_button_label()
         self._open_btn.setText(self._t("viewer_open_pdf"))
         self._flatten_save_cb.setText(self._t("viewer_flatten_on_save"))
+        self._undo_btn.setText(self._t("viewer_undo"))
+        self._redo_btn.setText(self._t("viewer_redo"))
+        self._paste_btn.setText(self._t("viewer_paste"))
         self._fit_width_btn.setText(self._t("viewer_fit_width"))
         self._fit_page_btn.setText(self._t("viewer_fit_page"))
         self._toggle_thumbs_btn.setText(self._t("viewer_toggle_thumbs"))
@@ -542,18 +731,29 @@ class PdfViewerTab(QWidget):
             ViewerMode.POLYLINE: "viewer_mode_polyline",
             ViewerMode.AREA: "viewer_mode_area",
             ViewerMode.STAMP: "viewer_mode_stamp",
+            ViewerMode.TEXT: "viewer_mode_text",
+            ViewerMode.CALLOUT: "viewer_mode_callout",
+            ViewerMode.ARROW: "viewer_mode_arrow",
+            ViewerMode.HIGHLIGHT: "viewer_mode_highlight",
+            ViewerMode.NOTE: "viewer_mode_note",
+            ViewerMode.REDACT: "viewer_mode_redact",
         }
         for mode, btn in self._mode_buttons.items():
             btn.setText(self._t(mode_keys[mode]))
 
         self._thumbnails.retranslate_ui(self._lang)
         self._thumbs_dock.setWindowTitle(self._t("viewer_pages_title"))
+        self._left_tabs.setTabText(0, self._t("viewer_pages_title"))
+        self._left_tabs.setTabText(1, self._t("viewer_bookmarks_title"))
+        self._bm_add_btn.setText(self._t("viewer_bookmark_add"))
+        self._bm_del_btn.setText(self._t("viewer_bookmark_delete"))
 
         self._scale_group.setTitle(self._t("viewer_scale_group"))
         self._scale_preset_lbl.setText(self._t("viewer_scale_preset"))
         self._active_scale_lbl.setText(self._t("viewer_scale_active"))
         self._unit_lbl.setText(self._t("viewer_unit"))
         self._set_default_scale_btn.setText(self._t("viewer_scale_set_default"))
+        self._new_meas_independent_cb.setText(self._t("viewer_meas_new_independent"))
 
         custom_idx = self._scale_combo.count() - 1
         if custom_idx >= 0 and self._scale_combo.itemData(custom_idx) is None:
@@ -564,8 +764,16 @@ class PdfViewerTab(QWidget):
         self._meas_label_lbl.setText(self._t("viewer_meas_label_override"))
         self._meas_label_edit.setPlaceholderText(self._t("viewer_meas_label_placeholder"))
         self._meas_width_lbl.setText(self._t("viewer_meas_line_width"))
+        self._meas_independent_cb.setText(self._t("viewer_meas_independent"))
         self._meas_ref_lbl.setText(self._t("viewer_meas_ref_length"))
         self._meas_apply_scale_btn.setText(self._t("viewer_meas_apply_scale"))
+
+        self._annot_edit_group.setTitle(self._t("viewer_annot_group"))
+        self._annot_text_lbl.setText(self._t("viewer_annot_text"))
+        self._annot_font_lbl.setText(self._t("viewer_annot_font_size"))
+        self._annot_opacity_lbl.setText(self._t("viewer_annot_opacity"))
+        self._redact_edit_group.setTitle(self._t("viewer_redact_group"))
+        self._redact_overlay_lbl.setText(self._t("viewer_redact_overlay"))
 
         self._stamp_group.setTitle(self._t("viewer_stamp_group"))
         self._stamp_kind_lbl.setText(self._t("viewer_stamp_kind"))
@@ -576,26 +784,14 @@ class PdfViewerTab(QWidget):
         }
         for i in range(self._stamp_kind_combo.count()):
             data = self._stamp_kind_combo.itemData(i)
-            if isinstance(data, StampKind):
-                kind_val = data
-            elif isinstance(data, str):
-                kind_val = StampKind(data)
-            else:
-                continue
-            self._stamp_kind_combo.setItemText(i, self._t(kind_labels[kind_val]))
+            kv = data if isinstance(data, StampKind) else StampKind(data)
+            self._stamp_kind_combo.setItemText(i, self._t(kind_labels[kv]))
 
         self._stamp_preset_lbl.setText(self._t("viewer_stamp_preset"))
         for i in range(self._stamp_preset_combo.count()):
             preset = self._stamp_preset_combo.itemData(i)
-            if isinstance(preset, StampPreset):
-                preset_val = preset
-            elif isinstance(preset, str):
-                preset_val = StampPreset(preset)
-            else:
-                continue
-            self._stamp_preset_combo.setItemText(
-                i, get_preset_stamp_text(preset_val, self._lang)
-            )
+            pv = preset if isinstance(preset, StampPreset) else StampPreset(preset)
+            self._stamp_preset_combo.setItemText(i, get_preset_stamp_text(pv, self._lang))
 
         self._stamp_text_lbl.setText(self._t("viewer_stamp_text"))
         self._stamp_text_edit.setPlaceholderText(self._t("viewer_stamp_text_placeholder"))
@@ -610,6 +806,13 @@ class PdfViewerTab(QWidget):
         self._stamp_as_annot_cb.setText(self._t("viewer_stamp_as_annot"))
 
         self._overlays_group.setTitle(self._t("viewer_overlays_group"))
+        self._group_btn.setText(self._t("viewer_group_btn"))
+        self._ungroup_btn.setText(self._t("viewer_ungroup_btn"))
+        self._lock_btn.setText(self._t("viewer_lock_btn"))
+        self._z_front_btn.setText(self._t("viewer_z_front"))
+        self._z_up_btn.setText(self._t("viewer_z_forward"))
+        self._z_down_btn.setText(self._t("viewer_z_backward"))
+        self._z_back_btn.setText(self._t("viewer_z_back"))
         self._delete_overlay_btn.setText(self._t("viewer_delete_overlay"))
         self._clear_overlays_btn.setText(self._t("viewer_clear_overlays"))
 
@@ -618,65 +821,68 @@ class PdfViewerTab(QWidget):
         self._refresh_overlays_list()
 
     # ------------------------------------------------------------------
-    # Public API (usable by UI & headless tests)
+    # Public API
     # ------------------------------------------------------------------
 
     @property
     def thumbs_dock(self) -> QDockWidget:
-        """Movable/floatable dock widget hosting page thumbnails."""
         return self._thumbs_dock
 
     @property
     def props_dock(self) -> QDockWidget:
-        """Movable/floatable dock widget hosting the properties panel."""
         return self._props_dock
 
     @property
+    def undo_stack(self) -> QUndoStack:
+        return self._undo_stack
+
+    @property
     def session(self) -> DocumentSession:
-        """Underlying in-memory :class:`DocumentSession`."""
         return self._session
 
     @property
     def document_path(self) -> Path | None:
-        """Path of the currently opened PDF document, if any."""
         return self._session.path
 
     @property
     def page_count(self) -> int:
-        """Number of logical pages in the currently opened session."""
         return self._session.page_count
 
     @property
     def current_page_index(self) -> int:
-        """Current 0-based page index."""
         return self._current_page_index
 
     @property
     def calibration(self) -> ScaleCalibration:
-        """Active default measurement scale calibration."""
         return self._session.default_calibration
 
     @property
     def unit(self) -> MeasureUnit:
-        """Active measurement display unit."""
         return self._session.unit
 
     @property
     def measurements(self) -> tuple[MeasurementSpec, ...]:
-        """Tuple of currently staged measurement specifications."""
         return tuple(item.spec for item in self._session.all_measurements())
 
     @property
     def stamps(self) -> tuple[StampSpec, ...]:
-        """Tuple of currently staged stamp specifications."""
         return tuple(item.spec for item in self._session.all_stamps())
 
+    @property
+    def annotations(self) -> tuple[AnnotationSpec, ...]:
+        return tuple(item.spec for item in self._session.all_annotations())
+
+    @property
+    def redactions(self) -> tuple[RedactionBox, ...]:
+        return tuple(item.spec for item in self._session.all_redactions())
+
     def open_document(self, path: Path | str, password: str | None = None) -> int:
-        """Open ``path`` into a fresh in-memory session, returning the page count."""
         target = Path(path)
         self._canvas.clear_page()
         self._thumbnails.clear()
+        self._bookmarks_list.clear()
         self._tile_cache.clear()
+        self._undo_stack.clear()
         self._editing_target = None
 
         self._session.open(target, password=password)
@@ -686,6 +892,7 @@ class PdfViewerTab(QWidget):
         self._canvas.set_unit(self._session.unit)
 
         self._refresh_thumbnails()
+        self._refresh_bookmarks_list()
         self._load_current_page()
         self._canvas.fit_page()
         self._update_doc_controls()
@@ -695,11 +902,12 @@ class PdfViewerTab(QWidget):
         return self._session.page_count
 
     def close_document(self) -> None:
-        """Close the active session handle and clear caches cleanly (safe on Windows)."""
         self._canvas.clear_page()
         self._thumbnails.clear()
+        self._bookmarks_list.clear()
         self._overlays_list.clear()
         self._tile_cache.clear()
+        self._undo_stack.clear()
         self._session.close()
         self._current_page_index = 0
         self._editing_target = None
@@ -713,13 +921,32 @@ class PdfViewerTab(QWidget):
             Qt.DockWidgetArea.BottomDockWidgetArea,
         )
         self._thumbnails.set_horizontal_mode(horizontal)
+        if horizontal:
+            self._workspace.resizeDocks([self._thumbs_dock], [190], Qt.Orientation.Vertical)
+        elif area in (
+            Qt.DockWidgetArea.LeftDockWidgetArea,
+            Qt.DockWidgetArea.RightDockWidgetArea,
+        ):
+            self._workspace.resizeDocks([self._thumbs_dock], [200], Qt.Orientation.Horizontal)
+
+    def _on_props_dock_location_changed(self, area: Qt.DockWidgetArea) -> None:
+        if area in (
+            Qt.DockWidgetArea.TopDockWidgetArea,
+            Qt.DockWidgetArea.BottomDockWidgetArea,
+        ):
+            self._workspace.resizeDocks([self._props_dock], [220], Qt.Orientation.Vertical)
+        elif area in (
+            Qt.DockWidgetArea.LeftDockWidgetArea,
+            Qt.DockWidgetArea.RightDockWidgetArea,
+        ):
+            self._workspace.resizeDocks([self._props_dock], [300], Qt.Orientation.Horizontal)
 
     def _on_thumbs_dock_toggled(self, checked: bool) -> None:
         if self._syncing_docks:
             return
         self._syncing_docks = True
         try:
-            self._thumbnails.setVisible(checked)
+            self._left_tabs.setVisible(checked)
             self._toggle_thumbs_btn.blockSignals(True)
             self._toggle_thumbs_btn.setChecked(checked)
             self._toggle_thumbs_btn.blockSignals(False)
@@ -739,12 +966,11 @@ class PdfViewerTab(QWidget):
             self._syncing_docks = False
 
     def set_thumbnails_visible(self, visible: bool) -> None:
-        """Show or hide the thumbnail dock and keep toggle button synced."""
         if self._syncing_docks:
             return
         self._syncing_docks = True
         try:
-            self._thumbnails.setVisible(visible)
+            self._left_tabs.setVisible(visible)
             self._thumbs_dock.setVisible(visible)
             self._toggle_thumbs_btn.blockSignals(True)
             self._toggle_thumbs_btn.setChecked(visible)
@@ -753,7 +979,6 @@ class PdfViewerTab(QWidget):
             self._syncing_docks = False
 
     def set_properties_visible(self, visible: bool) -> None:
-        """Show or hide the Properties dock and keep toggle button synced."""
         if self._syncing_docks:
             return
         self._syncing_docks = True
@@ -767,14 +992,12 @@ class PdfViewerTab(QWidget):
             self._syncing_docks = False
 
     def set_mode(self, mode: ViewerMode) -> None:
-        """Set the active canvas interaction mode."""
         self._canvas.set_mode(mode)
         btn = self._mode_buttons.get(mode)
         if btn is not None and not btn.isChecked():
             btn.setChecked(True)
 
     def set_calibration(self, calibration: ScaleCalibration) -> None:
-        """Apply ``calibration`` as active document scale without recalculating existing items."""
         self._session.set_default_calibration(calibration, update_existing=False)
         self._canvas.set_calibration(calibration)
         self._sync_scale_controls(calibration)
@@ -786,7 +1009,7 @@ class PdfViewerTab(QWidget):
         *,
         update_existing: bool = True,
     ) -> None:
-        """Persist ``calibration`` on the session and optionally recalculate existing overlays."""
+        before = self._session.capture_snapshot()
         self._session.set_default_calibration(calibration, update_existing=update_existing)
         self._canvas.set_calibration(calibration)
         self._sync_scale_controls(calibration)
@@ -797,13 +1020,13 @@ class PdfViewerTab(QWidget):
             if kind == "measurement":
                 meas = self._session.get_measurement(uid)
                 if meas is not None:
-                    self._load_measurement_into_controls(meas.spec)
+                    self._load_measurement_into_controls(meas.spec, meas.uses_default_scale)
+        self._push_snapshot(before, "Set default scale")
         self._refresh_overlays_list()
         self._update_save_button_label()
         self._refresh_doc_info()
 
     def set_unit(self, unit: MeasureUnit) -> None:
-        """Set the active measurement display unit."""
         self._session.set_unit(unit)
         self._canvas.set_unit(unit)
         idx = self._unit_combo.findData(unit)
@@ -813,7 +1036,6 @@ class PdfViewerTab(QWidget):
             self._unit_combo.blockSignals(False)
 
     def go_to_page(self, index_0based: int) -> None:
-        """Navigate to ``index_0based`` if valid."""
         if self._session.page_count == 0:
             return
         if index_0based < 0 or index_0based >= self._session.page_count:
@@ -826,36 +1048,98 @@ class PdfViewerTab(QWidget):
         self._update_doc_controls()
         self._refresh_doc_info()
 
-    def add_measurement(self, spec: MeasurementSpec) -> int:
-        """Add a measurement spec to the session and render its overlay if visible."""
+    def add_measurement(
+        self,
+        spec: MeasurementSpec,
+        *,
+        uses_default_scale: bool = True,
+    ) -> int:
         if self._session.page_count == 0:
             raise InvalidInputError("No PDF document is currently open.")
+        before = self._session.capture_snapshot()
         page_idx = max(0, min(self._session.page_count - 1, spec.page_number - 1))
         page_uid = self._session.page_uid_at(page_idx)
-        entry = self._session.add_measurement(page_uid, spec, uses_default_scale=True)
+        entry = self._session.add_measurement(
+            page_uid, spec, uses_default_scale=uses_default_scale
+        )
         if page_idx == self._current_page_index:
-            self._canvas.add_measurement_overlay(entry.uid, entry.spec)
+            self._canvas.add_measurement_overlay(
+                entry.uid,
+                entry.spec,
+                z_order=entry.z_order,
+                locked=entry.locked,
+                group_id=entry.group_id,
+            )
+        self._push_snapshot(before, "Add measurement")
         self._refresh_overlays_list()
         self._update_save_button_label()
         self._refresh_doc_info()
         return entry.uid
 
     def add_stamp(self, spec: StampSpec) -> int:
-        """Add a stamp spec to the session and render its transformable overlay if visible."""
         if self._session.page_count == 0:
             raise InvalidInputError("No PDF document is currently open.")
+        before = self._session.capture_snapshot()
         page_idx = max(0, min(self._session.page_count - 1, spec.placement.page_number - 1))
         page_uid = self._session.page_uid_at(page_idx)
         entry = self._session.add_stamp(page_uid, spec)
         if page_idx == self._current_page_index:
-            self._canvas.add_stamp_overlay(entry.uid, entry.spec)
+            self._canvas.add_stamp_overlay(
+                entry.uid,
+                entry.spec,
+                z_order=entry.z_order,
+                locked=entry.locked,
+                group_id=entry.group_id,
+            )
+        self._push_snapshot(before, "Add stamp")
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+        return entry.uid
+
+    def add_annotation(self, spec: AnnotationSpec) -> int:
+        if self._session.page_count == 0:
+            raise InvalidInputError("No PDF document is currently open.")
+        before = self._session.capture_snapshot()
+        page_idx = max(0, min(self._session.page_count - 1, spec.page_number - 1))
+        page_uid = self._session.page_uid_at(page_idx)
+        entry = self._session.add_annotation(page_uid, spec)
+        if page_idx == self._current_page_index:
+            self._canvas.add_annotation_overlay(
+                entry.uid,
+                entry.spec,
+                z_order=entry.z_order,
+                locked=entry.locked,
+                group_id=entry.group_id,
+            )
+        self._push_snapshot(before, "Add annotation")
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+        return entry.uid
+
+    def add_redaction(self, spec: RedactionBox) -> int:
+        if self._session.page_count == 0:
+            raise InvalidInputError("No PDF document is currently open.")
+        before = self._session.capture_snapshot()
+        page_idx = max(0, min(self._session.page_count - 1, spec.page_number - 1))
+        page_uid = self._session.page_uid_at(page_idx)
+        entry = self._session.add_redaction(page_uid, spec)
+        if page_idx == self._current_page_index:
+            self._canvas.add_redaction_overlay(
+                entry.uid,
+                entry.spec,
+                z_order=entry.z_order,
+                locked=entry.locked,
+                group_id=entry.group_id,
+            )
+        self._push_snapshot(before, "Add redaction")
         self._refresh_overlays_list()
         self._update_save_button_label()
         self._refresh_doc_info()
         return entry.uid
 
     def edit_element(self, kind: str, uid: int) -> None:
-        """Open the Properties panel in live-edit mode for ``(kind, uid)``."""
         if kind == "stamp":
             entry = self._session.get_stamp(uid)
             if entry is None:
@@ -867,7 +1151,19 @@ class PdfViewerTab(QWidget):
             if meas is None:
                 return
             self._editing_target = ("measurement", uid)
-            self._load_measurement_into_controls(meas.spec)
+            self._load_measurement_into_controls(meas.spec, meas.uses_default_scale)
+        elif kind == "annotation":
+            ann = self._session.get_annotation(uid)
+            if ann is None:
+                return
+            self._editing_target = ("annotation", uid)
+            self._load_annotation_into_controls(ann.spec)
+        elif kind == "redaction":
+            red = self._session.get_redaction(uid)
+            if red is None:
+                return
+            self._editing_target = ("redaction", uid)
+            self._load_redaction_into_controls(red.spec)
         else:
             return
 
@@ -875,20 +1171,142 @@ class PdfViewerTab(QWidget):
         self._update_edit_mode_ui()
         self.set_properties_visible(True)
 
+    def paste_from_clipboard(self) -> tuple[str, int] | None:
+        """Paste an image or plain text from the system clipboard onto the current page."""
+        if self._session.page_count == 0:
+            return None
+        clipboard = QApplication.clipboard()
+        mime = clipboard.mimeData()
+        if mime is None:
+            return None
+
+        page = self._session.get_pymupdf_page(self._current_page_index)
+        cx = float(page.rect.width) * 0.5
+        cy = float(page.rect.height) * 0.5
+
+        if mime.hasImage():
+            qimg = clipboard.image()
+            if not qimg.isNull():
+                buf = QBuffer()
+                buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                qimg.save(buf, "PNG")
+                img_path = self._session.store_clipboard_image(bytes(buf.data()))
+                w = min(float(qimg.width()), float(page.rect.width) * 0.4)
+                aspect = qimg.width() / max(1, qimg.height())
+                h = max(16.0, w / aspect)
+                spec = StampSpec(
+                    kind=StampKind.IMAGE,
+                    image_path=img_path,
+                    placement=StampPlacement(
+                        page_number=self._current_page_index + 1,
+                        x=cx - w * 0.5,
+                        y=cy - h * 0.5,
+                        width=max(24.0, w),
+                        height=h,
+                        opacity=1.0,
+                    ),
+                )
+                uid = self.add_stamp(spec)
+                self.set_mode(ViewerMode.SELECT)
+                self._canvas.select_overlay("stamp", uid)
+                return ("stamp", uid)
+
+        text = mime.text().strip() if mime.hasText() else ""
+        if text:
+            spec_a = AnnotationSpec(
+                page_number=self._current_page_index + 1,
+                kind=AnnotationKind.TEXT,
+                x=max(10.0, cx - 90.0),
+                y=max(10.0, cy - 22.0),
+                width=180.0,
+                height=44.0,
+                text=text,
+            )
+            uid = self.add_annotation(spec_a)
+            self.set_mode(ViewerMode.SELECT)
+            self._canvas.select_overlay("annotation", uid)
+            return ("annotation", uid)
+        return None
+
+    def _active_selected_keys(self) -> list[tuple[str, int]]:
+        keys = self._canvas.selected_overlay_keys()
+        if keys:
+            return keys
+        item = self._overlays_list.currentItem()
+        if item is not None:
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, tuple) and len(data) == 2:
+                return [(data[0], data[1])]
+        return []
+
+    def group_selected(self) -> None:
+        keys = self._active_selected_keys()
+        if len(keys) < 2:
+            return
+        before = self._session.capture_snapshot()
+        gid = self._session.group_items(keys)
+        if gid is None:
+            return
+        self._push_snapshot(before, "Group items")
+        self._reload_current_page_overlays()
+        self._canvas.select_overlays(keys)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+
+    def ungroup_selected(self) -> None:
+        keys = self._active_selected_keys()
+        if not keys:
+            return
+        before = self._session.capture_snapshot()
+        self._session.ungroup_items(keys)
+        self._push_snapshot(before, "Ungroup items")
+        self._reload_current_page_overlays()
+        self._canvas.select_overlays(keys)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+
+    def toggle_lock_selected(self) -> None:
+        keys = self._active_selected_keys()
+        if not keys:
+            return
+        before = self._session.capture_snapshot()
+        any_unlocked = any(not self._session.is_locked(k, u) for k, u in keys)
+        self._session.set_locked(keys, any_unlocked)
+        self._push_snapshot(before, "Toggle lock")
+        self._reload_current_page_overlays()
+        self._canvas.select_overlays(keys)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+
+    def change_selected_z_order(self, action: str) -> None:
+        keys = self._active_selected_keys()
+        if not keys:
+            return
+        kind, uid = keys[0]
+        before = self._session.capture_snapshot()
+        if not self._session.change_z_order(kind, uid, action):
+            return
+        self._push_snapshot(before, f"Z-order {action}")
+        self._reload_current_page_overlays()
+        self._canvas.select_overlay(kind, uid)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+
     def rotate_current_page(self, degrees: int = 90) -> None:
-        """Rotate the current page in memory without modifying the source file on disk."""
         if self._session.page_count == 0:
             return
+        before = self._session.capture_snapshot()
         self._session.rotate_page(self._current_page_index, degrees)
+        self._push_snapshot(before, "Rotate page")
         self._refresh_thumbnails()
         self._load_current_page()
         self._update_save_button_label()
         self._refresh_doc_info()
 
     def delete_current_page(self) -> None:
-        """Delete the current page in memory without modifying the source file on disk."""
         if self._session.page_count <= 1:
             return
+        before = self._session.capture_snapshot()
         try:
             new_idx = self._session.delete_page(self._current_page_index)
         except Exception as exc:
@@ -896,6 +1314,7 @@ class PdfViewerTab(QWidget):
             return
         self._current_page_index = new_idx
         self._editing_target = None
+        self._push_snapshot(before, "Delete page")
         self._refresh_thumbnails()
         self._load_current_page()
         self._update_doc_controls()
@@ -905,13 +1324,14 @@ class PdfViewerTab(QWidget):
         self._refresh_doc_info()
 
     def move_current_page(self, delta: int) -> None:
-        """Move the current page up/down in memory without modifying the source file on disk."""
         if self._session.page_count == 0:
             return
+        before = self._session.capture_snapshot()
         new_idx = self._session.move_page(self._current_page_index, delta)
         if new_idx == self._current_page_index:
             return
         self._current_page_index = new_idx
+        self._push_snapshot(before, "Move page")
         self._refresh_thumbnails()
         self._load_current_page()
         self._update_doc_controls()
@@ -920,10 +1340,11 @@ class PdfViewerTab(QWidget):
         self._refresh_doc_info()
 
     def clear_overlays(self) -> None:
-        """Remove all staged measurements and stamps from the session."""
+        before = self._session.capture_snapshot()
         self._session.clear_overlays()
         self._canvas.clear_overlays()
         self._editing_target = None
+        self._push_snapshot(before, "Clear overlays")
         self._update_edit_mode_ui()
         self._refresh_overlays_list()
         self._update_save_button_label()
@@ -936,7 +1357,6 @@ class PdfViewerTab(QWidget):
         flatten: bool = False,
         allow_overwrite: bool = False,
     ) -> OperationResult:
-        """Write a non-destructive copy of the current session state to ``output_path``."""
         return self._session.save_copy(
             Path(output_path),
             flatten=flatten,
@@ -948,21 +1368,18 @@ class PdfViewerTab(QWidget):
     # ------------------------------------------------------------------
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
-        """Accept drag operations containing a local PDF file."""
         if extract_dropped_pdf(event.mimeData().urls()) is not None:
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
-        """Keep accepting drag moves for local PDF files."""
         if extract_dropped_pdf(event.mimeData().urls()) is not None:
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
-        """Open a dropped local PDF file in the session."""
         pdf_path = extract_dropped_pdf(event.mimeData().urls())
         if pdf_path is not None:
             event.acceptProposedAction()
@@ -993,6 +1410,53 @@ class PdfViewerTab(QWidget):
             selected_index=self._current_page_index,
         )
 
+    def _refresh_bookmarks_list(self) -> None:
+        self._bookmarks_list.clear()
+        for idx, bm in enumerate(self._session.bookmarks):
+            indent = "  " * max(0, bm.level - 1)
+            item = QListWidgetItem(f"{indent}{bm.title} (p. {bm.page_number})")
+            item.setData(Qt.ItemDataRole.UserRole, (idx, bm.page_number))
+            self._bookmarks_list.addItem(item)
+
+    def _on_bookmark_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, tuple) and len(data) == 2:
+            self.go_to_page(int(data[1]) - 1)
+
+    def _on_add_bookmark_clicked(self) -> None:
+        if self._session.page_count == 0:
+            return
+        title, ok = QInputDialog.getText(
+            self,
+            self._t("viewer_bookmark_prompt_title"),
+            self._t("viewer_bookmark_prompt_label"),
+        )
+        if not ok or not title.strip():
+            return
+        before = self._session.capture_snapshot()
+        bms = list(self._session.bookmarks)
+        bms.append(
+            BookmarkEntry(
+                level=1, title=title.strip(), page_number=self._current_page_index + 1
+            )
+        )
+        self._session.set_bookmarks(bms)
+        self._push_snapshot(before, "Add bookmark")
+        self._refresh_bookmarks_list()
+        self._update_save_button_label()
+
+    def _on_delete_bookmark_clicked(self) -> None:
+        row = self._bookmarks_list.currentRow()
+        if row < 0 or row >= len(self._session.bookmarks):
+            return
+        before = self._session.capture_snapshot()
+        bms = list(self._session.bookmarks)
+        bms.pop(row)
+        self._session.set_bookmarks(bms)
+        self._push_snapshot(before, "Delete bookmark")
+        self._refresh_bookmarks_list()
+        self._update_save_button_label()
+
     def _load_current_page(self) -> None:
         if self._session.page_count == 0:
             return
@@ -1006,9 +1470,37 @@ class PdfViewerTab(QWidget):
             return
         page_uid = self._session.page_uid_at(self._current_page_index)
         for meas in self._session.measurements_for_page(page_uid):
-            self._canvas.add_measurement_overlay(meas.uid, meas.spec)
+            self._canvas.add_measurement_overlay(
+                meas.uid,
+                meas.spec,
+                z_order=meas.z_order,
+                locked=meas.locked,
+                group_id=meas.group_id,
+            )
         for stamp in self._session.stamps_for_page(page_uid):
-            self._canvas.add_stamp_overlay(stamp.uid, stamp.spec)
+            self._canvas.add_stamp_overlay(
+                stamp.uid,
+                stamp.spec,
+                z_order=stamp.z_order,
+                locked=stamp.locked,
+                group_id=stamp.group_id,
+            )
+        for ann in self._session.annotations_for_page(page_uid):
+            self._canvas.add_annotation_overlay(
+                ann.uid,
+                ann.spec,
+                z_order=ann.z_order,
+                locked=ann.locked,
+                group_id=ann.group_id,
+            )
+        for red in self._session.redactions_for_page(page_uid):
+            self._canvas.add_redaction_overlay(
+                red.uid,
+                red.spec,
+                z_order=red.z_order,
+                locked=red.locked,
+                group_id=red.group_id,
+            )
 
     def _sync_scale_controls(self, calibration: ScaleCalibration) -> None:
         self._active_scale_value.setText(calibration.label)
@@ -1034,6 +1526,7 @@ class PdfViewerTab(QWidget):
         count = self._session.page_count
         has_doc = count > 0
         self._save_btn.setEnabled(has_doc)
+        self._paste_btn.setEnabled(has_doc)
         self._prev_btn.setEnabled(has_doc and self._current_page_index > 0)
         self._next_btn.setEnabled(has_doc and self._current_page_index < count - 1)
         self._zoom_in_btn.setEnabled(has_doc)
@@ -1061,6 +1554,14 @@ class PdfViewerTab(QWidget):
             f"{self._session.path.name}{dirty_mark} — {w_mm:.0f} × {h_mm:.0f} mm — {scale_lbl}"
         )
 
+    def _meta_tags(self, locked: bool, group_id: int | None) -> str:
+        tags = ""
+        if locked:
+            tags += " [L]"
+        if group_id is not None:
+            tags += f" [G{group_id}]"
+        return tags
+
     def _refresh_overlays_list(self) -> None:
         self._overlays_list.clear()
         for meas in self._session.all_measurements():
@@ -1068,44 +1569,66 @@ class PdfViewerTab(QWidget):
             page_num = (disp_idx + 1) if disp_idx is not None else meas.spec.page_number
             val = evaluate_measurement(meas.spec)
             shown = meas.spec.label_override if meas.spec.label_override else val.formatted
-            label = f"P{page_num} | {meas.spec.kind.value}: {shown}"
-            item = QListWidgetItem(label)
+            tags = self._meta_tags(meas.locked, meas.group_id)
+            ind = " [I]" if not meas.uses_default_scale else ""
+            item = QListWidgetItem(f"P{page_num} | {meas.spec.kind.value}: {shown}{ind}{tags}")
             item.setData(Qt.ItemDataRole.UserRole, ("measurement", meas.uid))
             self._overlays_list.addItem(item)
         for stamp in self._session.all_stamps():
             disp_idx = self._session.display_index_for_uid(stamp.page_uid)
             page_num = (disp_idx + 1) if disp_idx is not None else stamp.spec.placement.page_number
-            label = f"P{page_num} | {_stamp_display_label(stamp.spec, self._lang)}"
-            item = QListWidgetItem(label)
+            tags = self._meta_tags(stamp.locked, stamp.group_id)
+            item = QListWidgetItem(
+                f"P{page_num} | {_stamp_display_label(stamp.spec, self._lang)}{tags}"
+            )
             item.setData(Qt.ItemDataRole.UserRole, ("stamp", stamp.uid))
+            self._overlays_list.addItem(item)
+        for ann in self._session.all_annotations():
+            disp_idx = self._session.display_index_for_uid(ann.page_uid)
+            page_num = (disp_idx + 1) if disp_idx is not None else ann.spec.page_number
+            tags = self._meta_tags(ann.locked, ann.group_id)
+            label = ann.spec.text[:24] if ann.spec.text else ann.spec.kind.value
+            item = QListWidgetItem(f"P{page_num} | {ann.spec.kind.value}: {label}{tags}")
+            item.setData(Qt.ItemDataRole.UserRole, ("annotation", ann.uid))
+            self._overlays_list.addItem(item)
+        for red in self._session.all_redactions():
+            disp_idx = self._session.display_index_for_uid(red.page_uid)
+            page_num = (disp_idx + 1) if disp_idx is not None else red.spec.page_number
+            tags = self._meta_tags(red.locked, red.group_id)
+            label = red.spec.overlay_text or "REDACT"
+            item = QListWidgetItem(f"P{page_num} | redact: {label}{tags}")
+            item.setData(Qt.ItemDataRole.UserRole, ("redaction", red.uid))
             self._overlays_list.addItem(item)
 
     def _update_edit_mode_ui(self) -> None:
+        self._meas_edit_group.setVisible(False)
+        self._annot_edit_group.setVisible(False)
+        self._redact_edit_group.setVisible(False)
         if self._editing_target is None:
             title = self._t("viewer_props_title")
             self._props_title_label.setText(title)
             self._props_dock.setWindowTitle(title)
             self._edit_banner.setVisible(False)
-            self._meas_edit_group.setVisible(False)
             self._stamp_group.setVisible(True)
             return
 
         kind, _uid = self._editing_target
         self._edit_banner.setVisible(True)
+        self._stamp_group.setVisible(kind == "stamp")
         if kind == "stamp":
             title = self._t("viewer_props_edit_stamp")
-            self._props_title_label.setText(title)
-            self._props_dock.setWindowTitle(title)
-            self._edit_banner_lbl.setText(title)
-            self._meas_edit_group.setVisible(False)
-            self._stamp_group.setVisible(True)
-        else:
+        elif kind == "measurement":
             title = self._t("viewer_props_edit_measurement")
-            self._props_title_label.setText(title)
-            self._props_dock.setWindowTitle(title)
-            self._edit_banner_lbl.setText(title)
             self._meas_edit_group.setVisible(True)
-            self._stamp_group.setVisible(False)
+        elif kind == "annotation":
+            title = self._t("viewer_annot_group")
+            self._annot_edit_group.setVisible(True)
+        else:
+            title = self._t("viewer_redact_group")
+            self._redact_edit_group.setVisible(True)
+        self._props_title_label.setText(title)
+        self._props_dock.setWindowTitle(title)
+        self._edit_banner_lbl.setText(title)
 
     def _exit_edit_mode(self) -> None:
         self._editing_target = None
@@ -1116,7 +1639,6 @@ class PdfViewerTab(QWidget):
         is_preset = kind == StampKind.PRESET
         is_text = kind == StampKind.TEXT
         is_image = kind == StampKind.IMAGE
-
         self._stamp_preset_lbl.setVisible(is_preset)
         self._stamp_preset_combo.setVisible(is_preset)
         self._stamp_text_lbl.setVisible(is_text)
@@ -1151,7 +1673,9 @@ class PdfViewerTab(QWidget):
         finally:
             self._syncing_controls = False
 
-    def _load_measurement_into_controls(self, spec: MeasurementSpec) -> None:
+    def _load_measurement_into_controls(
+        self, spec: MeasurementSpec, uses_default_scale: bool = True
+    ) -> None:
         self._syncing_controls = True
         try:
             u_idx = self._meas_unit_combo.findData(spec.unit)
@@ -1159,6 +1683,7 @@ class PdfViewerTab(QWidget):
                 self._meas_unit_combo.setCurrentIndex(u_idx)
             self._meas_label_edit.setText(spec.label_override or "")
             self._meas_width_spin.setValue(float(spec.line_width))
+            self._meas_independent_cb.setChecked(not uses_default_scale)
 
             supports_ref = spec.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE)
             self._meas_ref_lbl.setVisible(supports_ref)
@@ -1171,15 +1696,28 @@ class PdfViewerTab(QWidget):
         finally:
             self._syncing_controls = False
 
+    def _load_annotation_into_controls(self, spec: AnnotationSpec) -> None:
+        self._syncing_controls = True
+        try:
+            self._annot_text_edit.setText(spec.text)
+            self._annot_font_spin.setValue(float(spec.font_size))
+            self._annot_opacity_spin.setValue(round(spec.opacity * 100))
+        finally:
+            self._syncing_controls = False
+
+    def _load_redaction_into_controls(self, spec: RedactionBox) -> None:
+        self._syncing_controls = True
+        try:
+            self._redact_overlay_edit.setText(spec.overlay_text or "")
+        finally:
+            self._syncing_controls = False
+
     def _on_zoom_changed(self, factor: float) -> None:
         self._zoom_label.setText(f"{round(factor * 100)}%")
 
     def _on_open_clicked(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self,
-            self._t("dialog_open_pdf"),
-            "",
-            self._t("filter_pdf"),
+            self, self._t("dialog_open_pdf"), "", self._t("filter_pdf")
         )
         if not path:
             return
@@ -1192,10 +1730,7 @@ class PdfViewerTab(QWidget):
         if self._session.path is None:
             return
         path, _ = QFileDialog.getSaveFileName(
-            self,
-            self._t("dialog_save_pdf"),
-            "",
-            self._t("filter_pdf"),
+            self, self._t("dialog_save_pdf"), "", self._t("filter_pdf")
         )
         if not path:
             return
@@ -1213,10 +1748,11 @@ class PdfViewerTab(QWidget):
 
     def _on_set_default_scale_clicked(self) -> None:
         data = self._scale_combo.currentData()
-        if isinstance(data, (int, float)):
-            cal = ScaleCalibration.from_ratio(float(data))
-        else:
-            cal = self._session.default_calibration
+        cal = (
+            ScaleCalibration.from_ratio(float(data))
+            if isinstance(data, (int, float))
+            else self._session.default_calibration
+        )
         self.set_default_file_scale(cal, update_existing=True)
 
     def _on_unit_changed(self, _index: int) -> None:
@@ -1245,6 +1781,39 @@ class PdfViewerTab(QWidget):
         self.set_default_file_scale(cal, update_existing=True)
         self.set_mode(ViewerMode.DISTANCE)
 
+    def _on_canvas_measurement_created(self, spec: object) -> None:
+        if not isinstance(spec, MeasurementSpec):
+            return
+        use_default = not self._new_meas_independent_cb.isChecked()
+        if not use_default:
+            ratio = self._independent_scale_combo.currentData()
+            if isinstance(ratio, (int, float)):
+                spec = replace(spec, calibration=ScaleCalibration.from_ratio(float(ratio)))
+        self.add_measurement(spec, uses_default_scale=use_default)
+
+    def _on_meas_independent_toggled(self, checked: bool) -> None:
+        if self._syncing_controls:
+            return
+        if self._editing_target is None or self._editing_target[0] != "measurement":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_measurement(uid)
+        if entry is None:
+            return
+        before = self._session.capture_snapshot()
+        new_uses_default = not checked
+        new_spec = (
+            replace(entry.spec, calibration=self._session.default_calibration)
+            if new_uses_default
+            else entry.spec
+        )
+        self._session.update_measurement(uid, new_spec, uses_default_scale=new_uses_default)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_measurement_overlay(uid, new_spec)
+        self._push_snapshot(before, "Toggle independent scale")
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+
     def _on_meas_editor_changed(self, *_args: object) -> None:
         if self._syncing_controls:
             return
@@ -1254,27 +1823,61 @@ class PdfViewerTab(QWidget):
         entry = self._session.get_measurement(uid)
         if entry is None:
             return
-
         unit_data = self._meas_unit_combo.currentData()
         new_unit = unit_data if isinstance(unit_data, MeasureUnit) else entry.spec.unit
         raw_label = self._meas_label_edit.text().strip()
-        new_label = raw_label if raw_label else None
-        new_width = float(self._meas_width_spin.value())
-
         updated = replace(
             entry.spec,
             unit=new_unit,
-            label_override=new_label,
-            line_width=new_width,
+            label_override=raw_label if raw_label else None,
+            line_width=float(self._meas_width_spin.value()),
         )
         self._session.update_measurement(uid, updated)
         if entry.page_uid == self._current_page_uid():
             self._canvas.update_measurement_overlay(uid, updated)
-        if updated.kind is MeasurementKind.DISTANCE:
+        if updated.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE):
             self._meas_ref_spin.setSuffix(f" {new_unit.value}")
         self._refresh_overlays_list()
         self._update_save_button_label()
         self._refresh_doc_info()
+
+    def _on_annot_editor_changed(self, *_args: object) -> None:
+        if self._syncing_controls:
+            return
+        if self._editing_target is None or self._editing_target[0] != "annotation":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_annotation(uid)
+        if entry is None:
+            return
+        updated = replace(
+            entry.spec,
+            text=self._annot_text_edit.text(),
+            font_size=float(self._annot_font_spin.value()),
+            opacity=self._annot_opacity_spin.value() / 100.0,
+        )
+        self._session.update_annotation(uid, updated)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_annotation_overlay(uid, updated)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+
+    def _on_redact_editor_changed(self, *_args: object) -> None:
+        if self._syncing_controls:
+            return
+        if self._editing_target is None or self._editing_target[0] != "redaction":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_redaction(uid)
+        if entry is None:
+            return
+        raw = self._redact_overlay_edit.text().strip()
+        updated = replace(entry.spec, overlay_text=raw if raw else None)
+        self._session.update_redaction(uid, updated)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_redaction_overlay(uid, updated)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
 
     def _on_apply_ref_length_scale(self) -> None:
         if self._editing_target is None or self._editing_target[0] != "measurement":
@@ -1320,7 +1923,7 @@ class PdfViewerTab(QWidget):
             return
 
         kind_data = self._stamp_kind_combo.currentData()
-        kind = kind_data if isinstance(kind_data, StampKind) else entry.spec.kind
+        kind = kind_data if isinstance(kind_data, StampKind) else StampKind(kind_data)
         new_placement = replace(
             entry.spec.placement,
             width=float(self._stamp_width_spin.value()),
@@ -1330,8 +1933,8 @@ class PdfViewerTab(QWidget):
         )
 
         if kind is StampKind.PRESET:
-            preset_data = self._stamp_preset_combo.currentData()
-            preset = preset_data if isinstance(preset_data, StampPreset) else StampPreset.APPROVED
+            pd = self._stamp_preset_combo.currentData()
+            preset = pd if isinstance(pd, StampPreset) else StampPreset(pd)
             updated = StampSpec(
                 kind=StampKind.PRESET,
                 placement=new_placement,
@@ -1380,10 +1983,7 @@ class PdfViewerTab(QWidget):
 
     def _on_browse_stamp_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self,
-            self._t("dialog_open_images"),
-            "",
-            self._t("filter_stamp_images"),
+            self, self._t("dialog_open_images"), "", self._t("filter_stamp_images")
         )
         if path:
             self._stamp_image_edit.setText(path)
@@ -1412,10 +2012,11 @@ class PdfViewerTab(QWidget):
 
         if kind is StampKind.PRESET:
             preset = self._stamp_preset_combo.currentData()
+            pv = preset if isinstance(preset, StampPreset) else StampPreset(preset)
             return StampSpec(
                 kind=StampKind.PRESET,
                 placement=placement,
-                preset=preset if isinstance(preset, StampPreset) else StampPreset.APPROVED,
+                preset=pv,
                 lang=self._lang,
                 include_date=self._stamp_date_cb.isChecked(),
                 signer=self._stamp_signer_edit.text().strip() or None,
@@ -1461,14 +2062,101 @@ class PdfViewerTab(QWidget):
             self.set_mode(ViewerMode.SELECT)
             self._canvas.select_overlay("stamp", uid)
 
+    def _on_canvas_annotation_created(self, spec: object) -> None:
+        if not isinstance(spec, AnnotationSpec):
+            return
+        uid = self.add_annotation(spec)
+        self.set_mode(ViewerMode.SELECT)
+        self._canvas.select_overlay("annotation", uid)
+
+    def _on_canvas_redaction_created(self, spec: object) -> None:
+        if not isinstance(spec, RedactionBox):
+            return
+        uid = self.add_redaction(spec)
+        self.set_mode(ViewerMode.SELECT)
+        self._canvas.select_overlay("redaction", uid)
+
+    def _propagate_group_translation(
+        self, moved_kind: str, moved_uid: int, dx: float, dy: float
+    ) -> None:
+        if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+            return
+        meta = self._session.get_overlay_meta(moved_kind, moved_uid)
+        if meta is None or meta[2] is None:
+            return
+        gid = meta[2]
+        cur_page_uid = self._current_page_uid()
+        for kind, uid in self._session.group_members(gid):
+            if (kind, uid) == (moved_kind, moved_uid) or self._session.is_locked(kind, uid):
+                continue
+            if kind == "stamp":
+                s_entry = self._session.get_stamp(uid)
+                if s_entry is None:
+                    continue
+                pl = s_entry.spec.placement
+                new_spec = replace(s_entry.spec, placement=replace(pl, x=pl.x + dx, y=pl.y + dy))
+                self._session.update_stamp(uid, new_spec)
+                if s_entry.page_uid == cur_page_uid:
+                    self._canvas.update_stamp_overlay(uid, new_spec)
+            elif kind == "measurement":
+                m_entry = self._session.get_measurement(uid)
+                if m_entry is None:
+                    continue
+                new_pts = tuple(Point2D(p.x + dx, p.y + dy) for p in m_entry.spec.points)
+                new_mspec = replace(m_entry.spec, points=new_pts)
+                self._session.update_measurement(uid, new_mspec)
+                if m_entry.page_uid == cur_page_uid:
+                    self._canvas.update_measurement_overlay(uid, new_mspec)
+            elif kind == "annotation":
+                a_entry = self._session.get_annotation(uid)
+                if a_entry is None:
+                    continue
+                a0 = a_entry.spec
+                if a0.kind is AnnotationKind.ARROW and len(a0.points) == 2:
+                    new_apts = tuple(Point2D(p.x + dx, p.y + dy) for p in a0.points)
+                    new_aspec = replace(a0, points=new_apts)
+                else:
+                    new_anchor = (
+                        Point2D(a0.anchor.x + dx, a0.anchor.y + dy)
+                        if a0.anchor is not None
+                        else None
+                    )
+                    new_aspec = replace(a0, x=a0.x + dx, y=a0.y + dy, anchor=new_anchor)
+                self._session.update_annotation(uid, new_aspec)
+                if a_entry.page_uid == cur_page_uid:
+                    self._canvas.update_annotation_overlay(uid, new_aspec)
+            elif kind == "redaction":
+                r_entry = self._session.get_redaction(uid)
+                if r_entry is None:
+                    continue
+                r0 = r_entry.spec
+                new_rspec = replace(r0, x=r0.x + dx, y=r0.y + dy)
+                self._session.update_redaction(uid, new_rspec)
+                if r_entry.page_uid == cur_page_uid:
+                    self._canvas.update_redaction_overlay(uid, new_rspec)
+
     def _on_canvas_measurement_changed(self, uid: int, updated_spec: object) -> None:
         if not isinstance(updated_spec, MeasurementSpec):
             return
-        if self._session.get_measurement(uid) is None:
+        entry = self._session.get_measurement(uid)
+        if entry is None:
             return
+        before = self._session.capture_snapshot()
+        old_pts = entry.spec.points
+        new_pts = updated_spec.points
+        dx = dy = 0.0
+        if len(old_pts) == len(new_pts) and old_pts:
+            deltas_x = [np.x - op.x for op, np in zip(old_pts, new_pts, strict=True)]
+            deltas_y = [np.y - op.y for op, np in zip(old_pts, new_pts, strict=True)]
+            if all(abs(d - deltas_x[0]) < 1e-4 for d in deltas_x) and all(
+                abs(d - deltas_y[0]) < 1e-4 for d in deltas_y
+            ):
+                dx, dy = deltas_x[0], deltas_y[0]
         self._session.update_measurement(uid, updated_spec)
+        self._propagate_group_translation("measurement", uid, dx, dy)
+        self._push_snapshot(before, "Transform measurement")
         if self._editing_target == ("measurement", uid):
-            self._load_measurement_into_controls(updated_spec)
+            self._load_measurement_into_controls(updated_spec, entry.uses_default_scale)
         self._refresh_overlays_list()
         self._update_save_button_label()
         self._refresh_doc_info()
@@ -1476,16 +2164,85 @@ class PdfViewerTab(QWidget):
     def _on_canvas_stamp_changed(self, uid: int, updated_spec: object) -> None:
         if not isinstance(updated_spec, StampSpec):
             return
-        if self._session.get_stamp(uid) is None:
+        entry = self._session.get_stamp(uid)
+        if entry is None:
             return
+        before = self._session.capture_snapshot()
+        old_pl = entry.spec.placement
+        new_pl = updated_spec.placement
+        dx = dy = 0.0
+        if (
+            abs(old_pl.width - new_pl.width) < 1e-4
+            and abs(old_pl.height - new_pl.height) < 1e-4
+            and abs(old_pl.rotation - new_pl.rotation) < 1e-4
+        ):
+            dx = new_pl.x - old_pl.x
+            dy = new_pl.y - old_pl.y
         self._session.update_stamp(uid, updated_spec)
+        self._propagate_group_translation("stamp", uid, dx, dy)
+        self._push_snapshot(before, "Transform stamp")
         if self._editing_target == ("stamp", uid):
             self._load_stamp_into_controls(updated_spec)
         self._update_save_button_label()
         self._refresh_doc_info()
 
+    def _on_canvas_annotation_changed(self, uid: int, updated_spec: object) -> None:
+        if not isinstance(updated_spec, AnnotationSpec):
+            return
+        entry = self._session.get_annotation(uid)
+        if entry is None:
+            return
+        before = self._session.capture_snapshot()
+        old_s = entry.spec
+        dx = dy = 0.0
+        if (
+            old_s.kind is AnnotationKind.ARROW
+            and len(old_s.points) == 2
+            and len(updated_spec.points) == 2
+        ):
+            d0x = updated_spec.points[0].x - old_s.points[0].x
+            d0y = updated_spec.points[0].y - old_s.points[0].y
+            d1x = updated_spec.points[1].x - old_s.points[1].x
+            d1y = updated_spec.points[1].y - old_s.points[1].y
+            if abs(d0x - d1x) < 1e-4 and abs(d0y - d1y) < 1e-4:
+                dx, dy = d0x, d0y
+        elif abs(old_s.width - updated_spec.width) < 1e-4 and (
+            abs(old_s.height - updated_spec.height) < 1e-4
+        ):
+            dx = updated_spec.x - old_s.x
+            dy = updated_spec.y - old_s.y
+        self._session.update_annotation(uid, updated_spec)
+        self._propagate_group_translation("annotation", uid, dx, dy)
+        self._push_snapshot(before, "Transform annotation")
+        if self._editing_target == ("annotation", uid):
+            self._load_annotation_into_controls(updated_spec)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+
+    def _on_canvas_redaction_changed(self, uid: int, updated_spec: object) -> None:
+        if not isinstance(updated_spec, RedactionBox):
+            return
+        entry = self._session.get_redaction(uid)
+        if entry is None:
+            return
+        before = self._session.capture_snapshot()
+        old_r = entry.spec
+        dx = dy = 0.0
+        if (
+            abs(old_r.width - updated_spec.width) < 1e-4
+            and abs(old_r.height - updated_spec.height) < 1e-4
+        ):
+            dx = updated_spec.x - old_r.x
+            dy = updated_spec.y - old_r.y
+        self._session.update_redaction(uid, updated_spec)
+        self._propagate_group_translation("redaction", uid, dx, dy)
+        self._push_snapshot(before, "Transform redaction")
+        if self._editing_target == ("redaction", uid):
+            self._load_redaction_into_controls(updated_spec)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+
     def _on_canvas_element_selected(self, kind: str, uid: int) -> None:
-        # Highlight matching row in the overlays list without opening properties automatically.
         for row in range(self._overlays_list.count()):
             item = self._overlays_list.item(row)
             if item is not None and item.data(Qt.ItemDataRole.UserRole) == (kind, uid):
@@ -1503,23 +2260,32 @@ class PdfViewerTab(QWidget):
             self.edit_element(kind, uid)
 
     def _on_delete_selected_overlay(self) -> None:
-        item = self._overlays_list.currentItem()
-        if item is None:
+        keys = self._active_selected_keys()
+        if not keys:
             return
-        data = item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(data, tuple) or len(data) != 2:
+        unlocked = [(k, u) for k, u in keys if not self._session.is_locked(k, u)]
+        if not unlocked:
             return
-        kind, uid = data
-        removed = False
-        if kind == "measurement":
-            removed = self._session.remove_measurement(uid)
-        elif kind == "stamp":
-            removed = self._session.remove_stamp(uid)
-        if removed:
-            self._canvas.remove_overlay(kind, uid)
-            if self._editing_target == (kind, uid):
-                self._editing_target = None
-                self._update_edit_mode_ui()
+        before = self._session.capture_snapshot()
+        removed_any = False
+        for kind, uid in unlocked:
+            removed = False
+            if kind == "measurement":
+                removed = self._session.remove_measurement(uid)
+            elif kind == "stamp":
+                removed = self._session.remove_stamp(uid)
+            elif kind == "annotation":
+                removed = self._session.remove_annotation(uid)
+            elif kind == "redaction":
+                removed = self._session.remove_redaction(uid)
+            if removed:
+                removed_any = True
+                self._canvas.remove_overlay(kind, uid)
+                if self._editing_target == (kind, uid):
+                    self._editing_target = None
+        if removed_any:
+            self._push_snapshot(before, "Delete overlays")
+            self._update_edit_mode_ui()
             self._refresh_overlays_list()
             self._update_save_button_label()
             self._refresh_doc_info()
@@ -1530,14 +2296,16 @@ class PdfViewerTab(QWidget):
         return self._session.page_uid_at(self._current_page_index)
 
     # ------------------------------------------------------------------
-    # Thumbnail quick-edit actions (in-memory, NO save dialog!)
+    # Thumbnail quick-edit actions (in-memory, undoable)
     # ------------------------------------------------------------------
 
     def _on_thumb_rotate(self, page_num: int, angle: int) -> None:
         idx = page_num - 1
         if idx < 0 or idx >= self._session.page_count:
             return
+        before = self._session.capture_snapshot()
         self._session.rotate_page(idx, angle)
+        self._push_snapshot(before, "Rotate page")
         self._refresh_thumbnails()
         if idx == self._current_page_index:
             self._load_current_page()
@@ -1548,10 +2316,12 @@ class PdfViewerTab(QWidget):
         idx = page_num - 1
         if idx < 0 or idx >= self._session.page_count:
             return
+        before = self._session.capture_snapshot()
         new_idx = self._session.move_page(idx, delta)
         if new_idx == idx:
             return
         self._current_page_index = new_idx
+        self._push_snapshot(before, "Move page")
         self._refresh_thumbnails()
         self._load_current_page()
         self._update_doc_controls()
@@ -1563,6 +2333,7 @@ class PdfViewerTab(QWidget):
         idx = page_num - 1
         if idx < 0 or idx >= self._session.page_count or self._session.page_count <= 1:
             return
+        before = self._session.capture_snapshot()
         try:
             new_idx = self._session.delete_page(idx)
         except Exception as exc:
@@ -1570,6 +2341,7 @@ class PdfViewerTab(QWidget):
             return
         self._current_page_index = new_idx
         self._editing_target = None
+        self._push_snapshot(before, "Delete page")
         self._refresh_thumbnails()
         self._load_current_page()
         self._update_doc_controls()
@@ -1609,6 +2381,5 @@ class PdfViewerTab(QWidget):
             QMessageBox.warning(self, self._t("error_title"), message)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        """Release open PDF document handle and cached pixmaps on widget close."""
         self.close_document()
         super().closeEvent(event)

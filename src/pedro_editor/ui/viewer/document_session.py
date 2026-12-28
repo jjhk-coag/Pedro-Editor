@@ -26,7 +26,7 @@ from pedro_editor.core.measure import (
     apply_measurements,
 )
 from pedro_editor.core.models import MetricValue, OperationResult, OperationStatus
-from pedro_editor.core.redaction import RedactionBox, apply_redactions
+from pedro_editor.core.redaction import RedactionBox, RedactionConfig, apply_redactions
 from pedro_editor.core.stamps import StampSpec, apply_stamps
 
 _SCALE_MM_KEY = "pedro_scale_mm_per_pt"
@@ -925,7 +925,12 @@ class DocumentSession:
 
             if mapped_redactions:
                 redact_tmp = _make_temp_pdf("redact")
-                apply_redactions(current_tmp, redact_tmp, mapped_redactions, allow_overwrite=True)
+                apply_redactions(
+                    current_tmp,
+                    redact_tmp,
+                    mapped_redactions,
+                    RedactionConfig(allow_overwrite=True),
+                )
                 current_tmp = redact_tmp
 
             os.replace(current_tmp, resolved_output)

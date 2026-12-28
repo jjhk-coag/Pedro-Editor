@@ -48,17 +48,19 @@ def test_main_window_tabs_and_live_language_switch(qapp: QApplication) -> None:
     _ = qapp
     window = MainWindow(lang="pl")
     try:
-        assert window._tabs.count() == 8
+        assert window._tabs.count() == 9
         pl_tab_labels = [window._tabs.tabText(i) for i in range(window._tabs.count())]
         assert pl_tab_labels[0] == tr("tab_viewer", "pl")
         assert pl_tab_labels[1] == tr("tab_compress", "pl")
         assert pl_tab_labels[7] == tr("tab_flatten", "pl")
+        assert pl_tab_labels[8] == tr("tab_watermark", "pl")
 
         window.set_language("en")
         en_tab_labels = [window._tabs.tabText(i) for i in range(window._tabs.count())]
         assert en_tab_labels[0] == tr("tab_viewer", "en")
         assert en_tab_labels[1] == tr("tab_compress", "en")
         assert en_tab_labels[7] == tr("tab_flatten", "en")
+        assert en_tab_labels[8] == tr("tab_watermark", "en")
         assert en_tab_labels != pl_tab_labels
         assert window.windowTitle() == tr("app_title", "en")
 

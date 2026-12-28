@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 
@@ -571,6 +572,24 @@ class PdfCanvasView(QGraphicsView):
         item = self._get_overlay_item(kind, uid)
         if item is not None:
             item.setSelected(True)
+
+    def select_overlays(self, keys: Sequence[tuple[str, int]]) -> None:
+        """Select multiple overlay items programmatically by ``(kind, uid)`` pairs."""
+        self._syncing_selection = True
+        try:
+            self._scene.clearSelection()
+            for kind, uid in keys:
+                item = self._get_overlay_item(kind, uid)
+                if item is not None:
+                    item.setSelected(True)
+        finally:
+            self._syncing_selection = False
+        selected = self.selected_overlay_keys()
+        self.selection_changed_keys.emit(selected)
+        if selected:
+            self.element_selected.emit(selected[0][0], selected[0][1])
+        else:
+            self.selection_cleared.emit()
 
     def _on_scene_selection_changed(self) -> None:
         if self._syncing_selection:

@@ -41,9 +41,14 @@ from pedro_editor.core import (
     ImagesToPdfConfig,
     OperationResult,
     OutputImageFormat,
+    PageNumberConfig,
+    PageNumberPosition,
     PdfToImagesConfig,
     SplitConfig,
     SplitMode,
+    WatermarkConfig,
+    apply_page_numbers,
+    apply_watermark,
     compress_pdf,
     delete_pages,
     extract_pages,
@@ -207,6 +212,7 @@ class MainWindow(QMainWindow):
             "tab_rotate",
             "tab_reorder",
             "tab_flatten",
+            "tab_watermark",
         ]
         for idx, key in enumerate(tab_keys):
             if idx < self._tabs.count():
@@ -276,6 +282,7 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(_wrap_in_scroll_area(self._build_rotate_tab()), "")
         self._tabs.addTab(_wrap_in_scroll_area(self._build_reorder_tab()), "")
         self._tabs.addTab(_wrap_in_scroll_area(self._build_flatten_tab()), "")
+        self._tabs.addTab(_wrap_in_scroll_area(self._build_watermark_tab()), "")
         root_layout.addWidget(self._tabs, stretch=1)
 
         # Compact collapsible bottom status bar
@@ -1122,6 +1129,178 @@ class MainWindow(QMainWindow):
         input_path = Path(in_text)
         output_path = Path(out_text)
         self._start_worker(lambda: flatten_pdf(input_path, output_path, config))
+
+    # ------------------------------------------------------------------
+    # Tab 8: Watermark & Page Numbering
+    # ------------------------------------------------------------------
+
+    def _build_watermark_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        # Watermark group
+        wm_grp = self._make_group("watermark_group")
+        wm_form = QFormLayout(wm_grp)
+        self._wm_in = QLineEdit()
+        self._wm_out = QLineEdit()
+        wm_form.addRow(
+            self._make_label("input_pdf"),
+            self._path_row(self._wm_in, "browse_file", lambda: self._browse_open_pdf(self._wm_in)),
+        )
+        wm_form.addRow(
+            self._make_label("output_pdf"),
+            self._path_row(
+                self._wm_out, "browse_file", lambda: self._browse_save_pdf(self._wm_out)
+            ),
+        )
+        self._wm_text = self._make_line_edit("watermark_text_placeholder")
+        wm_form.addRow(self._make_label("watermark_text"), self._wm_text)
+
+        self._wm_image = QLineEdit()
+        wm_form.addRow(
+            self._make_label("watermark_image"),
+            self._path_row(
+                self._wm_image,
+                "browse_file",
+                lambda: self._browse_open_image(self._wm_image),
+            ),
+        )
+        self._wm_opacity = QSpinBox()
+        self._wm_opacity.setRange(5, 100)
+        self._wm_opacity.setValue(25)
+        wm_form.addRow(self._make_label("watermark_opacity"), self._wm_opacity)
+
+        self._wm_rotation = QDoubleSpinBox()
+        self._wm_rotation.setRange(-180.0, 180.0)
+        self._wm_rotation.setValue(45.0)
+        wm_form.addRow(self._make_label("watermark_rotation"), self._wm_rotation)
+
+        self._wm_font_size = QDoubleSpinBox()
+        self._wm_font_size.setRange(8.0, 200.0)
+        self._wm_font_size.setValue(48.0)
+        wm_form.addRow(self._make_label("watermark_font_size"), self._wm_font_size)
+
+        self._wm_pages = self._make_line_edit("page_range_placeholder")
+        wm_form.addRow(self._make_label("page_range"), self._wm_pages)
+        self._wm_tiled = self._make_checkbox("watermark_tiled")
+        self._wm_overwrite = self._make_checkbox("allow_overwrite")
+        wm_form.addRow("", self._wm_tiled)
+        wm_form.addRow("", self._wm_overwrite)
+
+        wm_btn = self._make_button(
+            "watermark_run", tooltip_key="watermark_tooltip", is_action=True
+        )
+        wm_btn.clicked.connect(self._run_watermark)
+        wm_form.addRow("", wm_btn)
+        layout.addWidget(wm_grp)
+
+        # Page Numbering group
+        num_grp = self._make_group("numbers_group")
+        num_form = QFormLayout(num_grp)
+        self._num_in = QLineEdit()
+        self._num_out = QLineEdit()
+        num_form.addRow(
+            self._make_label("input_pdf"),
+            self._path_row(
+                self._num_in, "browse_file", lambda: self._browse_open_pdf(self._num_in)
+            ),
+        )
+        num_form.addRow(
+            self._make_label("output_pdf"),
+            self._path_row(
+                self._num_out, "browse_file", lambda: self._browse_save_pdf(self._num_out)
+            ),
+        )
+        self._num_template = QLineEdit("Strona {n} / {total}")
+        num_form.addRow(self._make_label("numbers_template"), self._num_template)
+
+        self._num_pos = QComboBox()
+        self._bind_combo(
+            self._num_pos,
+            [
+                ("numbers_pos_bottom_center", PageNumberPosition.BOTTOM_CENTER),
+                ("numbers_pos_bottom_right", PageNumberPosition.BOTTOM_RIGHT),
+                ("numbers_pos_bottom_left", PageNumberPosition.BOTTOM_LEFT),
+                ("numbers_pos_top_center", PageNumberPosition.TOP_CENTER),
+                ("numbers_pos_top_right", PageNumberPosition.TOP_RIGHT),
+                ("numbers_pos_top_left", PageNumberPosition.TOP_LEFT),
+            ],
+        )
+        num_form.addRow(self._make_label("numbers_position"), self._num_pos)
+
+        self._num_start = QSpinBox()
+        self._num_start.setRange(0, 100_000)
+        self._num_start.setValue(1)
+        num_form.addRow(self._make_label("numbers_start"), self._num_start)
+
+        self._num_pages = self._make_line_edit("page_range_placeholder")
+        num_form.addRow(self._make_label("page_range"), self._num_pages)
+        self._num_overwrite = self._make_checkbox("allow_overwrite")
+        num_form.addRow("", self._num_overwrite)
+
+        num_btn = self._make_button(
+            "numbers_run", tooltip_key="numbers_tooltip", is_action=True
+        )
+        num_btn.clicked.connect(self._run_page_numbers)
+        num_form.addRow("", num_btn)
+        layout.addWidget(num_grp)
+
+        layout.addStretch(1)
+        return page
+
+    def _browse_open_image(self, target: QLineEdit) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, self._t("dialog_open_images"), "", self._t("filter_images")
+        )
+        if path:
+            target.setText(path)
+
+    def _run_watermark(self) -> None:
+        in_text = self._wm_in.text().strip()
+        out_text = self._wm_out.text().strip()
+        if not in_text:
+            return self._show_validation_error("err_missing_input_pdf")
+        if not out_text:
+            return self._show_validation_error("err_missing_output_pdf")
+        wm_text = self._wm_text.text().strip() or None
+        wm_img = self._wm_image.text().strip() or None
+        if bool(wm_text) == bool(wm_img):
+            return self._show_validation_error("err_missing_watermark")
+        cfg = WatermarkConfig(
+            text=wm_text,
+            image_path=Path(wm_img) if wm_img else None,
+            opacity=self._wm_opacity.value() / 100.0,
+            rotation=self._wm_rotation.value(),
+            font_size=self._wm_font_size.value(),
+            tiled=self._wm_tiled.isChecked(),
+            pages=self._wm_pages.text().strip() or None,
+            allow_overwrite=self._wm_overwrite.isChecked(),
+        )
+        self._start_worker(lambda: apply_watermark(Path(in_text), Path(out_text), cfg))
+
+    def _run_page_numbers(self) -> None:
+        in_text = self._num_in.text().strip()
+        out_text = self._num_out.text().strip()
+        if not in_text:
+            return self._show_validation_error("err_missing_input_pdf")
+        if not out_text:
+            return self._show_validation_error("err_missing_output_pdf")
+        pos = self._num_pos.currentData()
+        pos_val = (
+            pos
+            if isinstance(pos, PageNumberPosition)
+            else PageNumberPosition(pos)
+            if isinstance(pos, str)
+            else PageNumberPosition.BOTTOM_CENTER
+        )
+        cfg = PageNumberConfig(
+            template=self._num_template.text().strip() or "Page {n} / {total}",
+            position=pos_val,
+            start_number=self._num_start.value(),
+            pages=self._num_pages.text().strip() or None,
+            allow_overwrite=self._num_overwrite.isChecked(),
+        )
+        self._start_worker(lambda: apply_page_numbers(Path(in_text), Path(out_text), cfg))
 
     # ------------------------------------------------------------------
     # Worker execution & reporting
