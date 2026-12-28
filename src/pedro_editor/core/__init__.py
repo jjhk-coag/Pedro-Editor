@@ -27,6 +27,11 @@ from pedro_editor.core.exceptions import (
     UnsafeOverwriteError,
     UnsupportedFormatError,
 )
+from pedro_editor.core.flatten import (
+    FlattenConfig,
+    FlattenMode,
+    flatten_pdf,
+)
 from pedro_editor.core.io_utils import (
     atomic_output_path,
     ensure_safe_output_dir,
@@ -66,6 +71,8 @@ __all__ = [
     "CorruptedPdfError",
     "EmptyPdfError",
     "EncryptedPdfError",
+    "FlattenConfig",
+    "FlattenMode",
     "ImagesToPdfConfig",
     "InvalidInputError",
     "InvalidPageRangeError",
@@ -88,6 +95,7 @@ __all__ = [
     "ensure_safe_output_dir",
     "ensure_safe_output_path",
     "extract_pages",
+    "flatten_pdf",
     "images_to_pdf",
     "merge_pdfs",
     "open_pdf",
