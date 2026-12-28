@@ -1,0 +1,557 @@
+"""In-memory non-destructive PDF editing session for the Pedro-Editor viewer."""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+from dataclasses import dataclass, replace
+from pathlib import Path
+from uuid import uuid4
+
+import pymupdf
+
+from pedro_editor.core.exceptions import InvalidInputError
+from pedro_editor.core.flatten import FlattenConfig, FlattenMode, flatten_pdf
+from pedro_editor.core.io_utils import ensure_safe_output_path, open_pdf
+from pedro_editor.core.measure import (
+    MM_PER_PDF_POINT,
+    MeasurementSpec,
+    MeasureUnit,
+    ScaleCalibration,
+    apply_measurements,
+)
+from pedro_editor.core.models import MetricValue, OperationResult, OperationStatus
+from pedro_editor.core.stamps import StampSpec, apply_stamps
+
+_SCALE_MM_KEY = "pedro_scale_mm_per_pt"
+_SCALE_LABEL_KEY = "pedro_scale_label"
+_SCALE_MM_RE = re.compile(rf"{_SCALE_MM_KEY}=([^;\r\n]+)")
+_SCALE_LABEL_RE = re.compile(rf"{_SCALE_LABEL_KEY}=([^;\r\n]*)")
+
+
+def _parse_scale_from_keywords(keywords: str | None) -> ScaleCalibration | None:
+    """Parse a persisted :class:`ScaleCalibration` token from PDF ``keywords`` metadata."""
+    if not keywords:
+        return None
+    mm_match = _SCALE_MM_RE.search(keywords)
+    if mm_match is None:
+        return None
+    try:
+        mm_per_pt = float(mm_match.group(1).strip())
+    except ValueError:
+        return None
+    if not math.isfinite(mm_per_pt) or mm_per_pt <= 0.0:
+        return None
+
+    label_match = _SCALE_LABEL_RE.search(keywords)
+    label = label_match.group(1).strip() if label_match is not None else ""
+    if not label:
+        label = "Custom"
+    scale_ratio = mm_per_pt / MM_PER_PDF_POINT
+    return ScaleCalibration(mm_per_point=mm_per_pt, label=label, scale_ratio=scale_ratio)
+
+
+def _merge_scale_into_keywords(existing: str | None, calibration: ScaleCalibration) -> str:
+    """Replace any previous ``pedro_scale_*`` tokens in ``existing`` keywords cleanly."""
+    kept: list[str] = []
+    if existing:
+        for raw_part in existing.split(";"):
+            part = raw_part.strip()
+            if not part:
+                continue
+            if part.startswith(f"{_SCALE_MM_KEY}=") or part.startswith(f"{_SCALE_LABEL_KEY}="):
+                continue
+            kept.append(part)
+    kept.append(f"{_SCALE_MM_KEY}={calibration.mm_per_point!r}")
+    kept.append(f"{_SCALE_LABEL_KEY}={calibration.label}")
+    return ";".join(kept)
+
+
+@dataclass
+class PageEntry:
+    """Logical page entry tracking original source index and in-memory rotation."""
+
+    uid: int
+    source_index: int
+    rotation_delta: int = 0
+    base_rotation: int = 0
+
+    def __post_init__(self) -> None:
+        self.rotation_delta = self.rotation_delta % 360
+        self.base_rotation = self.base_rotation % 360
+
+    @property
+    def effective_rotation(self) -> int:
+        """Total normalized rotation in degrees (``0``, ``90``, ``180``, or ``270``)."""
+        return (self.base_rotation + self.rotation_delta) % 360
+
+
+@dataclass
+class SessionMeasurement:
+    """In-memory measurement bound to a stable ``page_uid``."""
+
+    uid: int
+    page_uid: int
+    spec: MeasurementSpec
+    uses_default_scale: bool = True
+
+
+@dataclass
+class SessionStamp:
+    """In-memory stamp bound to a stable ``page_uid``."""
+
+    uid: int
+    page_uid: int
+    spec: StampSpec
+
+
+class DocumentSession:
+    """Manages an in-memory editing session over a PDF without modifying the file on disk."""
+
+    def __init__(self) -> None:
+        self._doc: pymupdf.Document | None = None
+        self._path: Path | None = None
+        self._password: str | None = None
+        self._pages: list[PageEntry] = []
+        self._measurements: dict[int, SessionMeasurement] = {}
+        self._stamps: dict[int, SessionStamp] = {}
+        self._next_uid: int = 1
+        self._is_dirty: bool = False
+        self._revision: int = 0
+        self._default_calibration: ScaleCalibration = ScaleCalibration.from_ratio(1.0)
+        self._unit: MeasureUnit = MeasureUnit.M
+
+    def _alloc_uid(self) -> int:
+        uid = self._next_uid
+        self._next_uid += 1
+        return uid
+
+    def _bump(self, *, dirty: bool = True) -> None:
+        if dirty:
+            self._is_dirty = True
+        self._revision += 1
+
+    # ------------------------------------------------------------------
+    # Properties
+    # ------------------------------------------------------------------
+
+    @property
+    def doc(self) -> pymupdf.Document | None:
+        """Currently open PyMuPDF document, if any."""
+        return self._doc
+
+    @property
+    def path(self) -> Path | None:
+        """Resolved path of the open source PDF, if any."""
+        return self._path
+
+    @property
+    def page_count(self) -> int:
+        """Number of logical pages currently in the session."""
+        return len(self._pages)
+
+    @property
+    def is_dirty(self) -> bool:
+        """Whether there are unsaved in-memory edits."""
+        return self._is_dirty
+
+    @property
+    def revision(self) -> int:
+        """Monotonically increasing revision counter incremented on mutations."""
+        return self._revision
+
+    @property
+    def default_calibration(self) -> ScaleCalibration:
+        """Current default file-level scale calibration."""
+        return self._default_calibration
+
+    @property
+    def unit(self) -> MeasureUnit:
+        """Active display unit for measurements."""
+        return self._unit
+
+    @property
+    def pages(self) -> tuple[PageEntry, ...]:
+        """Immutable snapshot of logical page entries in display order."""
+        return tuple(self._pages)
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def open(self, path: Path, *, password: str | None = None) -> None:
+        """Open a PDF document into a fresh non-destructive session."""
+        self.close()
+        doc = open_pdf(path, password=password)
+        self._doc = doc
+        self._path = path.resolve()
+        self._password = password
+        self._pages = [
+            PageEntry(
+                uid=self._alloc_uid(),
+                source_index=i,
+                base_rotation=int(doc[i].rotation),
+            )
+            for i in range(doc.page_count)
+        ]
+
+        keywords = ""
+        if doc.metadata:
+            keywords = doc.metadata.get("keywords", "") or ""
+        parsed_scale = _parse_scale_from_keywords(keywords)
+        self._default_calibration = (
+            parsed_scale if parsed_scale is not None else ScaleCalibration.from_ratio(1.0)
+        )
+        self._is_dirty = False
+        self._revision += 1
+
+    def close(self) -> None:
+        """Close the open document handle cleanly and clear session state."""
+        if self._doc is not None:
+            try:
+                self._doc.close()
+            finally:
+                self._doc = None
+        self._path = None
+        self._password = None
+        self._pages.clear()
+        self._measurements.clear()
+        self._stamps.clear()
+        self._is_dirty = False
+        self._default_calibration = ScaleCalibration.from_ratio(1.0)
+        self._revision += 1
+
+    def set_unit(self, unit: MeasureUnit) -> None:
+        """Update the active display unit."""
+        self._unit = unit
+        self._revision += 1
+
+    # ------------------------------------------------------------------
+    # Page access & lookup
+    # ------------------------------------------------------------------
+
+    def get_pymupdf_page(self, display_index: int) -> pymupdf.Page:
+        """Return the PyMuPDF page for ``display_index`` with in-memory rotation applied."""
+        if self._doc is None:
+            raise IndexError("No document is currently open.")
+        if display_index < 0 or display_index >= len(self._pages):
+            raise IndexError(
+                f"display_index {display_index} out of range for {len(self._pages)} pages."
+            )
+        entry = self._pages[display_index]
+        page = self._doc[entry.source_index]
+        page.set_rotation(entry.effective_rotation)
+        return page
+
+    def page_uid_at(self, display_index: int) -> int:
+        """Return the stable ``page_uid`` for the page at ``display_index``."""
+        if display_index < 0 or display_index >= len(self._pages):
+            raise IndexError(
+                f"display_index {display_index} out of range for {len(self._pages)} pages."
+            )
+        return self._pages[display_index].uid
+
+    def display_index_for_uid(self, page_uid: int) -> int | None:
+        """Return the current 0-based display index for ``page_uid``, or ``None``."""
+        for idx, entry in enumerate(self._pages):
+            if entry.uid == page_uid:
+                return idx
+        return None
+
+    # ------------------------------------------------------------------
+    # In-memory page operations (never write to disk)
+    # ------------------------------------------------------------------
+
+    def rotate_page(self, display_index: int, delta_degrees: int = 90) -> None:
+        """Rotate the logical page at ``display_index`` in memory."""
+        if display_index < 0 or display_index >= len(self._pages):
+            raise IndexError(
+                f"display_index {display_index} out of range for {len(self._pages)} pages."
+            )
+        entry = self._pages[display_index]
+        entry.rotation_delta = (entry.rotation_delta + delta_degrees) % 360
+        self._bump(dirty=True)
+
+    def delete_page(self, display_index: int) -> int:
+        """Remove a page in memory along with overlays bound to it."""
+        if display_index < 0 or display_index >= len(self._pages):
+            raise IndexError(
+                f"display_index {display_index} out of range for {len(self._pages)} pages."
+            )
+        if len(self._pages) <= 1:
+            raise InvalidInputError("Cannot delete the last remaining page of a document.")
+        removed = self._pages.pop(display_index)
+        self._measurements = {
+            uid: item for uid, item in self._measurements.items() if item.page_uid != removed.uid
+        }
+        self._stamps = {
+            uid: item for uid, item in self._stamps.items() if item.page_uid != removed.uid
+        }
+        self._bump(dirty=True)
+        return min(display_index, len(self._pages) - 1)
+
+    def move_page(self, display_index: int, delta: int) -> int:
+        """Swap the page at ``display_index`` with ``display_index + delta`` if in bounds."""
+        if display_index < 0 or display_index >= len(self._pages):
+            raise IndexError(
+                f"display_index {display_index} out of range for {len(self._pages)} pages."
+            )
+        target = display_index + delta
+        if target < 0 or target >= len(self._pages) or target == display_index:
+            return display_index
+        self._pages[display_index], self._pages[target] = (
+            self._pages[target],
+            self._pages[display_index],
+        )
+        self._bump(dirty=True)
+        return target
+
+    # ------------------------------------------------------------------
+    # Default scale & recalculation
+    # ------------------------------------------------------------------
+
+    def set_default_calibration(
+        self,
+        calibration: ScaleCalibration,
+        *,
+        update_existing: bool = True,
+    ) -> None:
+        """Set the session default scale and optionally recalculate default-scale measurements."""
+        self._default_calibration = calibration
+        if update_existing:
+            for item in self._measurements.values():
+                if item.uses_default_scale:
+                    item.spec = replace(item.spec, calibration=calibration)
+        self._bump(dirty=True)
+
+    # ------------------------------------------------------------------
+    # Overlay CRUD (bound by stable page_uid)
+    # ------------------------------------------------------------------
+
+    def add_measurement(
+        self,
+        page_uid: int,
+        spec: MeasurementSpec,
+        *,
+        uses_default_scale: bool = True,
+    ) -> SessionMeasurement:
+        """Add a measurement overlay bound to ``page_uid``."""
+        uid = self._alloc_uid()
+        entry = SessionMeasurement(
+            uid=uid,
+            page_uid=page_uid,
+            spec=spec,
+            uses_default_scale=uses_default_scale,
+        )
+        self._measurements[uid] = entry
+        self._bump(dirty=True)
+        return entry
+
+    def update_measurement(
+        self,
+        uid: int,
+        spec: MeasurementSpec,
+        *,
+        uses_default_scale: bool | None = None,
+    ) -> SessionMeasurement:
+        """Update an existing measurement by ``uid``."""
+        if uid not in self._measurements:
+            raise KeyError(f"Measurement uid {uid} not found.")
+        entry = self._measurements[uid]
+        entry.spec = spec
+        if uses_default_scale is not None:
+            entry.uses_default_scale = uses_default_scale
+        self._bump(dirty=True)
+        return entry
+
+    def remove_measurement(self, uid: int) -> bool:
+        """Remove a measurement by ``uid``. Returns ``True`` if removed."""
+        if uid not in self._measurements:
+            return False
+        del self._measurements[uid]
+        self._bump(dirty=True)
+        return True
+
+    def get_measurement(self, uid: int) -> SessionMeasurement | None:
+        """Look up a measurement by ``uid``."""
+        return self._measurements.get(uid)
+
+    def measurements_for_page(self, page_uid: int) -> list[SessionMeasurement]:
+        """Return all measurements bound to ``page_uid`` in insertion order."""
+        return [item for item in self._measurements.values() if item.page_uid == page_uid]
+
+    def all_measurements(self) -> list[SessionMeasurement]:
+        """Return all session measurements in insertion order."""
+        return list(self._measurements.values())
+
+    def add_stamp(self, page_uid: int, spec: StampSpec) -> SessionStamp:
+        """Add a stamp overlay bound to ``page_uid``."""
+        uid = self._alloc_uid()
+        entry = SessionStamp(uid=uid, page_uid=page_uid, spec=spec)
+        self._stamps[uid] = entry
+        self._bump(dirty=True)
+        return entry
+
+    def update_stamp(self, uid: int, spec: StampSpec) -> SessionStamp:
+        """Update an existing stamp by ``uid``."""
+        if uid not in self._stamps:
+            raise KeyError(f"Stamp uid {uid} not found.")
+        entry = self._stamps[uid]
+        entry.spec = spec
+        self._bump(dirty=True)
+        return entry
+
+    def remove_stamp(self, uid: int) -> bool:
+        """Remove a stamp by ``uid``. Returns ``True`` if removed."""
+        if uid not in self._stamps:
+            return False
+        del self._stamps[uid]
+        self._bump(dirty=True)
+        return True
+
+    def get_stamp(self, uid: int) -> SessionStamp | None:
+        """Look up a stamp by ``uid``."""
+        return self._stamps.get(uid)
+
+    def stamps_for_page(self, page_uid: int) -> list[SessionStamp]:
+        """Return all stamps bound to ``page_uid`` in insertion order."""
+        return [item for item in self._stamps.values() if item.page_uid == page_uid]
+
+    def all_stamps(self) -> list[SessionStamp]:
+        """Return all session stamps in insertion order."""
+        return list(self._stamps.values())
+
+    def clear_overlays(self) -> None:
+        """Remove all measurements and stamps from the session."""
+        if not self._measurements and not self._stamps:
+            return
+        self._measurements.clear()
+        self._stamps.clear()
+        self._bump(dirty=True)
+
+    # ------------------------------------------------------------------
+    # Non-destructive export
+    # ------------------------------------------------------------------
+
+    def save_copy(
+        self,
+        output_path: Path,
+        *,
+        flatten: bool = False,
+        allow_overwrite: bool = False,
+    ) -> OperationResult:
+        """Export the current session state to ``output_path`` without touching the source file."""
+        if self._path is None or self._doc is None:
+            raise InvalidInputError("No document is currently open.")
+
+        resolved_output = ensure_safe_output_path(
+            output_path,
+            [self._path],
+            allow_overwrite=allow_overwrite,
+        )
+        resolved_output.parent.mkdir(parents=True, exist_ok=True)
+
+        temp_files: list[Path] = []
+
+        def _make_temp_pdf(tag: str) -> Path:
+            name = f".{resolved_output.stem}.{tag}.{uuid4().hex[:8]}.tmp.pdf"
+            tmp = resolved_output.parent / name
+            temp_files.append(tmp)
+            return tmp
+
+        try:
+            # Step A: Build working PDF from fresh source handle with page order, rotations,
+            # and persisted scale calibration metadata.
+            base_tmp = _make_temp_pdf("base")
+            with open_pdf(self._path, password=self._password) as src_doc:
+                src_page_count = src_doc.page_count
+                src_meta = dict(src_doc.metadata or {})
+                with pymupdf.open() as out_doc:
+                    for entry in self._pages:
+                        out_doc.insert_pdf(
+                            src_doc,
+                            from_page=entry.source_index,
+                            to_page=entry.source_index,
+                        )
+                        out_doc[-1].set_rotation(entry.effective_rotation)
+
+                    src_meta["keywords"] = _merge_scale_into_keywords(
+                        src_meta.get("keywords"),
+                        self._default_calibration,
+                    )
+                    out_doc.set_metadata(src_meta)
+                    out_doc.save(base_tmp, garbage=4, deflate=True)
+
+            page_edits_applied = (
+                len(self._pages) != src_page_count
+                or any(entry.rotation_delta != 0 for entry in self._pages)
+                or [entry.source_index for entry in self._pages] != list(range(src_page_count))
+            )
+
+            # Step B: Map overlays to current 1-based display page numbers.
+            mapped_measurements: list[MeasurementSpec] = []
+            for item in self._measurements.values():
+                disp_idx = self.display_index_for_uid(item.page_uid)
+                if disp_idx is not None:
+                    mapped_measurements.append(replace(item.spec, page_number=disp_idx + 1))
+
+            mapped_stamps: list[StampSpec] = []
+            for item in self._stamps.values():
+                disp_idx = self.display_index_for_uid(item.page_uid)
+                if disp_idx is not None:
+                    new_placement = replace(item.spec.placement, page_number=disp_idx + 1)
+                    mapped_stamps.append(replace(item.spec, placement=new_placement))
+
+            # Step C: Chain apply_measurements -> apply_stamps -> flatten_pdf.
+            current_tmp = base_tmp
+            if mapped_measurements:
+                meas_tmp = _make_temp_pdf("meas")
+                apply_measurements(
+                    current_tmp,
+                    meas_tmp,
+                    mapped_measurements,
+                    allow_overwrite=True,
+                )
+                current_tmp = meas_tmp
+
+            if mapped_stamps:
+                stamp_tmp = _make_temp_pdf("stamp")
+                apply_stamps(
+                    current_tmp,
+                    stamp_tmp,
+                    mapped_stamps,
+                    allow_overwrite=True,
+                )
+                current_tmp = stamp_tmp
+
+            if flatten:
+                flat_tmp = _make_temp_pdf("flat")
+                flatten_pdf(
+                    current_tmp,
+                    flat_tmp,
+                    FlattenConfig(mode=FlattenMode.VECTOR, allow_overwrite=True),
+                )
+                current_tmp = flat_tmp
+
+            os.replace(current_tmp, resolved_output)
+        finally:
+            for tmp in temp_files:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+
+        metrics: dict[str, MetricValue] = {
+            "pages_output": len(self._pages),
+            "page_edits_applied": page_edits_applied,
+            "measurements_applied": len(mapped_measurements),
+            "stamps_applied": len(mapped_stamps),
+            "flattened": flatten,
+        }
+
+        return OperationResult(
+            operation="session_save_copy",
+            input_paths=(self._path,),
+            output_paths=(resolved_output,),
+            status=OperationStatus.SUCCESS,
+            metrics=metrics,
+        )
