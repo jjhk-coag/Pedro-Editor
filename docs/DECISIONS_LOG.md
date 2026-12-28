@@ -48,7 +48,7 @@
 - **Status:** Accepted
 - **Context:** Tech Lead wants concise, traceable Git history suitable for both rapid review and regression hunting across commits.
 - **Decision:**
-  - Create dedicated **feature branches** for each new functionality (starting with Stage 1 Milestone 2) and merge cleanly back into `main`.
+  - Keep `main` permanently stable and green. Group related functionalities into logical **feature-pack branches** (e.g., `feat/m2-page-operations`, `feat/m2-flattening`) and merge into `main` using `--no-ff` so branch history stays readable without artificial single-file noise.
   - Prefix every commit title with a stage-scoped ID (`A001`, `A002`, ... for Stage 1; `B001`, ... for Stage 2; `C001`, ... for Stage 3) followed by a short action title (e.g., `A004 New Page Tools`, `A004 Blank Detection Fix`, `A004 Update Report PDF`), accompanied by a concise multi-line commit body describing changes.
   - Maintain a structured `test_history` log in `docs/milestones/progress_data.json` rendered as a dedicated section in `PROGRESS_REPORT.pdf`, linking each task to its tested commit hash, status (`PASS`/`FAIL`/`UNTESTED`), and a brief outcome summary.
 - **Consequences:** Instant commit-level traceability for regressions and cleaner GitHub branch/PR portfolio history.
