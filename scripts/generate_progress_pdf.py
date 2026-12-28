@@ -1,4 +1,4 @@
-"""Generate a clean Polish executive PDF progress report from progress_data.json."""
+"""Generate an executive English PDF progress report from progress_data.json."""
 
 from __future__ import annotations
 
@@ -16,12 +16,12 @@ from pedro_editor.core.io_utils import atomic_output_path
 
 FONTS_DIR = Path("C:/Windows/Fonts")
 DEFAULT_DATA_PATH = Path("docs/milestones/progress_data.json")
-DEFAULT_OUTPUT_PATH = Path("docs/milestones/RAPORT_POSTEPU.pdf")
+DEFAULT_OUTPUT_PATH = Path("docs/milestones/PROGRESS_REPORT.pdf")
 
 STATUS_META: dict[str, tuple[str, str, str, str]] = {
-    "done": ("WYKONANE", "#14532D", "#DCFCE7", "#86EFAC"),
-    "in_progress": ("W TRAKCIE", "#92400E", "#FEF3C7", "#FCD34D"),
-    "not_started": ("NIEROZPOCZĘTE", "#475569", "#F1F5F9", "#CBD5E1"),
+    "done": ("DONE", "#14532D", "#DCFCE7", "#86EFAC"),
+    "in_progress": ("IN PROGRESS", "#92400E", "#FEF3C7", "#FCD34D"),
+    "not_started": ("NOT STARTED", "#475569", "#F1F5F9", "#CBD5E1"),
 }
 
 PAGE_W = 595.0
@@ -86,7 +86,7 @@ def _render_html(data: dict[str, Any]) -> str:
         )
 
     return f"""<!DOCTYPE html>
-<html lang="pl">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <style>
@@ -156,7 +156,7 @@ def _render_html(data: dict[str, Any]) -> str:
     border-left: 3pt solid #1B365D;
   }}
   .stage-section {{
-    margin-top: 9pt;
+    margin-top: 10pt;
   }}
   .stage-header {{
     background-color: #E2E8F0;
@@ -171,7 +171,7 @@ def _render_html(data: dict[str, Any]) -> str:
   table.task-card {{
     width: 100%;
     border-collapse: collapse;
-    margin-bottom: 3.5pt;
+    margin-bottom: 5pt;
     border: 1px solid #E2E8F0;
     page-break-inside: avoid;
   }}
@@ -222,10 +222,10 @@ def _render_html(data: dict[str, Any]) -> str:
 </head>
 <body>
   <div class="banner">
-    <div class="banner-title">{esc(data["project"].upper())} — RAPORT POSTĘPU PROJEKTU</div>
+    <div class="banner-title">{esc(data["project"].upper())} — PROJECT PROGRESS REPORT</div>
     <div class="banner-sub">
-      {esc(data["milestone"])} &nbsp;|&nbsp; Wersja: <b>{esc(data["version"])}</b>
-      &nbsp;|&nbsp; Data: {esc(data["date"])} &nbsp;|&nbsp; Tag Git: {esc(data["git_tag"])}
+      {esc(data["milestone"])} &nbsp;|&nbsp; Version: <b>{esc(data["version"])}</b>
+      &nbsp;|&nbsp; Date: {esc(data["date"])} &nbsp;|&nbsp; Git Tag: {esc(data["git_tag"])}
     </div>
   </div>
 
@@ -233,44 +233,44 @@ def _render_html(data: dict[str, Any]) -> str:
     <tr>
       <td style="width:20%;">
         <div class="kpi-num" style="color:#14532D;">{done} / {total}</div>
-        <div class="kpi-label">Wykonane</div>
+        <div class="kpi-label">Done</div>
       </td>
       <td style="width:20%;">
         <div class="kpi-num" style="color:#92400E;">{in_progress} / {total}</div>
-        <div class="kpi-label">W trakcie</div>
+        <div class="kpi-label">In Progress</div>
       </td>
       <td style="width:20%;">
         <div class="kpi-num" style="color:#475569;">{not_started} / {total}</div>
-        <div class="kpi-label">Nierozpoczęte</div>
+        <div class="kpi-label">Not Started</div>
       </td>
       <td style="width:40%;">
         <div class="kpi-num" style="color:#1B365D; font-size:9.2pt;">
           {esc(data["tests_summary"])}
         </div>
-        <div class="kpi-label">Weryfikacja jakości</div>
+        <div class="kpi-label">Quality Gate</div>
       </td>
     </tr>
   </table>
 
   <div class="legend">
-    <b>Legenda statusów:</b>
-    &nbsp; <span style="color:#14532D; font-weight:700;">■ WYKONANE</span>
-    — ukończone i zweryfikowane testami
-    &nbsp; | &nbsp; <span style="color:#92400E; font-weight:700;">■ W TRAKCIE</span>
-    — aktywnie realizowane
-    &nbsp; | &nbsp; <span style="color:#475569; font-weight:700;">■ NIEROZPOCZĘTE</span>
-    — w kolejce na kolejne etapy
+    <b>Status legend:</b>
+    &nbsp; <span style="color:#14532D; font-weight:700;">■ DONE</span>
+    — completed and verified by tests
+    &nbsp; | &nbsp; <span style="color:#92400E; font-weight:700;">■ IN PROGRESS</span>
+    — actively being implemented
+    &nbsp; | &nbsp; <span style="color:#475569; font-weight:700;">■ NOT STARTED</span>
+    — queued for upcoming milestones
     <br>
-    Stała lista 16 zadań powtarza się w każdym kolejnym raporcie. Podczynności są wyświetlane
-    wyłącznie wtedy, gdy zostały faktycznie wykonane dla danego zadania.
+    The fixed 16-item task list repeats in every report. Subtasks are displayed only when work
+    has actually been performed for a given item.
   </div>
 
   {"".join(stages_html)}
 
   <div class="note">
-    Dokument generowany automatycznie na podstawie pliku <b>docs/milestones/progress_data.json</b>.
-    Szczegóły techniczne, decyzje architektoniczne (ADR) i log commitów znajdują się w plikach
-    <b>docs/ARCHITECTURE.md</b>, <b>docs/DECISIONS_LOG.md</b> oraz
+    Auto-generated from <b>docs/milestones/progress_data.json</b>.
+    Technical details, architecture decisions (ADRs), and commit history are maintained in
+    <b>docs/ARCHITECTURE.md</b>, <b>docs/DECISIONS_LOG.md</b>, and
     <b>docs/milestones/MILESTONE_REPORT.md</b>.
   </div>
 </body>
@@ -309,9 +309,9 @@ def generate_pdf(data_path: Path, output_path: Path, snapshot_path: Path | None 
                 width=0.6,
             )
             left_text = (
-                f"{data['project']}  •  Raport Postępu ({data['version']})  •  {data['date']}"
+                f"{data['project']}  •  Progress Report ({data['version']})  •  {data['date']}"
             )
-            right_text = f"Strona {idx} / {total_pages}"
+            right_text = f"Page {idx} / {total_pages}"
             page.insert_text(
                 (38, PAGE_H - 20),
                 left_text,
@@ -320,7 +320,7 @@ def generate_pdf(data_path: Path, output_path: Path, snapshot_path: Path | None 
                 color=(0.39, 0.45, 0.55),
             )
             page.insert_text(
-                (PAGE_W - 92, PAGE_H - 20),
+                (PAGE_W - 84, PAGE_H - 20),
                 right_text,
                 fontname="segoeuif",
                 fontsize=7.6,
@@ -339,7 +339,7 @@ def generate_pdf(data_path: Path, output_path: Path, snapshot_path: Path | None 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate Pedro-Editor Polish progress PDF.")
+    parser = argparse.ArgumentParser(description="Generate Pedro-Editor English progress PDF.")
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA_PATH)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
     parser.add_argument("--snapshot", type=Path, default=None)

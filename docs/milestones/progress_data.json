@@ -1,132 +1,132 @@
 {
   "project": "Pedro-Editor",
   "version": "v0.1.0-m1",
-  "milestone": "Milestone 1 — Fundament, Konwersja i Kompresja",
+  "milestone": "Milestone 1 — Foundation, Conversion & Compression",
   "date": "2026-12-28",
   "git_tag": "v0.1.0-m1",
-  "tests_summary": "78 / 78 testów automatycznych (PASS) • ruff: 0 błędów",
+  "tests_summary": "78 / 78 automated tests (PASS) • ruff: 0 errors",
   "stages": [
     {
-      "name": "Etap 1: Rdzeń funkcjonalny i MVP (operacje PDF)",
+      "name": "Stage 1: Core Engine & Minimal MVP (PDF Operations)",
       "tasks": [
         {
           "id": 1,
-          "title": "Fundament projektu, środowisko i bezpieczny zapis plików",
+          "title": "Project foundation, tooling & safe file I/O",
           "status": "done",
           "subtasks": [
-            "Konfiguracja Python 3.13, uv, Git (main) oraz licencji AGPL-3.0-or-later.",
-            "Zasada nienaruszalności oryginału: blokada nadpisywania pliku wejściowego oraz zapis atomowy (z zachowaniem rozszerzenia).",
-            "Bezpieczne otwieranie PDF-ów (wykrywanie braku pliku, uszkodzeń, szyfrowania hasłem i pustego pliku) oraz walidator zakresów stron.",
-            "Generator syntetycznych plików testowych (skany, komentarze/formularze, A0, TIFF) i 26 testów jednostkowych."
+            "Configured Python 3.13, uv, Git (main branch), and AGPL-3.0-or-later license.",
+            "Enforced non-destructive processing: blocks overwriting input files and commits outputs atomically (preserving file extension).",
+            "Implemented safe PDF loader (handles missing, corrupted, encrypted, and empty PDFs) and validated page-range parser.",
+            "Built synthetic test-fixture factory (scans, comments/forms, A0 vector drawing, multi-page TIFF) with 26 unit tests."
           ]
         },
         {
           "id": 2,
-          "title": "Kompresja plików PDF",
+          "title": "PDF compression",
           "status": "done",
           "subtasks": [
-            "Cztery presety: light (200 DPI), balanced (150 DPI), strong (110 DPI) oraz scan_grayscale (skany w skali szarości) z możliwością ręcznych parametrów.",
-            "Inteligentny downsampling obrazów (LANCZOS, bez powiększania) z pominięciem obrazów posiadających maskę przezroczystości (/SMask).",
-            "Pełne zachowanie komentarzy i adnotacji oraz raport rozmiaru przed/po (syntetyczny skan 34,3 MB → 95–334 KB, redukcja >99%).",
-            "Ochrona przed powiększaniem małych obrazów, opcja czyszczenia metadanych oraz 23 testy automatyczne."
+            "Added four presets: light (200 DPI), balanced (150 DPI), strong (110 DPI), and scan_grayscale, with manual DPI/quality overrides.",
+            "Implemented DPI-aware LANCZOS downsampling (no upscaling) while skipping images with real transparency masks (/SMask).",
+            "Preserved annotations/comments and added before/after size metrics (synthetic scan: 34.3 MB → 95–334 KB, >99% reduction).",
+            "Added non-bloat guard for already-compressed streams, optional metadata stripping, and 23 automated tests."
           ]
         },
         {
           "id": 3,
-          "title": "Konwersja plików (PDF ↔ obrazy i inne formaty)",
+          "title": "File conversion (PDF ↔ images & extensible formats)",
           "status": "done",
           "subtasks": [
-            "Eksport PDF → PNG, JPG, TIFF i WEBP z wyborem DPI, jakości JPEG, prefiksu i zakresu stron.",
-            "Import obrazów (PNG, JPG, BMP, WEBP, wielostronicowe skany TIFF) → PDF z korektą orientacji EXIF i formatami auto/A4/A3/Letter.",
-            "Rozszerzalny rejestr konwerterów (ConverterRegistry) przygotowany pod kolejne formaty (np. dokumenty biurowe).",
-            "Wstępna walidacja ścieżek wyjściowych przed renderowaniem oraz 29 testów automatycznych."
+            "Implemented PDF → PNG, JPG, TIFF, and WEBP export with configurable DPI, JPEG quality, prefix, and page range.",
+            "Implemented Images → PDF import (PNG, JPG, BMP, WEBP, multi-page TIFF scans) with EXIF normalization and auto/A4/A3/Letter sizing.",
+            "Created extensible ConverterRegistry ready for future format adapters (e.g., office documents).",
+            "Added pre-render validation of all output paths and 29 automated tests."
           ]
         },
         {
           "id": 4,
-          "title": "Wycinanie, usuwanie i wyjmowanie stron (+ wykrywanie pustych stron)",
+          "title": "Extract, delete & remove pages (+ blank-page detection)",
           "status": "not_started",
           "subtasks": []
         },
         {
           "id": 5,
-          "title": "Dzielenie i łączenie plików PDF",
+          "title": "Split & merge PDF files",
           "status": "not_started",
           "subtasks": []
         },
         {
           "id": 6,
-          "title": "Obracanie stron (90°/180°/270°)",
+          "title": "Rotate pages (90° / 180° / 270°)",
           "status": "not_started",
           "subtasks": []
         },
         {
           "id": 7,
-          "title": "Sortowanie i zmiana kolejności stron",
+          "title": "Sort & reorder pages",
           "status": "not_started",
           "subtasks": []
         },
         {
           "id": 8,
-          "title": "Spłaszczanie PDF (Flattening — adnotacje, formularze, warstwy)",
+          "title": "PDF flattening (annotations, forms & layers)",
           "status": "not_started",
           "subtasks": []
         },
         {
           "id": 9,
-          "title": "Interfejs CLI i toporne MVP okienkowe (PySide6)",
+          "title": "CLI interface & minimal desktop MVP (PySide6, EN/PL)",
           "status": "not_started",
           "subtasks": []
         }
       ]
     },
     {
-      "name": "Etap 2: Okno edycji i narzędzia inżynierskie (PDF-XChange)",
+      "name": "Stage 2: Interactive Viewer & Engineering Tools",
       "tasks": [
         {
           "id": 10,
-          "title": "Okno podglądu PDF (zoom, pan, miniatury, płynność dużych skanów A1/A0)",
+          "title": "PDF viewer window (zoom, pan, thumbnails, smooth A1/A0 scans)",
           "status": "not_started",
           "subtasks": []
         },
         {
           "id": 11,
-          "title": "Narzędzia pomiarowe (kalibracja skali, długości, powierzchnie, zapis na PDF)",
+          "title": "Measurement tools (scale calibration, distance, area, PDF markup)",
           "status": "not_started",
           "subtasks": []
         },
         {
           "id": 12,
-          "title": "Stemple biurowo-budowlane (gotowe i własne tekstowe/PNG/SVG)",
+          "title": "Office & construction stamps (built-in and custom text/PNG/SVG)",
           "status": "not_started",
           "subtasks": []
         },
         {
           "id": 13,
-          "title": "Adnotacje, komentarze, zakładki, redakcja i Undo/Redo",
+          "title": "Annotations, comments, bookmarks, redaction & Undo/Redo",
           "status": "not_started",
           "subtasks": []
         }
       ]
     },
     {
-      "name": "Etap 3: Pełna aplikacja, bezpieczeństwo Windows i Portfolio Release",
+      "name": "Stage 3: Production App, Windows Security & Portfolio Release",
       "tasks": [
         {
           "id": 14,
-          "title": "Nowoczesne UI/UX (drag-and-drop, tryb jasny/ciemny, skróty, praca w tle)",
+          "title": "Modern bilingual UI/UX (EN/PL, drag-and-drop, light/dark, shortcuts)",
           "status": "not_started",
           "subtasks": []
         },
         {
           "id": 15,
-          "title": "Pełna integracja potoków pracy, szyfrowanie/hasła i opcjonalny OCR",
+          "title": "Unified workflows, encryption/passwords & optional offline OCR",
           "status": "not_started",
           "subtasks": []
         },
         {
           "id": 16,
-          "title": "Instalator Windows 11 (Nuitka + Inno Setup/MSIX), CI/CD i README Portfolio",
+          "title": "Windows 11 installer (Nuitka + Inno Setup/MSIX), CI/CD & portfolio README",
           "status": "not_started",
           "subtasks": []
         }

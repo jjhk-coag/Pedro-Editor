@@ -33,3 +33,12 @@
   - Design compression around effective rendered DPI, smart non-bloat replacement, `smask` skipping, optional grayscale scan mode, and strict preservation of comments/annotations.
   - Plan Stage 2 blank-page detection to tolerate scanner noise/margins.
 - **Consequences:** Clean extension points without prematurely pulling in heavy dependencies (LibreOffice, Tesseract).
+
+## ADR-005: Language Policy — English Repository, Bilingual App UI (EN + PL)
+- **Date:** 2026-12-28
+- **Status:** Accepted
+- **Context:** The repository serves as an international engineering portfolio on GitHub, while the desktop application itself will be used daily by Polish engineers and office staff.
+- **Decision:**
+  - All repository artifacts (source code, docstrings, commits, ADRs, milestone Markdown reports, executive PDF progress reports, and README) are written strictly in **English**.
+  - The GUI application (PySide6, starting in Stage 1 M3 and expanded in Stages 2–3) will be **bilingual (English & Polish)** with runtime language switching via Qt/dictionary-based i18n (`locales/`).
+- **Consequences:** Consistent international portfolio presentation without sacrificing usability for Polish end users.
