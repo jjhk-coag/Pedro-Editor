@@ -179,6 +179,7 @@ class PdfCanvasView(QGraphicsView):
     measurement_created = Signal(object)
     stamp_place_requested = Signal(object)
     stamp_changed = Signal(int, object)
+    measurement_changed = Signal(int, object)
     element_edit_requested = Signal(str, int)
     element_selected = Signal(str, int)
     selection_cleared = Signal()
@@ -326,6 +327,10 @@ class PdfCanvasView(QGraphicsView):
             self.setTransformationAnchor(prev_anchor)
 
         self.zoom_changed.emit(clamped)
+        for stamp_item in self._stamp_items.values():
+            stamp_item.set_view_zoom(clamped)
+        for meas_item in self._measurement_items.values():
+            meas_item.set_view_zoom(clamped)
         self.viewport().update()
 
     def set_zoom(self, factor: float) -> None:
@@ -372,6 +377,8 @@ class PdfCanvasView(QGraphicsView):
         """Add a selectable measurement overlay item bound to ``uid``."""
         self.remove_overlay("measurement", uid)
         item = SelectableMeasurementItem(uid, spec)
+        item.set_view_zoom(self._zoom_factor)
+        item.spec_changed.connect(self.measurement_changed.emit)
         item.edit_requested.connect(self.element_edit_requested.emit)
         self._measurement_items[uid] = item
         self._scene.addItem(item)
@@ -388,6 +395,7 @@ class PdfCanvasView(QGraphicsView):
         """Add a transformable stamp overlay item bound to ``uid``."""
         self.remove_overlay("stamp", uid)
         item = TransformableStampItem(uid, spec)
+        item.set_view_zoom(self._zoom_factor)
         item.spec_changed.connect(self.stamp_changed.emit)
         item.edit_requested.connect(self.element_edit_requested.emit)
         self._stamp_items[uid] = item

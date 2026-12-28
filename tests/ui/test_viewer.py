@@ -10,8 +10,8 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPointF
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtWidgets import QApplication, QDockWidget, QListView
 
 from pedro_editor.core import (
     MeasurementKind,
@@ -392,6 +392,171 @@ def test_properties_panel_hidden_auto_opens_and_live_edits(
         tab._props_close_btn.click()
         assert tab._properties_panel.isHidden() is True
         assert tab._toggle_props_btn.isChecked() is False
+    finally:
+        tab.close_document()
+        tab.close()
+
+
+def test_dockable_panels_move_float_and_horizontal_thumbs(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Thumbnails and Properties are movable/floatable QDockWidgets supporting all edges."""
+    from pedro_editor.ui.app import MainWindow
+
+    _ = qapp
+    pdf = create_multipage_pdf(tmp_path / "docks.pdf", num_pages=2)
+    win = MainWindow(lang="pl")
+    try:
+        tab = win._viewer_tab
+        tab.open_document(pdf)
+
+        thumbs_dock = tab.thumbs_dock
+        props_dock = tab.props_dock
+        assert isinstance(thumbs_dock, QDockWidget)
+        assert isinstance(props_dock, QDockWidget)
+
+        expected_areas = (
+            Qt.DockWidgetArea.LeftDockWidgetArea
+            | Qt.DockWidgetArea.RightDockWidgetArea
+            | Qt.DockWidgetArea.BottomDockWidgetArea
+            | Qt.DockWidgetArea.TopDockWidgetArea
+        )
+        assert thumbs_dock.allowedAreas() == expected_areas
+        assert props_dock.allowedAreas() == expected_areas
+
+        expected_features = (
+            QDockWidget.DockWidgetFeature.DockWidgetMovable
+            | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+            | QDockWidget.DockWidgetFeature.DockWidgetClosable
+        )
+        assert (thumbs_dock.features() & expected_features) == expected_features
+        assert (props_dock.features() & expected_features) == expected_features
+
+        # Dock properties right and bottom
+        tab._workspace.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, props_dock)
+        assert tab._workspace.dockWidgetArea(props_dock) == Qt.DockWidgetArea.RightDockWidgetArea
+        tab._workspace.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, props_dock)
+        assert tab._workspace.dockWidgetArea(props_dock) == Qt.DockWidgetArea.BottomDockWidgetArea
+
+        # Dock thumbnails bottom -> horizontal flow
+        tab._workspace.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, thumbs_dock)
+        qapp.processEvents()
+        assert tab._thumbnails._list.flow() == QListView.Flow.LeftToRight
+
+        # Dock thumbnails back left -> vertical flow
+        tab._workspace.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, thumbs_dock)
+        qapp.processEvents()
+        assert tab._thumbnails._list.flow() == QListView.Flow.TopToBottom
+
+        # Visibility persists across tab switch
+        tab.set_properties_visible(True)
+        win._tabs.setCurrentIndex(1)
+        qapp.processEvents()
+        win._tabs.setCurrentIndex(0)
+        qapp.processEvents()
+        assert tab._toggle_props_btn.isChecked() is True
+        assert props_dock.isHidden() is False
+    finally:
+        win._viewer_tab.close_document()
+        win.close()
+
+
+def test_stamp_place_switches_to_select_and_unified_scale_propagation(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Placing a stamp selects it; scale changes apply uniformly across all measurement kinds."""
+    _ = qapp
+    src_pdf = create_large_format_a0_pdf(tmp_path / "scale_all.pdf")
+    tab = PdfViewerTab(lang="pl")
+    try:
+        tab.open_document(src_pdf)
+
+        # Placing a stamp switches to SELECT and selects the new item immediately
+        tab.set_mode(ViewerMode.STAMP)
+        tab._on_stamp_place_requested(Point2D(300.0, 300.0))
+        assert tab._canvas.mode is ViewerMode.SELECT
+        assert len(tab.stamps) == 1
+        placed_uid = next(iter(tab._canvas._stamp_items))
+        assert tab._canvas._stamp_items[placed_uid].isSelected() is True
+
+        # Add distance, polyline, and area at default 1:1
+        d_uid = tab.add_measurement(
+            MeasurementSpec(
+                page_number=1,
+                kind=MeasurementKind.DISTANCE,
+                points=(Point2D(100.0, 100.0), Point2D(200.0, 100.0)),
+                unit=MeasureUnit.M,
+                calibration=tab.calibration,
+            )
+        )
+        p_uid = tab.add_measurement(
+            MeasurementSpec(
+                page_number=1,
+                kind=MeasurementKind.POLYLINE,
+                points=(Point2D(100.0, 200.0), Point2D(200.0, 200.0), Point2D(200.0, 250.0)),
+                unit=MeasureUnit.M,
+                calibration=tab.calibration,
+            )
+        )
+        a_uid = tab.add_measurement(
+            MeasurementSpec(
+                page_number=1,
+                kind=MeasurementKind.AREA,
+                points=(
+                    Point2D(300.0, 100.0),
+                    Point2D(400.0, 100.0),
+                    Point2D(400.0, 200.0),
+                    Point2D(300.0, 200.0),
+                ),
+                unit=MeasureUnit.M,
+                calibration=tab.calibration,
+            )
+        )
+
+        # Changing scale preset combo updates whole file immediately
+        idx_1_50 = tab._scale_combo.findData(50.0)
+        assert idx_1_50 >= 0
+        tab._scale_combo.setCurrentIndex(idx_1_50)
+        assert tab.calibration.scale_ratio == pytest.approx(50.0)
+        assert "1:50" in tab._doc_info_label.text()
+        assert tab.session.get_measurement(d_uid).spec.calibration.scale_ratio == pytest.approx(
+            50.0
+        )
+        assert tab.session.get_measurement(p_uid).spec.calibration.scale_ratio == pytest.approx(
+            50.0
+        )
+        assert tab.session.get_measurement(a_uid).spec.calibration.scale_ratio == pytest.approx(
+            50.0
+        )
+
+        # Calibrating via distance reference length propagates to existing + new polyline & area
+        tab.edit_element("measurement", d_uid)
+        tab._meas_ref_spin.setValue(10.0)
+        tab._meas_apply_scale_btn.click()
+
+        assert tab.calibration.mm_per_point == pytest.approx(100.0)
+        assert tab.session.get_measurement(p_uid).spec.calibration.mm_per_point == pytest.approx(
+            100.0
+        )
+        assert tab.session.get_measurement(a_uid).spec.calibration.mm_per_point == pytest.approx(
+            100.0
+        )
+
+        # Newly created polyline uses the canvas's unified file calibration
+        assert tab._canvas._calibration.mm_per_point == pytest.approx(100.0)
+
+        # Measurement drag signal updates session state
+        moved_spec = MeasurementSpec(
+            page_number=1,
+            kind=MeasurementKind.DISTANCE,
+            points=(Point2D(150.0, 100.0), Point2D(250.0, 100.0)),
+            unit=MeasureUnit.M,
+            calibration=tab.calibration,
+        )
+        tab._canvas.measurement_changed.emit(d_uid, moved_spec)
+        assert tab.session.get_measurement(d_uid).spec.points[0].x == pytest.approx(150.0)
     finally:
         tab.close_document()
         tab.close()

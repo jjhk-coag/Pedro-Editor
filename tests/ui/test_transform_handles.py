@@ -25,7 +25,9 @@ from pedro_editor.ui.viewer.transform_handles import (
     SelectableMeasurementItem,
     TransformableStampItem,
     compute_resized_local_rect,
+    rotate_points_around_center,
     snap_rotation_angle,
+    translate_points,
 )
 
 
@@ -241,3 +243,116 @@ def test_selectable_measurement_item_update_shape_and_double_click(kind: Measure
     evt.setButton(Qt.MouseButton.LeftButton)
     item.mouseDoubleClickEvent(evt)
     assert received == [("measurement", 42)]
+
+
+def test_translate_and_rotate_points_helpers() -> None:
+    pts = (Point2D(0.0, 0.0), Point2D(10.0, 0.0))
+    moved = translate_points(pts, 5.0, -3.0)
+    assert moved == (Point2D(5.0, -3.0), Point2D(15.0, -3.0))
+
+    rotated_90 = rotate_points_around_center(pts, 5.0, 0.0, 90.0)
+    assert rotated_90[0].x == pytest.approx(5.0)
+    assert rotated_90[0].y == pytest.approx(-5.0)
+    assert rotated_90[1].x == pytest.approx(5.0)
+    assert rotated_90[1].y == pytest.approx(5.0)
+
+    snapped_angle = snap_rotation_angle(31.0, shift_held=True, step_deg=30.0)
+    assert snapped_angle == pytest.approx(30.0)
+
+
+def test_stamp_zoom_compensated_handles_and_selection_shape() -> None:
+    _ensure_qapp()
+    scene = QGraphicsScene()
+    item = TransformableStampItem(uid=11, spec=_make_stamp_spec())
+    scene.addItem(item)
+
+    rect_z1 = item.boundingRect()
+    item.set_view_zoom(0.25)
+    rect_z_low = item.boundingRect()
+    assert rect_z_low.width() > rect_z1.width()
+    assert rect_z_low.height() > rect_z1.height()
+
+    rot_pt = item._handle_center(HandleRole.ROTATE)
+    assert item.shape().contains(rot_pt) is False
+    item.setSelected(True)
+    assert item.shape().contains(rot_pt) is True
+
+
+def test_measurement_item_body_vertex_and_rotate_drags() -> None:
+    _ensure_qapp()
+    scene = QGraphicsScene()
+    spec = _make_measurement_spec(MeasurementKind.DISTANCE)
+    item = SelectableMeasurementItem(uid=9, spec=spec)
+    scene.addItem(item)
+    emitted: list[tuple[int, MeasurementSpec]] = []
+    item.spec_changed.connect(lambda uid, updated: emitted.append((uid, updated)))
+
+    # Body drag moves both endpoints
+    press = QGraphicsSceneMouseEvent(QGraphicsSceneMouseEvent.Type.GraphicsSceneMousePress)
+    press.setButton(Qt.MouseButton.LeftButton)
+    press.setPos(QPointF(60.0, 20.0))
+    press.setScenePos(QPointF(60.0, 20.0))
+    item.mousePressEvent(press)
+
+    move = QGraphicsSceneMouseEvent(QGraphicsSceneMouseEvent.Type.GraphicsSceneMouseMove)
+    move.setScenePos(QPointF(80.0, 50.0))
+    item.mouseMoveEvent(move)
+
+    release = QGraphicsSceneMouseEvent(QGraphicsSceneMouseEvent.Type.GraphicsSceneMouseRelease)
+    release.setButton(Qt.MouseButton.LeftButton)
+    release.setScenePos(QPointF(80.0, 50.0))
+    item.mouseReleaseEvent(release)
+
+    assert len(emitted) == 1
+    assert emitted[-1][0] == 9
+    assert emitted[-1][1].points[0].x == pytest.approx(30.0)
+    assert emitted[-1][1].points[0].y == pytest.approx(50.0)
+    assert emitted[-1][1].points[1].x == pytest.approx(130.0)
+    assert emitted[-1][1].points[1].y == pytest.approx(50.0)
+
+    # Vertex drag updates endpoint and label length
+    item.setSelected(True)
+    v1_pos = QPointF(130.0, 50.0)
+    press_v = QGraphicsSceneMouseEvent(QGraphicsSceneMouseEvent.Type.GraphicsSceneMousePress)
+    press_v.setButton(Qt.MouseButton.LeftButton)
+    press_v.setPos(v1_pos)
+    press_v.setScenePos(v1_pos)
+    item.mousePressEvent(press_v)
+
+    move_v = QGraphicsSceneMouseEvent(QGraphicsSceneMouseEvent.Type.GraphicsSceneMouseMove)
+    move_v.setScenePos(QPointF(230.0, 50.0))
+    item.mouseMoveEvent(move_v)
+
+    release_v = QGraphicsSceneMouseEvent(QGraphicsSceneMouseEvent.Type.GraphicsSceneMouseRelease)
+    release_v.setButton(Qt.MouseButton.LeftButton)
+    release_v.setScenePos(QPointF(230.0, 50.0))
+    item.mouseReleaseEvent(release_v)
+
+    assert len(emitted) == 2
+    assert emitted[-1][1].points[1].x == pytest.approx(230.0)
+
+    # Rotate handle drag with Shift snaps to 30-degree steps
+    rot_pt = item._rotate_handle_pos()
+    center = item._geom_rect.center()
+    press_r = QGraphicsSceneMouseEvent(QGraphicsSceneMouseEvent.Type.GraphicsSceneMousePress)
+    press_r.setButton(Qt.MouseButton.LeftButton)
+    press_r.setPos(rot_pt)
+    press_r.setScenePos(rot_pt)
+    item.mousePressEvent(press_r)
+
+    # Move handle directly to the right of center (90 deg clockwise)
+    move_r = QGraphicsSceneMouseEvent(QGraphicsSceneMouseEvent.Type.GraphicsSceneMouseMove)
+    move_r.setModifiers(Qt.KeyboardModifier.ShiftModifier)
+    move_r.setScenePos(QPointF(center.x() + 50.0, center.y()))
+    item.mouseMoveEvent(move_r)
+
+    release_r = QGraphicsSceneMouseEvent(QGraphicsSceneMouseEvent.Type.GraphicsSceneMouseRelease)
+    release_r.setButton(Qt.MouseButton.LeftButton)
+    release_r.setScenePos(QPointF(center.x() + 50.0, center.y()))
+    item.mouseReleaseEvent(release_r)
+
+    assert len(emitted) == 3
+    p0, p1 = emitted[-1][1].points
+    assert p0.x == pytest.approx(center.x(), abs=1e-4)
+    assert p1.x == pytest.approx(center.x(), abs=1e-4)
+    assert abs(p1.y - p0.y) == pytest.approx(200.0, abs=1e-4)

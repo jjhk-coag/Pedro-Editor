@@ -36,7 +36,13 @@ class ThumbnailSidebar(QWidget):
     delete_requested = Signal(int)
     close_requested = Signal()
 
-    def __init__(self, lang: str = DEFAULT_LANGUAGE, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        lang: str = DEFAULT_LANGUAGE,
+        *,
+        show_header: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._lang = lang
         self._page_count = 0
@@ -46,7 +52,8 @@ class ThumbnailSidebar(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(6)
 
-        header = QHBoxLayout()
+        self._header_widget = QWidget()
+        header = QHBoxLayout(self._header_widget)
         header.setContentsMargins(2, 0, 0, 0)
         header.setSpacing(4)
         self._title_label = QLabel()
@@ -61,7 +68,8 @@ class ThumbnailSidebar(QWidget):
         self._close_btn.setFixedSize(22, 22)
         self._close_btn.clicked.connect(self.close_requested.emit)
         header.addWidget(self._close_btn)
-        layout.addLayout(header)
+        self._header_widget.setVisible(show_header)
+        layout.addWidget(self._header_widget)
 
         self._list = QListWidget()
         self._list.setViewMode(QListView.ViewMode.IconMode)
@@ -157,6 +165,20 @@ class ThumbnailSidebar(QWidget):
                 self._list.scrollToItem(item)
             self._list.blockSignals(False)
             self._update_button_states()
+
+    def set_horizontal_mode(self, horizontal: bool) -> None:
+        """Switch thumbnail strip layout between horizontal (top/bottom) and vertical."""
+        if horizontal:
+            self._list.setFlow(QListView.Flow.LeftToRight)
+            self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self._list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.setFixedHeight(170)
+        else:
+            self._list.setFlow(QListView.Flow.TopToBottom)
+            self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(16_777_215)
 
     def clear(self) -> None:
         """Remove all thumbnails and disable page action buttons."""
