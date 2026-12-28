@@ -52,3 +52,16 @@
   - Prefix every commit title with a stage-scoped ID (`A001`, `A002`, ... for Stage 1; `B001`, ... for Stage 2; `C001`, ... for Stage 3) followed by a short action title (e.g., `A004 New Page Tools`, `A004 Blank Detection Fix`, `A004 Update Report PDF`), accompanied by a concise multi-line commit body describing changes.
   - Maintain a structured `test_history` log in `docs/milestones/progress_data.json` rendered as a dedicated section in `PROGRESS_REPORT.pdf`, linking each task to its tested commit hash, status (`PASS`/`FAIL`/`UNTESTED`), and a brief outcome summary.
 - **Consequences:** Instant commit-level traceability for regressions and cleaner GitHub branch/PR portfolio history.
+
+## ADR-007: Private Progress Reports Outside Git & PDF-XChange UX Architecture
+- **Date:** 2026-12-28
+- **Status:** Accepted
+- **Context:** After manual testing of Milestone 4, the Tech Lead requested keeping personal executive progress reports outside the repository/application files and refactoring the viewer/editor UX closer to PDF-XChange Editor before implementing Milestone 5.
+- **Decision:**
+  - Keep only public engineering documentation (`docs/ARCHITECTURE.md`, `docs/DECISIONS_LOG.md`) in Git (and never bundle `docs/` or `reports/` into the Python wheel or Windows installer).
+  - Move private milestone tracking (`PROGRESS_REPORT.pdf`, `progress_data.json`, `MILESTONE_REPORT.md`, `history/`) to `reports/milestones/`, which is excluded via `.gitignore`.
+  - Introduce Milestone 4.5 (`feat/e2-ux-pdfxchange-overhaul`) prior to M5 to establish:
+    - an in-memory `DocumentSession` (rotate/move/delete pages and recalculate default document scale without forcing immediate disk writes),
+    - interactive `TransformableStampItem` and `SelectableMeasurementItem` canvas objects with 8-way resize handles, a separate rotate handle (`Shift` snaps rotation in 30° steps and preserves aspect ratio during resize), and double-click editing,
+    - PDF-XChange-style smooth cursor-anchored `Ctrl+Wheel` zoom, freely resizable/collapsible left Properties & Thumbnails panels, collapsible bottom status bar, `QScrollArea`-wrapped batch tabs for unrestricted vertical window resizing, and drag-and-drop PDF loading.
+- **Consequences:** Cleaner public GitHub repository and a solid, ergonomic editing foundation for Milestone 5 (annotations, clipboard paste, grouping, Undo/Redo, bookmarks, redaction).

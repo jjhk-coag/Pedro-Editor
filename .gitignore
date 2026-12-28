@@ -31,3 +31,6 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+
+# Local private progress reports (never committed or bundled into app releases)
+reports/
