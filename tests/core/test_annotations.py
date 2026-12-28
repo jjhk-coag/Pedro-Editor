@@ -159,3 +159,30 @@ def test_annotation_typography_and_transparent_bg(tmp_path: Path) -> None:
 
     with pytest.raises(InvalidInputError):
         AnnotationSpec(page_number=1, kind=AnnotationKind.TEXT, bg_opacity=1.5)
+
+
+def test_freehand_highlight_ink_annotation_and_flatten(tmp_path: Path) -> None:
+    src = create_multipage_pdf(tmp_path / "ink_src.pdf", num_pages=1)
+    out = tmp_path / "ink_out.pdf"
+    flat = tmp_path / "ink_flat.pdf"
+
+    spec = AnnotationSpec(
+        page_number=1,
+        kind=AnnotationKind.HIGHLIGHT,
+        points=(Point2D(40, 80), Point2D(120, 85), Point2D(200, 90)),
+        line_width=18.0,
+        fill_color=(1.0, 0.9, 0.1),
+        opacity=0.35,
+    )
+    res = apply_annotations(src, out, [spec])
+    assert res.status is OperationStatus.SUCCESS
+    with pymupdf.open(out) as doc:
+        page = doc[0]
+        annots = list(page.annots() or [])
+        assert len(annots) == 1
+        assert annots[0].type[1] == "Ink"
+
+    res_flat = flatten_pdf(out, flat, FlattenConfig(mode=FlattenMode.VECTOR))
+    assert res_flat.status is OperationStatus.SUCCESS
+    with pymupdf.open(flat) as doc:
+        assert len(list(doc[0].annots() or [])) == 0

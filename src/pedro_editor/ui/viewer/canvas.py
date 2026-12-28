@@ -96,6 +96,42 @@ def extract_dropped_pdf(urls: list[object]) -> Path | None:
     return None
 
 
+def snap_highlight_rects_to_page_text(
+    page: pymupdf.Page,
+    p0: Point2D,
+    p1: Point2D,
+) -> list[tuple[float, float, float, float]]:
+    """Return merged ``(x, y, w, h)`` rectangles for PDF text lines covered by ``p0..p1``."""
+    sel = pymupdf.Rect(
+        min(p0.x, p1.x),
+        min(p0.y, p1.y) - 2.0,
+        max(p0.x, p1.x),
+        max(p0.y, p1.y) + 2.0,
+    )
+    words = page.get_text("words") or []
+    grouped: dict[tuple[int, int], list[float]] = {}
+    for word in words:
+        if len(word) < 8:
+            continue
+        x0, y0, x1, y1, _txt, block_no, line_no, _word_no = word[:8]
+        w_rect = pymupdf.Rect(float(x0), float(y0), float(x1), float(y1))
+        if not w_rect.intersects(sel):
+            continue
+        key = (int(block_no), int(line_no))
+        if key not in grouped:
+            grouped[key] = [float(x0), float(y0), float(x1), float(y1)]
+        else:
+            b = grouped[key]
+            b[0] = min(b[0], float(x0))
+            b[1] = min(b[1], float(y0))
+            b[2] = max(b[2], float(x1))
+            b[3] = max(b[3], float(y1))
+    return [
+        (b[0], b[1], max(1.0, b[2] - b[0]), max(1.0, b[3] - b[1]))
+        for b in grouped.values()
+    ]
+
+
 class TiledPageItem(QGraphicsItem):
     """Graphics item rendering only the visible tiles of a PDF page via :class:`PdfTileCache`."""
 
@@ -244,6 +280,11 @@ class PdfCanvasView(QGraphicsView):
         self._draft_points: list[Point2D] = []
         self._draft_preview_items: list[QGraphicsItem] = []
         self._middle_panning = False
+        self._highlight_drawing = False
+        self._highlight_snap_ctrl = False
+        self._highlight_color: tuple[float, float, float] = (1.0, 0.92, 0.2)
+        self._highlight_width: float = 16.0
+        self._highlight_opacity: float = 0.35
 
         self._scene.selectionChanged.connect(self._on_scene_selection_changed)
 
@@ -323,6 +364,21 @@ class PdfCanvasView(QGraphicsView):
     def set_unit(self, unit: MeasureUnit) -> None:
         """Update active display unit used for newly created measurements."""
         self._unit = unit
+
+    def set_highlight_defaults(
+        self,
+        *,
+        color: tuple[float, float, float] | None = None,
+        width: float | None = None,
+        opacity: float | None = None,
+    ) -> None:
+        """Update default color, stroke thickness, and opacity for new highlighter strokes."""
+        if color is not None:
+            self._highlight_color = color
+        if width is not None:
+            self._highlight_width = max(2.0, min(60.0, float(width)))
+        if opacity is not None:
+            self._highlight_opacity = max(0.05, min(0.95, float(opacity)))
 
     # ------------------------------------------------------------------
     # Zoom & fit controls (anchored, no jump)
@@ -633,6 +689,8 @@ class PdfCanvasView(QGraphicsView):
     def cancel_draft(self) -> None:
         """Discard any in-progress calibration or measurement draft."""
         self._draft_points.clear()
+        self._highlight_drawing = False
+        self._highlight_snap_ctrl = False
         self._clear_draft_preview()
 
     def _clear_draft_preview(self) -> None:
@@ -643,6 +701,48 @@ class PdfCanvasView(QGraphicsView):
     def _update_draft_preview(self, cursor_pt: Point2D | None = None) -> None:
         self._clear_draft_preview()
         if not self._draft_points:
+            return
+
+        if self._mode is ViewerMode.HIGHLIGHT:
+            fr, fg, fb = (round(c * 255) for c in self._highlight_color)
+            hl_color = QColor(fr, fg, fb, round(self._highlight_opacity * 255))
+            if self._highlight_snap_ctrl and cursor_pt is not None and self._page_item is not None:
+                rects = snap_highlight_rects_to_page_text(
+                    self._page_item._page, self._draft_points[0], cursor_pt
+                )
+                for rx, ry, rw, rh in rects:
+                    item = QGraphicsPolygonItem(
+                        QPolygonF(
+                            [
+                                QPointF(rx, ry),
+                                QPointF(rx + rw, ry),
+                                QPointF(rx + rw, ry + rh),
+                                QPointF(rx, ry + rh),
+                            ]
+                        )
+                    )
+                    item.setPen(Qt.PenStyle.NoPen)
+                    item.setBrush(QBrush(hl_color))
+                    item.setZValue(30.0)
+                    self._scene.addItem(item)
+                    self._draft_preview_items.append(item)
+                if rects:
+                    return
+            pts = list(self._draft_points)
+            if cursor_pt is not None:
+                pts.append(cursor_pt)
+            if len(pts) >= 2:
+                path = QPainterPath(QPointF(pts[0].x, pts[0].y))
+                for pt in pts[1:]:
+                    path.lineTo(pt.x, pt.y)
+                pen = QPen(hl_color, self._highlight_width, Qt.PenStyle.SolidLine)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                path_item = QGraphicsPathItem(path)
+                path_item.setPen(pen)
+                path_item.setZValue(30.0)
+                self._scene.addItem(path_item)
+                self._draft_preview_items.append(path_item)
             return
 
         color = QColor(15, 110, 200) if self._mode is ViewerMode.CALIBRATE else QColor(215, 30, 30)
@@ -878,26 +978,10 @@ class PdfCanvasView(QGraphicsView):
             return
 
         if self._mode is ViewerMode.HIGHLIGHT:
-            self._draft_points.append(pt)
-            if len(self._draft_points) >= 2:
-                p0, p1 = self._draft_points[0], self._draft_points[1]
-                x, y = min(p0.x, p1.x), min(p0.y, p1.y)
-                w, h = max(12.0, abs(p1.x - p0.x)), max(12.0, abs(p1.y - p0.y))
-                self.cancel_draft()
-                self.annotation_created.emit(
-                    AnnotationSpec(
-                        page_number=self._current_page_number,
-                        kind=AnnotationKind.HIGHLIGHT,
-                        x=x,
-                        y=y,
-                        width=w,
-                        height=h,
-                        opacity=0.35,
-                        fill_color=(1.0, 0.92, 0.2),
-                    )
-                )
-            else:
-                self._update_draft_preview()
+            self._highlight_drawing = True
+            self._highlight_snap_ctrl = ctrl_held
+            self._draft_points = [pt]
+            self._update_draft_preview(pt)
             event.accept()
             return
 
@@ -964,6 +1048,19 @@ class PdfCanvasView(QGraphicsView):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Update live drafting rubber-band geometry under the cursor (Ctrl snaps 30°)."""
+        if self._highlight_drawing and self._mode is ViewerMode.HIGHLIGHT:
+            scene_pt = self.mapToScene(event.position().toPoint())
+            cursor_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
+            self._highlight_snap_ctrl = bool(
+                event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            )
+            if not self._highlight_snap_ctrl and self._draft_points:
+                last = self._draft_points[-1]
+                if math.hypot(cursor_pt.x - last.x, cursor_pt.y - last.y) >= 2.5:
+                    self._draft_points.append(cursor_pt)
+            self._update_draft_preview(cursor_pt)
+            event.accept()
+            return
         if self._draft_points and self._mode in (
             ViewerMode.CALIBRATE,
             ViewerMode.DISTANCE,
@@ -988,7 +1085,55 @@ class PdfCanvasView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        """Restore drag mode after middle-mouse panning."""
+        """Restore drag mode after middle-mouse panning or finalize freehand highlight."""
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self._highlight_drawing
+            and self._mode is ViewerMode.HIGHLIGHT
+        ):
+            scene_pt = self.mapToScene(event.position().toPoint())
+            end_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
+            pts = list(self._draft_points)
+            use_snap = self._highlight_snap_ctrl or bool(
+                event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            )
+            self.cancel_draft()
+            if pts:
+                p0 = pts[0]
+                if use_snap and self._page_item is not None:
+                    rects = snap_highlight_rects_to_page_text(self._page_item._page, p0, end_pt)
+                    if rects:
+                        for rx, ry, rw, rh in rects:
+                            self.annotation_created.emit(
+                                AnnotationSpec(
+                                    page_number=self._current_page_number,
+                                    kind=AnnotationKind.HIGHLIGHT,
+                                    x=rx,
+                                    y=ry,
+                                    width=rw,
+                                    height=rh,
+                                    fill_color=self._highlight_color,
+                                    opacity=self._highlight_opacity,
+                                )
+                            )
+                        event.accept()
+                        return
+                if len(pts) == 1:
+                    pts.append(Point2D(end_pt.x + 1.0, end_pt.y))
+                elif math.hypot(end_pt.x - pts[-1].x, end_pt.y - pts[-1].y) >= 1.0:
+                    pts.append(end_pt)
+                self.annotation_created.emit(
+                    AnnotationSpec(
+                        page_number=self._current_page_number,
+                        kind=AnnotationKind.HIGHLIGHT,
+                        points=tuple(pts),
+                        line_width=self._highlight_width,
+                        fill_color=self._highlight_color,
+                        opacity=self._highlight_opacity,
+                    )
+                )
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.MiddleButton and self._middle_panning:
             self._middle_panning = False
             fake_event = QMouseEvent(

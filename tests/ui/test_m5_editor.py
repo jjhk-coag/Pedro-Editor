@@ -258,6 +258,7 @@ def test_m55_dock_recovery_exact_length_visual_effects_typography_and_context_me
         # 1. Dock recovery from off-screen floating position
         tab.set_properties_visible(True)
         tab.props_dock.setFloating(True)
+        qapp.processEvents()
         tab.props_dock.move(-9000, -9000)
         qapp.processEvents()
         tab.set_properties_visible(False)
@@ -352,6 +353,79 @@ def test_m55_dock_recovery_exact_length_visual_effects_typography_and_context_me
         layer_actions = [a for a in menu.actions() if a.menu() is not None]
         assert len(layer_actions) == 1
         assert len(layer_actions[0].menu().actions()) == 4
+    finally:
+        tab.close_document()
+        tab.close()
+
+
+def test_eod_unit_switch_smart_dock_and_text_snap_highlighter(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    from pedro_editor.ui.viewer.canvas import snap_highlight_rects_to_page_text
+
+    _ = qapp
+    # Create synthetic text PDF for Edge-style highlight snap test
+    txt_pdf = tmp_path / "text_snap.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=300)
+        page.insert_text((50, 80), "Hello Pedro PDF Editor", fontsize=14)
+        doc.save(txt_pdf)
+
+    with pymupdf.open(txt_pdf) as doc:
+        rects = snap_highlight_rects_to_page_text(
+            doc[0], Point2D(45.0, 68.0), Point2D(220.0, 86.0)
+        )
+        assert len(rects) == 1
+        assert rects[0][2] > 80.0
+
+    tab = PdfViewerTab(lang="pl")
+    try:
+        tab.open_document(txt_pdf)
+
+        # Smart dock minimum sizes prevent tiny collapsed box on first drop
+        assert tab._properties_panel.minimumWidth() >= 260
+        assert tab._properties_panel.minimumHeight() >= 220
+
+        # Unit switch m -> cm -> mm updates global session + existing measurement + spinboxes
+        cal = ScaleCalibration.from_ratio(100.0)
+        tab.set_default_file_scale(cal, update_existing=True)
+        m_uid = tab.add_measurement(
+            MeasurementSpec(
+                page_number=1,
+                kind=MeasurementKind.DISTANCE,
+                points=(Point2D(50.0, 150.0), Point2D(150.0, 150.0)),
+                unit=MeasureUnit.M,
+                calibration=cal,
+            )
+        )
+        val_m = tab.session.get_measurement(m_uid).spec
+        assert val_m.unit is MeasureUnit.M
+
+        tab._unit_combo.setCurrentIndex(tab._unit_combo.findData(MeasureUnit.CM))
+        assert tab.unit is MeasureUnit.CM
+        assert tab.session.get_measurement(m_uid).spec.unit is MeasureUnit.CM
+
+        tab.edit_element("measurement", m_uid)
+        len_cm = tab._meas_exact_length_spin.value()
+        tab._meas_unit_combo.setCurrentIndex(tab._meas_unit_combo.findData(MeasureUnit.MM))
+        assert tab.session.get_measurement(m_uid).spec.unit is MeasureUnit.MM
+        assert tab._meas_exact_length_spin.value() == pytest.approx(len_cm * 10.0, rel=1e-2)
+        assert "mm" in tab._meas_exact_length_spin.suffix()
+
+        # Freehand highlight defaults update cleanly from Properties panel
+        h_uid = tab.add_annotation(
+            AnnotationSpec(
+                page_number=1,
+                kind=AnnotationKind.HIGHLIGHT,
+                points=(Point2D(40, 200), Point2D(120, 205), Point2D(200, 210)),
+                line_width=14.0,
+                fill_color=(1.0, 0.9, 0.2),
+                opacity=0.35,
+            )
+        )
+        tab.edit_element("annotation", h_uid)
+        tab._annot_line_width_spin.setValue(24.0)
+        assert tab._canvas._highlight_width == pytest.approx(24.0)
     finally:
         tab.close_document()
         tab.close()

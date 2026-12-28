@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import replace
+from enum import Enum
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QIODevice, QPoint, Qt, QThreadPool
+from PySide6.QtCore import QBuffer, QIODevice, QPoint, QPointF, QSize, Qt, QThreadPool, QTimer
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -16,6 +17,7 @@ from PySide6.QtGui import (
     QDragMoveEvent,
     QDropEvent,
     QKeySequence,
+    QMouseEvent,
     QShortcut,
     QUndoCommand,
     QUndoStack,
@@ -44,6 +46,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QTabWidget,
     QToolButton,
@@ -81,6 +84,50 @@ from pedro_editor.ui.viewer.tile_cache import PdfTileCache
 from pedro_editor.ui.worker import CoreTaskWorker
 
 _SCALE_PRESETS: tuple[float, ...] = (1.0, 20.0, 50.0, 100.0, 200.0, 500.0)
+
+
+def _coerce_enum[EnumT: Enum](value: object, enum_cls: type[EnumT], fallback: EnumT) -> EnumT:
+    """Safely convert PySide6 ``itemData()`` (which may yield ``str`` for ``StrEnum``)."""
+    if isinstance(value, enum_cls):
+        return value
+    if isinstance(value, str):
+        try:
+            return enum_cls(value)
+        except ValueError:
+            return fallback
+    return fallback
+
+
+class _SmartDockWidget(QDockWidget):
+    """QDockWidget that centers its title-bar drag anchor on the cursor when dragging."""
+
+    def __init__(self, preferred_float_size: QSize, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._preferred_float_size = preferred_float_size
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and not self.isFloating()
+            and event.position().y() <= 34.0
+            and event.position().x() < max(40.0, self.width() - 56.0)
+        ):
+            centered_local = QPointF(
+                self._preferred_float_size.width() * 0.5,
+                min(max(event.position().y(), 4.0), 16.0),
+            )
+            centered = QMouseEvent(
+                event.type(),
+                centered_local,
+                event.globalPosition(),
+                event.button(),
+                event.buttons(),
+                event.modifiers(),
+            )
+            super().mousePressEvent(centered)
+            return
+        super().mousePressEvent(event)
 
 
 def _stamp_display_label(spec: StampSpec, lang: str) -> str:
@@ -315,20 +362,24 @@ class PdfViewerTab(QWidget):
         self._left_tabs = QTabWidget()
         self._left_tabs.addTab(self._thumbnails, "")
         self._left_tabs.addTab(self._bookmarks_panel, "")
+        self._left_tabs.setMinimumSize(190, 160)
+        self._left_tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-        self._thumbs_dock = QDockWidget(self._workspace)
+        self._thumbs_dock = _SmartDockWidget(QSize(240, 460), self._workspace)
         self._thumbs_dock.setObjectName("thumbs_dock")
         self._thumbs_dock.setAllowedAreas(dock_areas)
         self._thumbs_dock.setFeatures(dock_features)
-        self._thumbs_dock.setMinimumSize(0, 0)
         self._thumbs_dock.setWidget(self._left_tabs)
 
         self._properties_panel = self._build_properties_panel()
-        self._props_dock = QDockWidget(self._workspace)
+        self._properties_panel.setMinimumSize(260, 220)
+        self._properties_panel.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        self._props_dock = _SmartDockWidget(QSize(320, 480), self._workspace)
         self._props_dock.setObjectName("props_dock")
         self._props_dock.setAllowedAreas(dock_areas)
         self._props_dock.setFeatures(dock_features)
-        self._props_dock.setMinimumSize(0, 0)
         self._props_dock.setWidget(self._properties_panel)
 
         self._workspace.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._thumbs_dock)
@@ -601,7 +652,7 @@ class PdfViewerTab(QWidget):
 
         self._annot_line_width_lbl = QLabel()
         self._annot_line_width_spin = QDoubleSpinBox()
-        self._annot_line_width_spin.setRange(0.5, 12.0)
+        self._annot_line_width_spin.setRange(0.5, 60.0)
         self._annot_line_width_spin.setSingleStep(0.5)
         self._annot_line_width_spin.setValue(1.5)
         self._annot_line_width_spin.setSuffix(" pt")
@@ -1130,24 +1181,44 @@ class PdfViewerTab(QWidget):
         )
         self._thumbnails.set_horizontal_mode(horizontal)
         if horizontal:
-            self._workspace.resizeDocks([self._thumbs_dock], [190], Qt.Orientation.Vertical)
+            QTimer.singleShot(
+                0,
+                lambda: self._workspace.resizeDocks(
+                    [self._thumbs_dock], [200], Qt.Orientation.Vertical
+                ),
+            )
         elif area in (
             Qt.DockWidgetArea.LeftDockWidgetArea,
             Qt.DockWidgetArea.RightDockWidgetArea,
         ):
-            self._workspace.resizeDocks([self._thumbs_dock], [200], Qt.Orientation.Horizontal)
+            QTimer.singleShot(
+                0,
+                lambda: self._workspace.resizeDocks(
+                    [self._thumbs_dock], [210], Qt.Orientation.Horizontal
+                ),
+            )
 
     def _on_props_dock_location_changed(self, area: Qt.DockWidgetArea) -> None:
         if area in (
             Qt.DockWidgetArea.TopDockWidgetArea,
             Qt.DockWidgetArea.BottomDockWidgetArea,
         ):
-            self._workspace.resizeDocks([self._props_dock], [220], Qt.Orientation.Vertical)
+            QTimer.singleShot(
+                0,
+                lambda: self._workspace.resizeDocks(
+                    [self._props_dock], [240], Qt.Orientation.Vertical
+                ),
+            )
         elif area in (
             Qt.DockWidgetArea.LeftDockWidgetArea,
             Qt.DockWidgetArea.RightDockWidgetArea,
         ):
-            self._workspace.resizeDocks([self._props_dock], [300], Qt.Orientation.Horizontal)
+            QTimer.singleShot(
+                0,
+                lambda: self._workspace.resizeDocks(
+                    [self._props_dock], [310], Qt.Orientation.Horizontal
+                ),
+            )
 
     def _on_thumbs_dock_toggled(self, checked: bool) -> None:
         if self._syncing_docks:
@@ -1176,11 +1247,19 @@ class PdfViewerTab(QWidget):
     def _on_dock_top_level_changed(self, dock: QDockWidget, floating: bool) -> None:
         if not floating:
             return
-        target_w = min(340, max(240, dock.width()))
-        target_h = min(520, max(320, dock.height()))
-        dock.resize(target_w, target_h)
-        cursor = QCursor.pos()
-        dock.move(cursor.x() - target_w // 2, max(0, cursor.y() - 14))
+        pref = getattr(dock, "_preferred_float_size", QSize(320, 480))
+        target_w = pref.width()
+        target_h = pref.height()
+
+        def _center_float() -> None:
+            if not dock.isFloating():
+                return
+            dock.resize(target_w, target_h)
+            cursor = QCursor.pos()
+            dock.move(cursor.x() - target_w // 2, max(0, cursor.y() - 14))
+
+        _center_float()
+        QTimer.singleShot(0, _center_float)
 
     def _ensure_dock_reachable(
         self,
@@ -2009,8 +2088,8 @@ class PdfViewerTab(QWidget):
             self._annot_bg_color_btn.setVisible(is_text or is_highlight)
             self._annot_bg_opacity_lbl.setVisible(is_text)
             self._annot_bg_opacity_spin.setVisible(is_text)
-            self._annot_line_width_lbl.setVisible(is_arrow or is_text)
-            self._annot_line_width_spin.setVisible(is_arrow or is_text)
+            self._annot_line_width_lbl.setVisible(is_arrow or is_text or is_highlight)
+            self._annot_line_width_spin.setVisible(is_arrow or is_text or is_highlight)
 
             self._annot_text_edit.setText(spec.text)
             fi = self._annot_font_family_combo.findData(spec.font_family)
@@ -2080,10 +2159,21 @@ class PdfViewerTab(QWidget):
         self.set_default_file_scale(cal, update_existing=True)
 
     def _on_unit_changed(self, _index: int) -> None:
-        unit = self._unit_combo.currentData()
-        if isinstance(unit, MeasureUnit):
-            self._session.set_unit(unit)
-            self._canvas.set_unit(unit)
+        if self._syncing_controls:
+            return
+        unit = _coerce_enum(self._unit_combo.currentData(), MeasureUnit, self._session.unit)
+        self._session.set_unit(unit)
+        self._canvas.set_unit(unit)
+        for meas in self._session.all_measurements():
+            if meas.uses_default_scale and meas.spec.unit is not unit:
+                self._session.update_measurement(meas.uid, replace(meas.spec, unit=unit))
+        self._reload_current_page_overlays()
+        if self._editing_target is not None and self._editing_target[0] == "measurement":
+            cur = self._session.get_measurement(self._editing_target[1])
+            if cur is not None:
+                self._load_measurement_into_controls(cur.spec, cur.uses_default_scale)
+        self._refresh_overlays_list()
+        self._refresh_doc_info()
 
     def _on_calibration_segment_picked(self, p1: Point2D, p2: Point2D) -> None:
         length, ok = QInputDialog.getDouble(
@@ -2270,6 +2360,12 @@ class PdfViewerTab(QWidget):
             fill_color=fill_color if fill_color is not None else entry.spec.fill_color,
         )
         self._session.update_annotation(uid, updated)
+        if updated.kind is AnnotationKind.HIGHLIGHT:
+            self._canvas.set_highlight_defaults(
+                color=updated.fill_color,
+                width=updated.line_width,
+                opacity=updated.opacity,
+            )
         if entry.page_uid == self._current_page_uid():
             self._canvas.update_annotation_overlay(uid, updated)
         self._update_save_button_label()
@@ -2350,9 +2446,10 @@ class PdfViewerTab(QWidget):
         if entry is None:
             return
         unit_data = self._meas_unit_combo.currentData()
-        new_unit = unit_data if isinstance(unit_data, MeasureUnit) else entry.spec.unit
+        new_unit = _coerce_enum(unit_data, MeasureUnit, entry.spec.unit)
         ls_data = self._meas_line_style_combo.currentData()
-        new_style = ls_data if isinstance(ls_data, LineStyle) else LineStyle(ls_data)
+        new_style = _coerce_enum(ls_data, LineStyle, entry.spec.line_style)
+        unit_changed = new_unit is not entry.spec.unit
         raw_label = self._meas_label_edit.text().strip()
         raw_comment = self._meas_comment_edit.text().strip()
         updated = replace(
@@ -2368,8 +2465,16 @@ class PdfViewerTab(QWidget):
         if entry.page_uid == self._current_page_uid():
             self._canvas.update_measurement_overlay(uid, updated)
         if updated.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE):
-            self._meas_ref_spin.setSuffix(f" {new_unit.value}")
-            self._meas_exact_length_spin.setSuffix(f" {new_unit.value}")
+            self._syncing_controls = True
+            try:
+                self._meas_ref_spin.setSuffix(f" {new_unit.value}")
+                self._meas_exact_length_spin.setSuffix(f" {new_unit.value}")
+                if unit_changed:
+                    val = evaluate_measurement(updated)
+                    self._meas_ref_spin.setValue(max(0.001, val.value_in_unit))
+                    self._meas_exact_length_spin.setValue(max(0.001, val.value_in_unit))
+            finally:
+                self._syncing_controls = False
         self._refresh_overlays_list()
         self._update_save_button_label()
         self._refresh_doc_info()
@@ -2400,6 +2505,11 @@ class PdfViewerTab(QWidget):
             opacity=self._annot_opacity_spin.value() / 100.0,
         )
         self._session.update_annotation(uid, updated)
+        if updated.kind is AnnotationKind.HIGHLIGHT:
+            self._canvas.set_highlight_defaults(
+                width=updated.line_width,
+                opacity=updated.opacity,
+            )
         if entry.page_uid == self._current_page_uid():
             self._canvas.update_annotation_overlay(uid, updated)
         self._refresh_overlays_list()

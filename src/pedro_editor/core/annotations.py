@@ -93,9 +93,14 @@ class AnnotationSpec:
         if self.kind in (
             AnnotationKind.TEXT,
             AnnotationKind.CALLOUT,
-            AnnotationKind.HIGHLIGHT,
         ) and (width <= 0.0 or height <= 0.0):
             raise InvalidInputError(f"width and height must be > 0 for {self.kind.value}")
+        if (
+            self.kind is AnnotationKind.HIGHLIGHT
+            and len(self.points) < 2
+            and (width <= 0.0 or height <= 0.0)
+        ):
+            raise InvalidInputError("HIGHLIGHT requires positive width/height or >= 2 points.")
         if self.kind is AnnotationKind.ARROW and len(self.points) != 2:
             raise InvalidInputError("Arrow annotation requires exactly 2 points.")
 
@@ -273,11 +278,17 @@ def apply_annotations(
                 applied += 1
 
             elif spec.kind is AnnotationKind.HIGHLIGHT:
-                rect = pymupdf.Rect(spec.x, spec.y, spec.x + spec.width, spec.y + spec.height)
                 fill = spec.fill_color if spec.fill_color is not None else (1.0, 0.92, 0.2)
-                annot = page.add_rect_annot(rect)
-                annot.set_colors(stroke=None, fill=fill)
-                annot.set_border(width=0)
+                if len(spec.points) >= 2:
+                    stroke_pts = [[(p.x, p.y) for p in spec.points]]
+                    annot = page.add_ink_annot(stroke_pts)
+                    annot.set_colors(stroke=fill)
+                    annot.set_border(width=spec.line_width)
+                else:
+                    rect = pymupdf.Rect(spec.x, spec.y, spec.x + spec.width, spec.y + spec.height)
+                    annot = page.add_rect_annot(rect)
+                    annot.set_colors(stroke=None, fill=fill)
+                    annot.set_border(width=0)
                 annot.set_opacity(spec.opacity)
                 if spec.text:
                     annot.set_info(content=spec.text)
