@@ -5,6 +5,7 @@
 - **Current Stage:** Stage 1 — Core Engine & MVP
 - **Current Version:** `v0.1.0-m1` *(Milestone 1 COMPLETE)*
 - **Last Updated:** 2026-12-28
+- **Executive PDF Report (PL):** [`RAPORT_POSTEPU.pdf`](RAPORT_POSTEPU.pdf) *(source: [`progress_data.json`](progress_data.json))*
 
 ## Stage Progress
 
@@ -42,4 +43,4 @@
 
 | Version | Milestone | Date | Snapshot | Summary |
 | :--- | :--- | :--- | :--- | :--- |
-| `v0.1.0-m1` | M1 | 2026-12-28 | [`v0.1.0_M1_2026-12-28.md`](history/v0.1.0_M1_2026-12-28.md) | Core foundation, atomic I/O, synthetic fixtures, `PDF ↔ Images` (multi-page TIFF), DPI-aware annotation-safe compression (78 tests green). |
+| `v0.1.0-m1` | M1 | 2026-12-28 | [`v0.1.0_M1_2026-12-28.md`](history/v0.1.0_M1_2026-12-28.md) / [`PDF`](history/RAPORT_POSTEPU_v0.1.0_M1_2026-12-28.pdf) | Core foundation, atomic I/O, synthetic fixtures, `PDF ↔ Images` (multi-page TIFF), DPI-aware annotation-safe compression (78 tests green). |

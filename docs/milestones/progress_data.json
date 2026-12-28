@@ -1,0 +1,136 @@
+{
+  "project": "Pedro-Editor",
+  "version": "v0.1.0-m1",
+  "milestone": "Milestone 1 — Fundament, Konwersja i Kompresja",
+  "date": "2026-12-28",
+  "git_tag": "v0.1.0-m1",
+  "tests_summary": "78 / 78 testów automatycznych (PASS) • ruff: 0 błędów",
+  "stages": [
+    {
+      "name": "Etap 1: Rdzeń funkcjonalny i MVP (operacje PDF)",
+      "tasks": [
+        {
+          "id": 1,
+          "title": "Fundament projektu, środowisko i bezpieczny zapis plików",
+          "status": "done",
+          "subtasks": [
+            "Konfiguracja Python 3.13, uv, Git (main) oraz licencji AGPL-3.0-or-later.",
+            "Zasada nienaruszalności oryginału: blokada nadpisywania pliku wejściowego oraz zapis atomowy (z zachowaniem rozszerzenia).",
+            "Bezpieczne otwieranie PDF-ów (wykrywanie braku pliku, uszkodzeń, szyfrowania hasłem i pustego pliku) oraz walidator zakresów stron.",
+            "Generator syntetycznych plików testowych (skany, komentarze/formularze, A0, TIFF) i 26 testów jednostkowych."
+          ]
+        },
+        {
+          "id": 2,
+          "title": "Kompresja plików PDF",
+          "status": "done",
+          "subtasks": [
+            "Cztery presety: light (200 DPI), balanced (150 DPI), strong (110 DPI) oraz scan_grayscale (skany w skali szarości) z możliwością ręcznych parametrów.",
+            "Inteligentny downsampling obrazów (LANCZOS, bez powiększania) z pominięciem obrazów posiadających maskę przezroczystości (/SMask).",
+            "Pełne zachowanie komentarzy i adnotacji oraz raport rozmiaru przed/po (syntetyczny skan 34,3 MB → 95–334 KB, redukcja >99%).",
+            "Ochrona przed powiększaniem małych obrazów, opcja czyszczenia metadanych oraz 23 testy automatyczne."
+          ]
+        },
+        {
+          "id": 3,
+          "title": "Konwersja plików (PDF ↔ obrazy i inne formaty)",
+          "status": "done",
+          "subtasks": [
+            "Eksport PDF → PNG, JPG, TIFF i WEBP z wyborem DPI, jakości JPEG, prefiksu i zakresu stron.",
+            "Import obrazów (PNG, JPG, BMP, WEBP, wielostronicowe skany TIFF) → PDF z korektą orientacji EXIF i formatami auto/A4/A3/Letter.",
+            "Rozszerzalny rejestr konwerterów (ConverterRegistry) przygotowany pod kolejne formaty (np. dokumenty biurowe).",
+            "Wstępna walidacja ścieżek wyjściowych przed renderowaniem oraz 29 testów automatycznych."
+          ]
+        },
+        {
+          "id": 4,
+          "title": "Wycinanie, usuwanie i wyjmowanie stron (+ wykrywanie pustych stron)",
+          "status": "not_started",
+          "subtasks": []
+        },
+        {
+          "id": 5,
+          "title": "Dzielenie i łączenie plików PDF",
+          "status": "not_started",
+          "subtasks": []
+        },
+        {
+          "id": 6,
+          "title": "Obracanie stron (90°/180°/270°)",
+          "status": "not_started",
+          "subtasks": []
+        },
+        {
+          "id": 7,
+          "title": "Sortowanie i zmiana kolejności stron",
+          "status": "not_started",
+          "subtasks": []
+        },
+        {
+          "id": 8,
+          "title": "Spłaszczanie PDF (Flattening — adnotacje, formularze, warstwy)",
+          "status": "not_started",
+          "subtasks": []
+        },
+        {
+          "id": 9,
+          "title": "Interfejs CLI i toporne MVP okienkowe (PySide6)",
+          "status": "not_started",
+          "subtasks": []
+        }
+      ]
+    },
+    {
+      "name": "Etap 2: Okno edycji i narzędzia inżynierskie (PDF-XChange)",
+      "tasks": [
+        {
+          "id": 10,
+          "title": "Okno podglądu PDF (zoom, pan, miniatury, płynność dużych skanów A1/A0)",
+          "status": "not_started",
+          "subtasks": []
+        },
+        {
+          "id": 11,
+          "title": "Narzędzia pomiarowe (kalibracja skali, długości, powierzchnie, zapis na PDF)",
+          "status": "not_started",
+          "subtasks": []
+        },
+        {
+          "id": 12,
+          "title": "Stemple biurowo-budowlane (gotowe i własne tekstowe/PNG/SVG)",
+          "status": "not_started",
+          "subtasks": []
+        },
+        {
+          "id": 13,
+          "title": "Adnotacje, komentarze, zakładki, redakcja i Undo/Redo",
+          "status": "not_started",
+          "subtasks": []
+        }
+      ]
+    },
+    {
+      "name": "Etap 3: Pełna aplikacja, bezpieczeństwo Windows i Portfolio Release",
+      "tasks": [
+        {
+          "id": 14,
+          "title": "Nowoczesne UI/UX (drag-and-drop, tryb jasny/ciemny, skróty, praca w tle)",
+          "status": "not_started",
+          "subtasks": []
+        },
+        {
+          "id": 15,
+          "title": "Pełna integracja potoków pracy, szyfrowanie/hasła i opcjonalny OCR",
+          "status": "not_started",
+          "subtasks": []
+        },
+        {
+          "id": 16,
+          "title": "Instalator Windows 11 (Nuitka + Inno Setup/MSIX), CI/CD i README Portfolio",
+          "status": "not_started",
+          "subtasks": []
+        }
+      ]
+    }
+  ]
+}
