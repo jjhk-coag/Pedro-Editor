@@ -5,6 +5,12 @@ from pedro_editor.core.annotations import (
     AnnotationSpec,
     TextAlign,
     apply_annotations,
+    build_revision_cloud_points,
+    ellipse_polygon_points,
+    instantiate_custom_shape_points,
+    normalize_custom_shape_points,
+    rect_box_corners,
+    regular_polygon_points,
 )
 from pedro_editor.core.bookmarks import (
     BookmarkEntry,
@@ -26,6 +32,11 @@ from pedro_editor.core.convert import (
     create_default_registry,
     images_to_pdf,
     pdf_to_images,
+)
+from pedro_editor.core.custom_shapes import (
+    BUILTIN_CUSTOM_SHAPES,
+    CustomShapeDefinition,
+    CustomShapeLibrary,
 )
 from pedro_editor.core.exceptions import (
     CorruptedPdfError,
@@ -63,6 +74,7 @@ from pedro_editor.core.measure import (
     Point2D,
     ScaleCalibration,
     apply_measurements,
+    compute_angle,
     compute_distance,
     compute_polygon_area,
     compute_polyline_length,
@@ -114,6 +126,7 @@ from pedro_editor.core.watermark import (
 )
 
 __all__ = [
+    "BUILTIN_CUSTOM_SHAPES",
     "MM_PER_INCH",
     "MM_PER_PDF_POINT",
     "PDF_POINTS_PER_INCH",
@@ -129,6 +142,8 @@ __all__ = [
     "CompressionPreset",
     "ConverterRegistry",
     "CorruptedPdfError",
+    "CustomShapeDefinition",
+    "CustomShapeLibrary",
     "EmptyPdfError",
     "EncryptedPdfError",
     "FlattenConfig",
@@ -171,13 +186,16 @@ __all__ = [
     "apply_stamps",
     "apply_watermark",
     "atomic_output_path",
+    "build_revision_cloud_points",
     "compress_pdf",
+    "compute_angle",
     "compute_distance",
     "compute_polygon_area",
     "compute_polyline_length",
     "create_default_registry",
     "delete_pages",
     "detect_blank_pages",
+    "ellipse_polygon_points",
     "ensure_safe_output_dir",
     "ensure_safe_output_path",
     "evaluate_measurement",
@@ -186,12 +204,16 @@ __all__ = [
     "get_preset_stamp_color",
     "get_preset_stamp_text",
     "images_to_pdf",
+    "instantiate_custom_shape_points",
     "merge_pdfs",
+    "normalize_custom_shape_points",
     "normalize_toc_levels",
     "open_pdf",
     "parse_page_range",
     "pdf_to_images",
     "read_bookmarks",
+    "rect_box_corners",
+    "regular_polygon_points",
     "remove_blank_pages",
     "render_stamp_image",
     "reorder_pages",

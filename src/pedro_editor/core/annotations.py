@@ -12,17 +12,27 @@ import pymupdf
 
 from pedro_editor.core.exceptions import InvalidInputError, InvalidPageRangeError
 from pedro_editor.core.io_utils import atomic_output_path, ensure_safe_output_path, open_pdf
-from pedro_editor.core.measure import Point2D
+from pedro_editor.core.measure import LineStyle, Point2D
 from pedro_editor.core.models import MetricValue, OperationResult, OperationStatus
 
 
 class AnnotationKind(StrEnum):
-    """Supported PDF annotation types."""
+    """Supported PDF annotation and vector shape types."""
 
     TEXT = "text"
+    TYPEWRITER = "typewriter"
     CALLOUT = "callout"
     ARROW = "arrow"
+    LINE = "line"
     HIGHLIGHT = "highlight"
+    UNDERLINE = "underline"
+    STRIKETHROUGH = "strikethrough"
+    PENCIL = "pencil"
+    POLYLINE = "polyline"
+    POLYGON = "polygon"
+    RECT = "rect"
+    ELLIPSE = "ellipse"
+    CLOUD = "cloud"
     NOTE = "note"
 
 
@@ -79,9 +89,12 @@ class AnnotationSpec:
     text_align: TextAlign = TextAlign.LEFT
     bg_opacity: float = 0.85
     line_width: float = 1.5
+    line_style: LineStyle = LineStyle.SOLID
     rotation: float = 0.0
     opacity: float = 1.0
     author: str | None = None
+    sides: int = 0
+    custom_shape_name: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.page_number, bool) or self.page_number < 1:
@@ -92,17 +105,36 @@ class AnnotationSpec:
         height = _validate_finite(self.height, "height")
         if self.kind in (
             AnnotationKind.TEXT,
+            AnnotationKind.TYPEWRITER,
             AnnotationKind.CALLOUT,
+            AnnotationKind.RECT,
+            AnnotationKind.ELLIPSE,
         ) and (width <= 0.0 or height <= 0.0):
             raise InvalidInputError(f"width and height must be > 0 for {self.kind.value}")
         if (
-            self.kind is AnnotationKind.HIGHLIGHT
+            self.kind in (
+                AnnotationKind.HIGHLIGHT,
+                AnnotationKind.UNDERLINE,
+                AnnotationKind.STRIKETHROUGH,
+            )
             and len(self.points) < 2
             and (width <= 0.0 or height <= 0.0)
         ):
-            raise InvalidInputError("HIGHLIGHT requires positive width/height or >= 2 points.")
-        if self.kind is AnnotationKind.ARROW and len(self.points) != 2:
-            raise InvalidInputError("Arrow annotation requires exactly 2 points.")
+            raise InvalidInputError(
+                f"{self.kind.value} requires positive width/height or >= 2 points."
+            )
+        if self.kind in (AnnotationKind.ARROW, AnnotationKind.LINE) and len(self.points) != 2:
+            raise InvalidInputError(f"{self.kind.value} annotation requires exactly 2 points.")
+        if self.kind in (AnnotationKind.PENCIL, AnnotationKind.POLYLINE) and len(self.points) < 2:
+            raise InvalidInputError(f"{self.kind.value} requires at least 2 points.")
+        if (
+            self.kind in (AnnotationKind.POLYGON, AnnotationKind.CLOUD)
+            and len(self.points) < 3
+            and (width <= 0.0 or height <= 0.0)
+        ):
+            raise InvalidInputError(
+                f"{self.kind.value} requires at least 3 points or positive width/height."
+            )
 
         font_size = _validate_finite(self.font_size, "font_size")
         if font_size <= 0.0:
@@ -119,6 +151,8 @@ class AnnotationSpec:
             raise InvalidInputError(f"bg_opacity must be in [0.0, 1.0], got {bg_opacity!r}")
         if isinstance(self.text_align, str) and not isinstance(self.text_align, TextAlign):
             object.__setattr__(self, "text_align", TextAlign(self.text_align))
+        if isinstance(self.line_style, str) and not isinstance(self.line_style, LineStyle):
+            object.__setattr__(self, "line_style", LineStyle(self.line_style))
 
         color = _validate_color(self.color, "color")
         fill_color = (
@@ -156,6 +190,139 @@ def _pdf_text_align(align: TextAlign) -> int:
         TextAlign.JUSTIFY: pymupdf.TEXT_ALIGN_JUSTIFY,
     }
     return mapping.get(align, pymupdf.TEXT_ALIGN_LEFT)
+
+
+def _rotate_pt(cx: float, cy: float, px: float, py: float, rotation_deg: float) -> Point2D:
+    if abs(rotation_deg) < 1e-6:
+        return Point2D(px, py)
+    rad = math.radians(rotation_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    dx, dy = px - cx, py - cy
+    return Point2D(cx + dx * ca - dy * sa, cy + dx * sa + dy * ca)
+
+
+def rect_box_corners(
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    rotation_deg: float = 0.0,
+) -> tuple[Point2D, ...]:
+    """Return the 4 rotated corner points of a rectangle."""
+    cx, cy = x + width * 0.5, y + height * 0.5
+    raw = ((x, y), (x + width, y), (x + width, y + height), (x, y + height))
+    return tuple(_rotate_pt(cx, cy, px, py, rotation_deg) for px, py in raw)
+
+
+def regular_polygon_points(
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    sides: int,
+    rotation_deg: float = 0.0,
+) -> tuple[Point2D, ...]:
+    """Generate vertices of a regular ``sides``-gon inscribed in an ellipse."""
+    n = max(3, int(sides))
+    pts: list[Point2D] = []
+    for i in range(n):
+        ang = math.radians(-90.0 + rotation_deg + (360.0 * i) / n)
+        pts.append(Point2D(cx + rx * math.cos(ang), cy + ry * math.sin(ang)))
+    return tuple(pts)
+
+
+def ellipse_polygon_points(
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    rotation_deg: float = 0.0,
+    segments: int = 36,
+) -> tuple[Point2D, ...]:
+    """Approximate a rotated ellipse as a closed polygon for PDF export."""
+    cx, cy = x + width * 0.5, y + height * 0.5
+    rx, ry = width * 0.5, height * 0.5
+    n = max(12, int(segments))
+    pts: list[Point2D] = []
+    for i in range(n):
+        ang = 2.0 * math.pi * i / n
+        pts.append(
+            _rotate_pt(cx, cy, cx + rx * math.cos(ang), cy + ry * math.sin(ang), rotation_deg)
+        )
+    return tuple(pts)
+
+
+def build_revision_cloud_points(
+    vertices: Sequence[Point2D],
+    *,
+    arc_span: float = 16.0,
+) -> tuple[Point2D, ...]:
+    """Replace each edge of a closed polygon with outward-bulging revision cloud scallops."""
+    n = len(vertices)
+    if n < 3:
+        return tuple(vertices)
+    # Determine winding via signed area so scallops always bulge outward.
+    signed_area = 0.0
+    for i in range(n):
+        p0, p1 = vertices[i], vertices[(i + 1) % n]
+        signed_area += p0.x * p1.y - p1.x * p0.y
+    sign = 1.0 if signed_area >= 0.0 else -1.0
+
+    span = max(8.0, float(arc_span))
+    out: list[Point2D] = []
+    sub_steps = 5
+    for i in range(n):
+        p0, p1 = vertices[i], vertices[(i + 1) % n]
+        dx, dy = p1.x - p0.x, p1.y - p0.y
+        edge_len = math.hypot(dx, dy)
+        if edge_len < 1e-3:
+            continue
+        count = max(1, round(edge_len / span))
+        step_x, step_y = dx / count, dy / count
+        chord = edge_len / count
+        radius = chord * 0.5
+        nx, ny = (dy / edge_len) * sign, (-dx / edge_len) * sign
+        for c in range(count):
+            sx, sy = p0.x + step_x * c, p0.y + step_y * c
+            for s in range(sub_steps):
+                t = s / sub_steps
+                bulge = math.sin(t * math.pi) * radius
+                out.append(Point2D(sx + step_x * t + nx * bulge, sy + step_y * t + ny * bulge))
+    return tuple(out) if len(out) >= 3 else tuple(vertices)
+
+
+def normalize_custom_shape_points(
+    points: Sequence[Point2D],
+) -> tuple[tuple[float, float], ...]:
+    """Normalize a list of points into ``[0.0, 1.0] x [0.0, 1.0]`` coordinates."""
+    if not points:
+        return ()
+    min_x = min(p.x for p in points)
+    max_x = max(p.x for p in points)
+    min_y = min(p.y for p in points)
+    max_y = max(p.y for p in points)
+    span_x = max(1e-6, max_x - min_x)
+    span_y = max(1e-6, max_y - min_y)
+    return tuple(((p.x - min_x) / span_x, (p.y - min_y) / span_y) for p in points)
+
+
+def instantiate_custom_shape_points(
+    norm_points: Sequence[tuple[float, float]],
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+) -> tuple[Point2D, ...]:
+    """Map normalized ``[0..1]`` shape coordinates onto a target page rectangle."""
+    return tuple(Point2D(x + nx * width, y + ny * height) for nx, ny in norm_points)
+
+
+def _annot_border_kwargs(spec: AnnotationSpec) -> dict[str, object]:
+    if spec.line_style is LineStyle.DASHED:
+        return {"width": spec.line_width, "dashes": [6, 4]}
+    if spec.line_style is LineStyle.DOTTED:
+        return {"width": spec.line_width, "dashes": [2, 3]}
+    return {"width": spec.line_width}
 
 
 def _nearest_box_edge_point(rect: pymupdf.Rect, anchor: Point2D) -> pymupdf.Point:
@@ -289,6 +456,176 @@ def apply_annotations(
                     annot = page.add_rect_annot(rect)
                     annot.set_colors(stroke=None, fill=fill)
                     annot.set_border(width=0)
+                annot.set_opacity(spec.opacity)
+                if spec.text:
+                    annot.set_info(content=spec.text)
+                if spec.author:
+                    annot.set_info(title=spec.author)
+                annot.update()
+                applied += 1
+
+            elif spec.kind is AnnotationKind.TYPEWRITER:
+                rect = pymupdf.Rect(spec.x, spec.y, spec.x + spec.width, spec.y + spec.height)
+                rot = (round(spec.rotation / 90.0) * 90) % 360
+                fontname = _pdf_font_name(spec.bold, spec.italic)
+                align = _pdf_text_align(spec.text_align)
+                annot = page.add_freetext_annot(
+                    rect,
+                    spec.text or " ",
+                    fontsize=spec.font_size,
+                    fontname=fontname,
+                    text_color=spec.color,
+                    fill_color=None,
+                    align=align,
+                    rotate=rot,
+                )
+                annot.set_border(width=0)
+                annot.set_opacity(spec.opacity)
+                if spec.author:
+                    annot.set_info(title=spec.author)
+                annot.update()
+                applied += 1
+
+            elif spec.kind is AnnotationKind.LINE:
+                p1 = pymupdf.Point(spec.points[0].x, spec.points[0].y)
+                p2 = pymupdf.Point(spec.points[1].x, spec.points[1].y)
+                annot = page.add_line_annot(p1, p2)
+                annot.set_line_ends(pymupdf.PDF_ANNOT_LE_NONE, pymupdf.PDF_ANNOT_LE_NONE)
+                annot.set_colors(stroke=spec.color)
+                annot.set_border(**_annot_border_kwargs(spec))
+                annot.set_opacity(spec.opacity)
+                if spec.text:
+                    annot.set_info(content=spec.text)
+                if spec.author:
+                    annot.set_info(title=spec.author)
+                annot.update()
+                applied += 1
+
+            elif spec.kind in (AnnotationKind.UNDERLINE, AnnotationKind.STRIKETHROUGH):
+                if len(spec.points) == 2:
+                    p1 = pymupdf.Point(spec.points[0].x, spec.points[0].y)
+                    p2 = pymupdf.Point(spec.points[1].x, spec.points[1].y)
+                    annot = page.add_line_annot(p1, p2)
+                    annot.set_line_ends(pymupdf.PDF_ANNOT_LE_NONE, pymupdf.PDF_ANNOT_LE_NONE)
+                    annot.set_colors(stroke=spec.color)
+                    annot.set_border(width=spec.line_width)
+                else:
+                    rect = pymupdf.Rect(spec.x, spec.y, spec.x + spec.width, spec.y + spec.height)
+                    if spec.kind is AnnotationKind.UNDERLINE:
+                        annot = page.add_underline_annot(rect)
+                    else:
+                        annot = page.add_strikeout_annot(rect)
+                    annot.set_colors(stroke=spec.color)
+                annot.set_opacity(spec.opacity)
+                if spec.author:
+                    annot.set_info(title=spec.author)
+                annot.update()
+                applied += 1
+
+            elif spec.kind is AnnotationKind.PENCIL:
+                stroke_pts = [[(p.x, p.y) for p in spec.points]]
+                annot = page.add_ink_annot(stroke_pts)
+                annot.set_colors(stroke=spec.color)
+                annot.set_border(width=spec.line_width)
+                annot.set_opacity(spec.opacity)
+                if spec.text:
+                    annot.set_info(content=spec.text)
+                if spec.author:
+                    annot.set_info(title=spec.author)
+                annot.update()
+                applied += 1
+
+            elif spec.kind is AnnotationKind.POLYLINE:
+                annot = page.add_polyline_annot([(p.x, p.y) for p in spec.points])
+                annot.set_colors(stroke=spec.color)
+                annot.set_border(**_annot_border_kwargs(spec))
+                annot.set_opacity(spec.opacity)
+                if spec.text:
+                    annot.set_info(content=spec.text)
+                if spec.author:
+                    annot.set_info(title=spec.author)
+                annot.update()
+                applied += 1
+
+            elif spec.kind is AnnotationKind.RECT:
+                fill = spec.fill_color if (spec.fill_color and spec.bg_opacity > 0.01) else None
+                if abs(spec.rotation) < 1e-3:
+                    rect = pymupdf.Rect(spec.x, spec.y, spec.x + spec.width, spec.y + spec.height)
+                    annot = page.add_rect_annot(rect)
+                else:
+                    corners = rect_box_corners(
+                        spec.x, spec.y, spec.width, spec.height, spec.rotation
+                    )
+                    annot = page.add_polygon_annot([(p.x, p.y) for p in corners])
+                annot.set_colors(stroke=spec.color, fill=fill)
+                annot.set_border(**_annot_border_kwargs(spec))
+                annot.set_opacity(spec.opacity)
+                if spec.text:
+                    annot.set_info(content=spec.text)
+                if spec.author:
+                    annot.set_info(title=spec.author)
+                annot.update()
+                applied += 1
+
+            elif spec.kind is AnnotationKind.ELLIPSE:
+                fill = spec.fill_color if (spec.fill_color and spec.bg_opacity > 0.01) else None
+                if abs(spec.rotation) < 1e-3:
+                    rect = pymupdf.Rect(spec.x, spec.y, spec.x + spec.width, spec.y + spec.height)
+                    annot = page.add_circle_annot(rect)
+                else:
+                    pts = ellipse_polygon_points(
+                        spec.x, spec.y, spec.width, spec.height, spec.rotation
+                    )
+                    annot = page.add_polygon_annot([(p.x, p.y) for p in pts])
+                annot.set_colors(stroke=spec.color, fill=fill)
+                annot.set_border(**_annot_border_kwargs(spec))
+                annot.set_opacity(spec.opacity)
+                if spec.text:
+                    annot.set_info(content=spec.text)
+                if spec.author:
+                    annot.set_info(title=spec.author)
+                annot.update()
+                applied += 1
+
+            elif spec.kind is AnnotationKind.POLYGON:
+                fill = spec.fill_color if (spec.fill_color and spec.bg_opacity > 0.01) else None
+                if len(spec.points) >= 3:
+                    poly_pts = spec.points
+                elif spec.sides >= 3:
+                    poly_pts = regular_polygon_points(
+                        spec.x + spec.width * 0.5,
+                        spec.y + spec.height * 0.5,
+                        spec.width * 0.5,
+                        spec.height * 0.5,
+                        spec.sides,
+                        spec.rotation,
+                    )
+                else:
+                    poly_pts = rect_box_corners(
+                        spec.x, spec.y, spec.width, spec.height, spec.rotation
+                    )
+                annot = page.add_polygon_annot([(p.x, p.y) for p in poly_pts])
+                annot.set_colors(stroke=spec.color, fill=fill)
+                annot.set_border(**_annot_border_kwargs(spec))
+                annot.set_opacity(spec.opacity)
+                if spec.text:
+                    annot.set_info(content=spec.text)
+                if spec.author:
+                    annot.set_info(title=spec.author)
+                annot.update()
+                applied += 1
+
+            elif spec.kind is AnnotationKind.CLOUD:
+                fill = spec.fill_color if (spec.fill_color and spec.bg_opacity > 0.01) else None
+                base_verts = (
+                    spec.points
+                    if len(spec.points) >= 3
+                    else rect_box_corners(spec.x, spec.y, spec.width, spec.height, spec.rotation)
+                )
+                scallops = build_revision_cloud_points(base_verts)
+                annot = page.add_polygon_annot([(p.x, p.y) for p in scallops])
+                annot.set_colors(stroke=spec.color, fill=fill)
+                annot.set_border(**_annot_border_kwargs(spec))
                 annot.set_opacity(spec.opacity)
                 if spec.text:
                     annot.set_info(content=spec.text)

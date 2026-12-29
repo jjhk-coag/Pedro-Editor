@@ -36,6 +36,7 @@ class MeasurementKind(StrEnum):
     DISTANCE = "distance"
     POLYLINE = "polyline"
     AREA = "area"
+    ANGLE = "angle"
 
 
 class LineStyle(StrEnum):
@@ -193,6 +194,10 @@ class MeasurementSpec:
             raise InvalidInputError(
                 f"AREA measurement requires at least 3 points, got {len(pts)}"
             )
+        if self.kind is MeasurementKind.ANGLE and len(pts) != 3:
+            raise InvalidInputError(
+                f"ANGLE measurement requires exactly 3 points (A, vertex, B), got {len(pts)}"
+            )
 
         lw = _validate_positive_number(self.line_width, "line_width")
         object.__setattr__(self, "line_width", lw)
@@ -316,12 +321,39 @@ def compute_polygon_area(
     )
 
 
+def compute_angle(
+    p_a: Point2D,
+    p_vertex: Point2D,
+    p_b: Point2D,
+) -> MeasurementValue:
+    """Compute the interior angle in degrees at ``p_vertex`` between rays to ``p_a`` and ``p_b``."""
+    ux, uy = p_a.x - p_vertex.x, p_a.y - p_vertex.y
+    vx, vy = p_b.x - p_vertex.x, p_b.y - p_vertex.y
+    lu = math.hypot(ux, uy)
+    lv = math.hypot(vx, vy)
+    if lu <= 1e-9 or lv <= 1e-9:
+        deg = 0.0
+    else:
+        cos_t = max(-1.0, min(1.0, (ux * vx + uy * vy) / (lu * lv)))
+        deg = math.degrees(math.acos(cos_t))
+    return MeasurementValue(
+        kind=MeasurementKind.ANGLE,
+        value_mm=deg,
+        value_in_unit=deg,
+        unit=MeasureUnit.M,
+        unit_suffix="°",
+        formatted=f"{deg:.1f}°",
+    )
+
+
 def evaluate_measurement(spec: MeasurementSpec) -> MeasurementValue:
     """Evaluate a :class:`MeasurementSpec` into a :class:`MeasurementValue`."""
     if spec.kind is MeasurementKind.DISTANCE:
         return compute_distance(spec.points[0], spec.points[1], spec.calibration, spec.unit)
     if spec.kind is MeasurementKind.POLYLINE:
         return compute_polyline_length(spec.points, spec.calibration, spec.unit)
+    if spec.kind is MeasurementKind.ANGLE:
+        return compute_angle(spec.points[0], spec.points[1], spec.points[2])
     return compute_polygon_area(spec.points, spec.calibration, spec.unit)
 
 
@@ -330,6 +362,9 @@ def _compute_anchor(spec: MeasurementSpec) -> tuple[float, float]:
     if spec.kind is MeasurementKind.DISTANCE:
         p1, p2 = spec.points
         return (0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y))
+    if spec.kind is MeasurementKind.ANGLE:
+        p_v = spec.points[1]
+        return (p_v.x, p_v.y)
     if spec.kind is MeasurementKind.POLYLINE:
         mid_idx = len(spec.points) // 2
         p_mid = spec.points[mid_idx]
@@ -477,7 +512,7 @@ def apply_measurements(
                 annot.set_info(title=spec.author, content=content_text)
                 annot.update()
                 annotations_added += 1
-            elif spec.kind is MeasurementKind.POLYLINE:
+            elif spec.kind in (MeasurementKind.POLYLINE, MeasurementKind.ANGLE):
                 annot = page.add_polyline_annot([(p.x, p.y) for p in spec.points])
                 annot.set_colors(stroke=spec.color)
                 annot.set_border(**_border_kwargs(spec))
