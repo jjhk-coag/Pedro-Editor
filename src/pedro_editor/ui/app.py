@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QThreadPool, QUrl
+from PySide6.QtCore import QSettings, QSize, Qt, QThreadPool, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -74,6 +75,11 @@ from pedro_editor.core import (
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.icons import get_icon
 from pedro_editor.ui.preferences import AppPreferences, ThemeMode
+from pedro_editor.ui.processing_preview import (
+    DropFileListWidget,
+    DropLineEdit,
+    PdfProcessingPreviewPane,
+)
 from pedro_editor.ui.shortcuts_dialog import ShortcutsDialog
 from pedro_editor.ui.theme import apply_theme
 from pedro_editor.ui.viewer import PdfViewerTab
@@ -229,6 +235,8 @@ class MainWindow(QMainWindow):
         else:
             self._dark_theme = self._theme_mode is ThemeMode.DARK
         self._refresh_tab_and_header_icons()
+        if hasattr(self, "_proc_preview_pane"):
+            self._proc_preview_pane.apply_theme(self._dark_theme)
         if hasattr(self, "_viewer_tab"):
             self._viewer_tab.apply_theme(self._dark_theme)
 
@@ -429,15 +437,19 @@ class MainWindow(QMainWindow):
             for idx, key in enumerate(tab_keys[1:], start=1):
                 btn = self._proc_tool_buttons.get(idx)
                 if btn is not None:
-                    btn.setText(self._t(key))
+                    label = self._t(key)
+                    btn.setText(label)
+                    btn.setToolTip(label)
         if hasattr(self, "_use_open_pdf_btn"):
-            self._use_open_pdf_btn.setText(self._t("ribbon_use_open_pdf"))
+            lbl_u = self._t("ribbon_use_open_pdf")
+            self._use_open_pdf_btn.setText(lbl_u)
+            self._use_open_pdf_btn.setToolTip(lbl_u)
+        if hasattr(self, "_proc_preview_pane"):
+            self._proc_preview_pane.retranslate_ui(self._lang)
 
         if hasattr(self, "_toggle_report_btn"):
             self._update_report_toggle_text()
 
-        self._header_title.setText(self._t("app_title"))
-        self._header_subtitle.setText(self._t("header_subtitle"))
         if self._active_worker is not None:
             self._busy_label.setText(self._t("running"))
         else:
@@ -452,24 +464,14 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         root_layout = QVBoxLayout(central)
         root_layout.setContentsMargins(10, 10, 10, 10)
-        root_layout.setSpacing(8)
+        root_layout.setContentsMargins(6, 4, 6, 4)
+        root_layout.setSpacing(4)
 
-        # Header bar
-        header = QHBoxLayout()
-        title_box = QVBoxLayout()
-        title_box.setSpacing(2)
-        self._header_title = QLabel()
-        font = self._header_title.font()
-        font.setPointSize(14)
-        font.setBold(True)
-        self._header_title.setFont(font)
-        self._header_subtitle = QLabel()
-        self._header_subtitle.setProperty("muted", True)
-        title_box.addWidget(self._header_title)
-        title_box.addWidget(self._header_subtitle)
-        header.addLayout(title_box, stretch=1)
-
-        header.addWidget(self._make_label("theme_label"))
+        # Compact utility controls mounted in the Ribbon's top-right corner
+        corner = QWidget()
+        corner_layout = QHBoxLayout(corner)
+        corner_layout.setContentsMargins(0, 0, 2, 0)
+        corner_layout.setSpacing(4)
         self._theme_combo = QComboBox()
         self._bind_combo(
             self._theme_combo,
@@ -483,13 +485,15 @@ class MainWindow(QMainWindow):
         if t_idx >= 0:
             self._theme_combo.setCurrentIndex(t_idx)
         self._theme_combo.currentIndexChanged.connect(self._on_theme_changed)
-        header.addWidget(self._theme_combo)
+        corner_layout.addWidget(self._theme_combo)
 
-        self._shortcuts_btn = self._make_button("shortcuts_btn")
+        self._shortcuts_btn = QToolButton()
+        self._shortcuts_btn.setIconSize(QSize(16, 16))
+        self._shortcuts_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._shortcuts_btn.setToolTip(self._t("shortcuts_btn"))
         self._shortcuts_btn.clicked.connect(self.show_shortcuts_dialog)
-        header.addWidget(self._shortcuts_btn)
+        corner_layout.addWidget(self._shortcuts_btn)
 
-        header.addWidget(self._make_label("language_label"))
         self._lang_combo = QComboBox()
         self._lang_combo.addItem(tr("lang_pl", self._lang), "pl")
         self._lang_combo.addItem(tr("lang_en", self._lang), "en")
@@ -497,8 +501,7 @@ class MainWindow(QMainWindow):
         self._lang_combo.setCurrentIndex(init_idx if init_idx >= 0 else 0)
         self._bind_combo(self._lang_combo, [("lang_pl", "pl"), ("lang_en", "en")])
         self._lang_combo.currentIndexChanged.connect(self._on_language_changed)
-        header.addWidget(self._lang_combo)
-        root_layout.addLayout(header)
+        corner_layout.addWidget(self._lang_combo)
 
         # Tabs (tab bar hidden; driven cleanly by the 4-tab PDF-XChange Ribbon)
         self._tabs = QTabWidget()
@@ -521,11 +524,15 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(_wrap_in_scroll_area(self._build_watermark_tab()), "")
         self._tabs.tabBar().setVisible(False)
 
-        # Unified 4-tab PDF-XChange Ribbon: Home | Comment | Measure | PDF Processing
+        # Unified 4-tab PDF-XChange Ribbon (2-row icon-only layout, 0.25s tooltips)
         self._ribbon_processing = QWidget()
-        proc_bar = QHBoxLayout(self._ribbon_processing)
-        proc_bar.setContentsMargins(6, 3, 6, 3)
-        proc_bar.setSpacing(4)
+        proc_outer = QVBoxLayout(self._ribbon_processing)
+        proc_outer.setContentsMargins(4, 2, 4, 2)
+        proc_outer.setSpacing(2)
+        proc_r1 = QHBoxLayout()
+        proc_r1.setSpacing(3)
+        proc_r2 = QHBoxLayout()
+        proc_r2.setSpacing(3)
         self._proc_group = QButtonGroup(self)
         self._proc_group.setExclusive(True)
         self._proc_tool_buttons: dict[int, QToolButton] = {}
@@ -533,30 +540,54 @@ class MainWindow(QMainWindow):
         for tab_idx in range(1, 9):
             pbtn = QToolButton()
             pbtn.setCheckable(True)
-            pbtn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            pbtn.setIconSize(QSize(18, 18))
+            pbtn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
             self._proc_group.addButton(pbtn, tab_idx)
             self._proc_tool_buttons[tab_idx] = pbtn
-            proc_bar.addWidget(pbtn)
+            (proc_r1 if tab_idx <= 4 else proc_r2).addWidget(pbtn)
             pbtn.clicked.connect(
                 lambda _checked=False, idx=tab_idx: self._select_processing_tool(idx)
             )
         self._proc_tool_buttons[1].setChecked(True)
-        proc_bar.addStretch(1)
+        proc_r1.addStretch(1)
         self._use_open_pdf_btn = QToolButton()
-        self._use_open_pdf_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._use_open_pdf_btn.setIconSize(QSize(18, 18))
+        self._use_open_pdf_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._use_open_pdf_btn.clicked.connect(self._prefill_active_tool_with_open_pdf)
-        proc_bar.addWidget(self._use_open_pdf_btn)
+        proc_r2.addWidget(self._use_open_pdf_btn)
+        proc_r2.addStretch(1)
+        proc_outer.addLayout(proc_r1)
+        proc_outer.addLayout(proc_r2)
 
         self._ribbon = QTabWidget()
-        self._ribbon.setMaximumHeight(74)
+        self._ribbon.setMaximumHeight(98)
+        self._ribbon.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._ribbon.addTab(self._viewer_tab.ribbon_home_widget, "")
         self._ribbon.addTab(self._viewer_tab.ribbon_comment_widget, "")
         self._ribbon.addTab(self._viewer_tab.ribbon_measure_widget, "")
         self._ribbon.addTab(self._ribbon_processing, "")
         self._ribbon.currentChanged.connect(self._on_ribbon_tab_changed)
 
+        # Shared single-window preview & page-selection pane for PDF Processing tools
+        self._proc_preview_pane = PdfProcessingPreviewPane(self._lang)
+        self._proc_preview_pane.setVisible(False)
+        self._proc_preview_pane.pages_selection_changed.connect(self._on_proc_pages_selected)
+        self._proc_preview_pane.pdf_dropped.connect(self._on_proc_pdf_dropped)
+
+        self._body_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._body_splitter.addWidget(self._proc_preview_pane)
+        self._body_splitter.addWidget(self._tabs)
+        self._body_splitter.setStretchFactor(0, 1)
+        self._body_splitter.setStretchFactor(1, 1)
+        self._body_splitter.setSizes([560, 680])
+        self._tabs.currentChanged.connect(
+            lambda idx: self._proc_preview_pane.setVisible(idx >= 1)
+        )
+
+        self._wire_processing_input_previews()
+
         root_layout.addWidget(self._ribbon)
-        root_layout.addWidget(self._tabs, stretch=1)
+        root_layout.addWidget(self._body_splitter, stretch=1)
 
         # Compact collapsible bottom status bar
         status_container = QWidget()
@@ -656,7 +687,7 @@ class MainWindow(QMainWindow):
         grp = self._make_group("compress_group")
         form = QFormLayout(grp)
 
-        self._comp_in = QLineEdit()
+        self._comp_in = DropLineEdit((".pdf",))
         self._comp_out = QLineEdit()
         form.addRow(
             self._make_label("input_pdf"),
@@ -770,7 +801,7 @@ class MainWindow(QMainWindow):
         p2i_grp = self._make_group("convert_pdf_to_img_group")
         p2i_form = QFormLayout(p2i_grp)
 
-        self._p2i_in = QLineEdit()
+        self._p2i_in = DropLineEdit((".pdf",))
         self._p2i_out_dir = QLineEdit()
         p2i_form.addRow(
             self._make_label("input_pdf"),
@@ -825,7 +856,9 @@ class MainWindow(QMainWindow):
         i2p_grp = self._make_group("convert_img_to_pdf_group")
         i2p_form = QFormLayout(i2p_grp)
 
-        self._i2p_list = QListWidget()
+        self._i2p_list = DropFileListWidget(
+            (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp")
+        )
         self._i2p_list.setMaximumHeight(110)
         i2p_btns = QHBoxLayout()
         add_img_btn = self._make_button("browse_files")
@@ -932,7 +965,7 @@ class MainWindow(QMainWindow):
         grp = self._make_group("pages_group")
         form = QFormLayout(grp)
 
-        self._pages_in = QLineEdit()
+        self._pages_in = DropLineEdit((".pdf",))
         self._pages_out = QLineEdit()
         form.addRow(
             self._make_label("input_pdf"),
@@ -1057,7 +1090,7 @@ class MainWindow(QMainWindow):
         # Split
         split_grp = self._make_group("split_group")
         s_form = QFormLayout(split_grp)
-        self._split_in = QLineEdit()
+        self._split_in = DropLineEdit((".pdf",))
         self._split_out_dir = QLineEdit()
         s_form.addRow(
             self._make_label("input_pdf"),
@@ -1106,7 +1139,7 @@ class MainWindow(QMainWindow):
         merge_grp = self._make_group("merge_group")
         m_form = QFormLayout(merge_grp)
 
-        self._merge_list = QListWidget()
+        self._merge_list = DropFileListWidget((".pdf",))
         self._merge_list.setMaximumHeight(120)
         m_btns = QHBoxLayout()
         add_pdf_btn = self._make_button("browse_files")
@@ -1201,7 +1234,7 @@ class MainWindow(QMainWindow):
         grp = self._make_group("rotate_group")
         form = QFormLayout(grp)
 
-        self._rot_in = QLineEdit()
+        self._rot_in = DropLineEdit((".pdf",))
         self._rot_out = QLineEdit()
         form.addRow(
             self._make_label("input_pdf"),
@@ -1269,7 +1302,7 @@ class MainWindow(QMainWindow):
         grp = self._make_group("reorder_group")
         form = QFormLayout(grp)
 
-        self._reord_in = QLineEdit()
+        self._reord_in = DropLineEdit((".pdf",))
         self._reord_out = QLineEdit()
         form.addRow(
             self._make_label("input_pdf"),
@@ -1331,7 +1364,7 @@ class MainWindow(QMainWindow):
         grp = self._make_group("flatten_group")
         form = QFormLayout(grp)
 
-        self._flat_in = QLineEdit()
+        self._flat_in = DropLineEdit((".pdf",))
         self._flat_out = QLineEdit()
         form.addRow(
             self._make_label("input_pdf"),
@@ -1414,7 +1447,7 @@ class MainWindow(QMainWindow):
         # Watermark group
         wm_grp = self._make_group("watermark_group")
         wm_form = QFormLayout(wm_grp)
-        self._wm_in = QLineEdit()
+        self._wm_in = DropLineEdit((".pdf",))
         self._wm_out = QLineEdit()
         wm_form.addRow(
             self._make_label("input_pdf"),
@@ -1470,7 +1503,7 @@ class MainWindow(QMainWindow):
         # Page Numbering group
         num_grp = self._make_group("numbers_group")
         num_form = QFormLayout(num_grp)
-        self._num_in = QLineEdit()
+        self._num_in = DropLineEdit((".pdf",))
         self._num_out = QLineEdit()
         num_form.addRow(
             self._make_label("input_pdf"),
@@ -1694,24 +1727,82 @@ class MainWindow(QMainWindow):
             return
         super().dragMoveEvent(event)
 
+    def _wire_processing_input_previews(self) -> None:
+        for edit in (
+            self._comp_in,
+            self._p2i_in,
+            self._pages_in,
+            self._split_in,
+            self._rot_in,
+            self._reord_in,
+            self._flat_in,
+            self._wm_in,
+            self._num_in,
+        ):
+            edit.textChanged.connect(self._on_proc_input_text_changed)
+
+    def _on_proc_input_text_changed(self, text: str) -> None:
+        cleaned = text.strip()
+        if cleaned and Path(cleaned).suffix.lower() == ".pdf" and Path(cleaned).is_file():
+            self._proc_preview_pane.load_pdf(cleaned)
+
+    def _on_proc_pdf_dropped(self, pdf_path: Path) -> None:
+        idx = self._tabs.currentIndex()
+        in_map: dict[int, QLineEdit] = {
+            1: self._comp_in,
+            2: self._p2i_in,
+            3: self._pages_in,
+            4: self._split_in,
+            5: self._rot_in,
+            6: self._reord_in,
+            7: self._flat_in,
+            8: self._wm_in,
+        }
+        target = in_map.get(idx)
+        if target is not None:
+            target.setText(str(pdf_path))
+
+    def _on_proc_pages_selected(self, spec: str) -> None:
+        idx = self._tabs.currentIndex()
+        if idx == 2:
+            self._p2i_pages.setText(spec)
+        elif idx == 3:
+            self._pages_spec.setText(spec)
+        elif idx == 4:
+            self._split_ranges.setText(spec.replace(",", ";"))
+        elif idx == 5:
+            self._rot_pages.setText(spec)
+        elif idx == 6:
+            pages = self._proc_preview_pane.selected_pages_1based()
+            if pages:
+                self._reord_order.setText(",".join(str(p) for p in pages))
+        elif idx == 8:
+            self._wm_pages.setText(spec)
+            self._num_pages.setText(spec)
+
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
-        """Open a dropped local PDF file in Tab 0 (Viewer & Editor)."""
+        """Route dropped PDFs to the active Processing studio or a new Viewer document tab."""
         pdf_path = extract_dropped_pdf(event.mimeData().urls())
         if pdf_path is not None:
             event.acceptProposedAction()
-            self._tabs.setCurrentIndex(0)
-            try:
-                self._viewer_tab.open_document(pdf_path)
-            except Exception as exc:
-                self._on_task_failed(str(exc))
+            if self._ribbon.currentIndex() == 3 or self._tabs.currentIndex() >= 1:
+                self._proc_preview_pane.load_pdf(pdf_path)
+                self._on_proc_pdf_dropped(pdf_path)
+            else:
+                self._tabs.setCurrentIndex(0)
+                try:
+                    self._viewer_tab.open_document(pdf_path)
+                except Exception as exc:
+                    self._on_task_failed(str(exc))
             return
         super().dropEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        """Persist window/workspace preferences and close any open PDF handle cleanly."""
+        """Persist window/workspace preferences and close all open PDF handles cleanly."""
         self._prefs.set_window_geometry(bytes(self.saveGeometry()))
         self._prefs.set_workspace_state(self._viewer_tab.save_workspace_state())
-        self._viewer_tab.close_document()
+        self._proc_preview_pane.close_document()
+        self._viewer_tab.close_all_documents()
         super().closeEvent(event)
 
 
