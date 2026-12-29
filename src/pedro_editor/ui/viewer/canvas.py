@@ -15,6 +15,7 @@ from PySide6.QtGui import (
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
+    QFont,
     QKeyEvent,
     QMouseEvent,
     QPainter,
@@ -27,9 +28,12 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QGraphicsEllipseItem,
     QGraphicsItem,
+    QGraphicsLineItem,
     QGraphicsPathItem,
     QGraphicsPolygonItem,
+    QGraphicsRectItem,
     QGraphicsScene,
+    QGraphicsSimpleTextItem,
     QGraphicsView,
     QStyleOptionGraphicsItem,
     QWidget,
@@ -47,6 +51,8 @@ from pedro_editor.core.redaction import RedactionBox
 from pedro_editor.core.stamps import StampSpec
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
 from pedro_editor.ui.viewer.transform_handles import (
+    GridSnapMode,
+    InteractionCallbacks,
     SelectableMeasurementItem,
     TransformableAnnotationItem,
     TransformableRedactionItem,
@@ -239,10 +245,13 @@ class PdfCanvasView(QGraphicsView):
     selection_cleared = Signal()
     context_menu_requested = Signal(object, object)
     delete_selected_requested = Signal()
+    copy_requested = Signal()
+    duplicate_requested = Signal()
     paste_requested = Signal()
     group_requested = Signal()
     ungroup_requested = Signal()
     lock_toggle_requested = Signal()
+    mode_shortcut_requested = Signal(object)
     pdf_file_dropped = Signal(Path)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -279,12 +288,25 @@ class PdfCanvasView(QGraphicsView):
 
         self._draft_points: list[Point2D] = []
         self._draft_preview_items: list[QGraphicsItem] = []
+        self._guide_items: list[QGraphicsLineItem] = []
+        self._hud_bg_item: QGraphicsRectItem | None = None
+        self._hud_text_item: QGraphicsSimpleTextItem | None = None
+        self._grid_mode: GridSnapMode = GridSnapMode.OBJECT
         self._middle_panning = False
         self._highlight_drawing = False
         self._highlight_snap_ctrl = False
         self._highlight_color: tuple[float, float, float] = (1.0, 0.92, 0.2)
         self._highlight_width: float = 16.0
         self._highlight_opacity: float = 0.35
+
+        self._interaction_callbacks = InteractionCallbacks(
+            get_grid_mode=lambda: self._grid_mode,
+            get_other_rects=self.get_other_overlay_rects,
+            show_guides=self.show_snap_guides,
+            clear_guides=self.clear_snap_guides,
+            show_hud=self.show_hud,
+            hide_hud=self.hide_hud,
+        )
 
         self._scene.selectionChanged.connect(self._on_scene_selection_changed)
 
@@ -306,6 +328,98 @@ class PdfCanvasView(QGraphicsView):
     def page_item(self) -> TiledPageItem | None:
         """Currently loaded tiled page item, if any."""
         return self._page_item
+
+    @property
+    def grid_mode(self) -> GridSnapMode:
+        """Active Ctrl grid snapping frame (object-rotated or global page)."""
+        return self._grid_mode
+
+    def set_grid_mode(self, mode: GridSnapMode) -> None:
+        """Switch Ctrl grid snapping between object-relative and global page grid."""
+        self._grid_mode = mode
+
+    def set_theme(self, dark: bool) -> None:
+        """Update canvas background brush for light or dark theme."""
+        self._scene.setBackgroundBrush(QColor("#262A33") if dark else QColor("#DCE1E8"))
+
+    def show_snap_guides(
+        self,
+        segments: Sequence[tuple[QPointF, QPointF]],
+        color: QColor,
+    ) -> None:
+        """Display temporary dashed snap guide lines over the page."""
+        self.clear_snap_guides()
+        pen = QPen(color, 1.1, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        for p0, p1 in segments:
+            line = QGraphicsLineItem(p0.x(), p0.y(), p1.x(), p1.y())
+            line.setPen(pen)
+            line.setZValue(900.0)
+            self._scene.addItem(line)
+            self._guide_items.append(line)
+
+    def clear_snap_guides(self) -> None:
+        """Remove any temporary snap guide lines from the scene."""
+        for item in self._guide_items:
+            self._scene.removeItem(item)
+        self._guide_items.clear()
+
+    def show_hud(self, scene_pos: QPointF, text: str) -> None:
+        """Show a compact screen-space HUD readout badge near ``scene_pos``."""
+        if self._hud_bg_item is None or self._hud_text_item is None:
+            self._hud_bg_item = QGraphicsRectItem()
+            self._hud_bg_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            self._hud_bg_item.setPen(QPen(QColor(25, 118, 210, 210), 1.0))
+            self._hud_bg_item.setBrush(QBrush(QColor(20, 24, 32, 230)))
+            self._hud_bg_item.setZValue(1000.0)
+            self._hud_text_item = QGraphicsSimpleTextItem(self._hud_bg_item)
+            font = QFont()
+            font.setPointSize(9)
+            font.setBold(True)
+            self._hud_text_item.setFont(font)
+            self._hud_text_item.setBrush(QBrush(QColor(245, 248, 255)))
+            self._scene.addItem(self._hud_bg_item)
+
+        self._hud_text_item.setText(text)
+        t_rect = self._hud_text_item.boundingRect()
+        pad_x, pad_y = 6.0, 3.0
+        self._hud_text_item.setPos(14.0 + pad_x, -t_rect.height() - 10.0 + pad_y)
+        self._hud_bg_item.setRect(
+            14.0,
+            -t_rect.height() - 10.0,
+            t_rect.width() + pad_x * 2.0,
+            t_rect.height() + pad_y * 2.0,
+        )
+        self._hud_bg_item.setPos(scene_pos)
+        self._hud_bg_item.setVisible(True)
+
+    def hide_hud(self) -> None:
+        """Hide the live HUD readout badge."""
+        if self._hud_bg_item is not None:
+            self._hud_bg_item.setVisible(False)
+
+    def get_other_overlay_rects(
+        self,
+        exclude_kind: str,
+        exclude_uid: int,
+        exclude_group_id: int | None,
+    ) -> list[QRectF]:
+        """Return content scene rects of other overlays for magnetic edge snapping."""
+        rects: list[QRectF] = []
+        stores = (
+            ("measurement", self._measurement_items),
+            ("stamp", self._stamp_items),
+            ("annotation", self._annotation_items),
+            ("redaction", self._redaction_items),
+        )
+        for kind, store in stores:
+            for uid, item in store.items():
+                if kind == exclude_kind and uid == exclude_uid:
+                    continue
+                if exclude_group_id is not None and item.group_id == exclude_group_id:
+                    continue
+                rects.append(item.scene_content_rect())
+        return rects
 
     def _apply_mode_cursor(self) -> None:
         if self._mode is ViewerMode.PAN:
@@ -475,6 +589,7 @@ class PdfCanvasView(QGraphicsView):
         item.setZValue(10.0 + z_order * 0.01)
         item.set_locked(locked)
         item.set_group_id(group_id)
+        item.set_interaction_callbacks(self._interaction_callbacks)
         item.spec_changed.connect(self.measurement_changed.emit)
         item.spec_preview.connect(self.measurement_preview.emit)
         item.edit_requested.connect(self.element_edit_requested.emit)
@@ -505,6 +620,7 @@ class PdfCanvasView(QGraphicsView):
         item.setZValue(10.0 + z_order * 0.01)
         item.set_locked(locked)
         item.set_group_id(group_id)
+        item.set_interaction_callbacks(self._interaction_callbacks)
         item.spec_changed.connect(self.stamp_changed.emit)
         item.edit_requested.connect(self.element_edit_requested.emit)
         self._stamp_items[uid] = item
@@ -534,6 +650,7 @@ class PdfCanvasView(QGraphicsView):
         item.setZValue(10.0 + z_order * 0.01)
         item.set_locked(locked)
         item.set_group_id(group_id)
+        item.set_interaction_callbacks(self._interaction_callbacks)
         item.spec_changed.connect(self.annotation_changed.emit)
         item.edit_requested.connect(self.element_edit_requested.emit)
         self._annotation_items[uid] = item
@@ -562,6 +679,7 @@ class PdfCanvasView(QGraphicsView):
         item.setZValue(50.0 + z_order * 0.01)
         item.set_locked(locked)
         item.set_group_id(group_id)
+        item.set_interaction_callbacks(self._interaction_callbacks)
         item.spec_changed.connect(self.redaction_changed.emit)
         item.edit_requested.connect(self.element_edit_requested.emit)
         self._redaction_items[uid] = item
@@ -692,6 +810,40 @@ class PdfCanvasView(QGraphicsView):
         self._highlight_drawing = False
         self._highlight_snap_ctrl = False
         self._clear_draft_preview()
+        self.clear_snap_guides()
+        self.hide_hud()
+
+    def cancel_active_interactions(self) -> bool:
+        """Abort any active drag/resize/rotate, drafting, or middle-mouse pan."""
+        cancelled = False
+        grabber = self._scene.mouseGrabberItem()
+        if grabber is not None:
+            cancel_fn = getattr(grabber, "cancel_active_interaction", None)
+            if callable(cancel_fn) and cancel_fn():
+                cancelled = True
+
+        for store in (
+            self._measurement_items,
+            self._stamp_items,
+            self._annotation_items,
+            self._redaction_items,
+        ):
+            for ov in store.values():
+                if ov.cancel_active_interaction():
+                    cancelled = True
+
+        if self._draft_points or self._highlight_drawing:
+            self.cancel_draft()
+            cancelled = True
+
+        if self._middle_panning:
+            self._middle_panning = False
+            self._apply_mode_cursor()
+            cancelled = True
+
+        self.clear_snap_guides()
+        self.hide_hud()
+        return cancelled
 
     def _clear_draft_preview(self) -> None:
         for item in self._draft_preview_items:
@@ -1165,6 +1317,14 @@ class PdfCanvasView(QGraphicsView):
         """Support drafting keys, clipboard paste, grouping, locking, and delete."""
         mods = event.modifiers()
         if mods & Qt.KeyboardModifier.ControlModifier:
+            if event.key() == Qt.Key.Key_C:
+                self.copy_requested.emit()
+                event.accept()
+                return
+            if event.key() == Qt.Key.Key_D:
+                self.duplicate_requested.emit()
+                event.accept()
+                return
             if event.key() == Qt.Key.Key_V:
                 self.paste_requested.emit()
                 event.accept()
@@ -1181,9 +1341,26 @@ class PdfCanvasView(QGraphicsView):
                 event.accept()
                 return
         if event.key() == Qt.Key.Key_Escape:
-            self.cancel_draft()
+            self.cancel_active_interactions()
             event.accept()
             return
+        if mods == Qt.KeyboardModifier.NoModifier:
+            mode_shortcuts = {
+                Qt.Key.Key_V: ViewerMode.SELECT,
+                Qt.Key.Key_H: ViewerMode.PAN,
+                Qt.Key.Key_D: ViewerMode.DISTANCE,
+                Qt.Key.Key_P: ViewerMode.POLYLINE,
+                Qt.Key.Key_A: ViewerMode.AREA,
+                Qt.Key.Key_S: ViewerMode.STAMP,
+                Qt.Key.Key_T: ViewerMode.TEXT,
+                Qt.Key.Key_M: ViewerMode.HIGHLIGHT,
+                Qt.Key.Key_R: ViewerMode.REDACT,
+            }
+            target_mode = mode_shortcuts.get(event.key())
+            if target_mode is not None:
+                self.mode_shortcut_requested.emit(target_mode)
+                event.accept()
+                return
         if (
             event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
             and self._mode in (ViewerMode.POLYLINE, ViewerMode.AREA)

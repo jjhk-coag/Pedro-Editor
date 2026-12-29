@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from PIL import Image
@@ -47,6 +49,126 @@ _ROTATE_RADIUS = 6.0
 _ROTATE_HIT_RADIUS = 11.0
 _MIN_STAMP_W = 16.0
 _MIN_STAMP_H = 12.0
+DEFAULT_GRID_STEP_PT = 10.0
+
+
+class GridSnapMode(StrEnum):
+    """Grid snapping frame used when holding Ctrl while translating objects."""
+
+    OBJECT = "object"
+    GLOBAL = "global"
+
+
+@dataclass
+class InteractionCallbacks:
+    """Optional canvas callbacks for grid/edge snapping, guide lines, and live HUD."""
+
+    get_grid_mode: Callable[[], GridSnapMode] | None = None
+    get_other_rects: Callable[[str, int, int | None], list[QRectF]] | None = None
+    show_guides: Callable[[list[tuple[QPointF, QPointF]], QColor], None] | None = None
+    clear_guides: Callable[[], None] | None = None
+    show_hud: Callable[[QPointF, str], None] | None = None
+    hide_hud: Callable[[], None] | None = None
+
+
+def _build_grid_guides(
+    origin: QPointF,
+    angle_deg: float,
+    *,
+    half_len: float = 180.0,
+) -> list[tuple[QPointF, QPointF]]:
+    """Build subtle parallel and perpendicular guide lines passing through ``origin``."""
+    ux, uy = _rotate_vec(half_len, 0.0, angle_deg)
+    vx, vy = _rotate_vec(0.0, half_len, angle_deg)
+    return [
+        (QPointF(origin.x() - ux, origin.y() - uy), QPointF(origin.x() + ux, origin.y() + uy)),
+        (QPointF(origin.x() - vx, origin.y() - vy), QPointF(origin.x() + vx, origin.y() + vy)),
+    ]
+
+
+def snap_translation_to_grid(
+    initial_origin: tuple[float, float],
+    dx: float,
+    dy: float,
+    *,
+    angle_deg: float,
+    mode: GridSnapMode,
+    step: float = DEFAULT_GRID_STEP_PT,
+) -> tuple[float, float]:
+    """Snap a translation delta ``(dx, dy)`` to a global or object-rotated grid."""
+    if step <= 0.0:
+        return (dx, dy)
+    if mode is GridSnapMode.GLOBAL:
+        tx = initial_origin[0] + dx
+        ty = initial_origin[1] + dy
+        snapped_x = round(tx / step) * step
+        snapped_y = round(ty / step) * step
+        return (snapped_x - initial_origin[0], snapped_y - initial_origin[1])
+    u, v = _rotate_vec(dx, dy, -angle_deg)
+    u_s = round(u / step) * step
+    v_s = round(v / step) * step
+    return _rotate_vec(u_s, v_s, angle_deg)
+
+
+def snap_rect_to_edges(
+    moving_rect: QRectF,
+    other_rects: Sequence[QRectF],
+    *,
+    threshold: float,
+) -> tuple[float, float, list[tuple[QPointF, QPointF]]]:
+    """Snap ``moving_rect`` edges to nearby ``other_rects`` edges and return guide segments."""
+    best_dx: float | None = None
+    best_x_guide: tuple[QPointF, QPointF] | None = None
+    best_dy: float | None = None
+    best_y_guide: tuple[QPointF, QPointF] | None = None
+
+    m_l, m_r = moving_rect.left(), moving_rect.right()
+    m_t, m_b = moving_rect.top(), moving_rect.bottom()
+
+    for other in other_rects:
+        o_l, o_r = other.left(), other.right()
+        o_t, o_b = other.top(), other.bottom()
+
+        for cand_dx, snap_x in (
+            (o_r - m_l, o_r),
+            (o_l - m_r, o_l),
+            (o_l - m_l, o_l),
+            (o_r - m_r, o_r),
+        ):
+            if abs(cand_dx) <= threshold and (best_dx is None or abs(cand_dx) < abs(best_dx)):
+                best_dx = cand_dx
+                top_y = min(m_t, o_t) - 8.0
+                bot_y = max(m_b, o_b) + 8.0
+                best_x_guide = (QPointF(snap_x, top_y), QPointF(snap_x, bot_y))
+
+        for cand_dy, snap_y in (
+            (o_b - m_t, o_b),
+            (o_t - m_b, o_t),
+            (o_t - m_t, o_t),
+            (o_b - m_b, o_b),
+        ):
+            if abs(cand_dy) <= threshold and (best_dy is None or abs(cand_dy) < abs(best_dy)):
+                best_dy = cand_dy
+                left_x = min(m_l, o_l) - 8.0
+                right_x = max(m_r, o_r) + 8.0
+                best_y_guide = (QPointF(left_x, snap_y), QPointF(right_x, snap_y))
+
+    guides: list[tuple[QPointF, QPointF]] = []
+    if best_x_guide is not None:
+        guides.append(best_x_guide)
+    if best_y_guide is not None:
+        guides.append(best_y_guide)
+    return (best_dx or 0.0, best_dy or 0.0, guides)
+
+
+def _measurement_base_angle_deg(points: tuple[Point2D, ...]) -> float:
+    """Return orientation angle of the primary segment of a measurement."""
+    for i in range(len(points) - 1):
+        dx = points[i + 1].x - points[i].x
+        dy = points[i + 1].y - points[i].y
+        if math.hypot(dx, dy) > 1e-6:
+            return math.degrees(math.atan2(dy, dx))
+    return 0.0
 
 
 class HandleRole(StrEnum):
@@ -99,7 +221,7 @@ def snap_rotation_angle(
     angle_deg: float,
     *,
     shift_held: bool,
-    step_deg: float = 30.0,
+    step_deg: float = 10.0,
 ) -> float:
     """Normalize ``angle_deg`` to ``(-180.0, 180.0]`` and optionally snap to ``step_deg``."""
     norm = _normalize_angle(angle_deg)
@@ -331,6 +453,8 @@ class TransformableStampItem(QGraphicsObject):
         self._initial_h = self._height
         self._initial_center_scene = QPointF()
         self._initial_rotation = float(spec.placement.rotation)
+        self._initial_spec = spec
+        self._callbacks = InteractionCallbacks()
         self._spec_dirty_during_drag = False
 
         self.setFlags(
@@ -357,6 +481,32 @@ class TransformableStampItem(QGraphicsObject):
     def spec(self) -> StampSpec:
         """Current stamp specification reflecting interactive transforms."""
         return self._spec
+
+    def set_interaction_callbacks(self, callbacks: InteractionCallbacks) -> None:
+        self._callbacks = callbacks
+
+    def scene_content_rect(self) -> QRectF:
+        """Return tight content bounding rect in scene coordinates (excluding handles)."""
+        return self.mapRectToScene(QRectF(0.0, 0.0, self._width, self._height))
+
+    def _clear_feedback(self) -> None:
+        if self._callbacks.clear_guides is not None:
+            self._callbacks.clear_guides()
+        if self._callbacks.hide_hud is not None:
+            self._callbacks.hide_hud()
+
+    def cancel_active_interaction(self) -> bool:
+        """Abort an active drag/resize/rotate and restore the pre-drag spec."""
+        if self._active_handle is None and not self._dragging_body:
+            return False
+        self._active_handle = None
+        self._dragging_body = False
+        self._spec_dirty_during_drag = False
+        self.update_spec(self._initial_spec)
+        self._clear_feedback()
+        with contextlib.suppress(RuntimeError):
+            self.ungrabMouse()
+        return True
 
     def _render_base_pixmap(self, spec: StampSpec) -> QPixmap:
         unrotated_placement = replace(spec.placement, rotation=0.0)
@@ -585,6 +735,7 @@ class TransformableStampItem(QGraphicsObject):
         self._initial_center_scene = self.mapToScene(
             QPointF(self._width / 2.0, self._height / 2.0)
         )
+        self._initial_spec = self._spec
         self._spec_dirty_during_drag = False
 
         if role is not None:
@@ -604,12 +755,61 @@ class TransformableStampItem(QGraphicsObject):
             return
 
         scene_pos = event.scenePos()
-        shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        mods = event.modifiers()
+        shift_held = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        ctrl_held = bool(mods & Qt.KeyboardModifier.ControlModifier)
 
         if self._dragging_body:
             delta = scene_pos - self._drag_start_scene
-            new_x = self._initial_pos.x() + delta.x()
-            new_y = self._initial_pos.y() + delta.y()
+            dx, dy = float(delta.x()), float(delta.y())
+            if ctrl_held:
+                mode = (
+                    self._callbacks.get_grid_mode()
+                    if self._callbacks.get_grid_mode is not None
+                    else GridSnapMode.OBJECT
+                )
+                dx, dy = snap_translation_to_grid(
+                    (float(self._initial_pos.x()), float(self._initial_pos.y())),
+                    dx,
+                    dy,
+                    angle_deg=self._initial_rotation,
+                    mode=mode,
+                    step=DEFAULT_GRID_STEP_PT,
+                )
+                if self._callbacks.show_guides is not None:
+                    guide_angle = self._initial_rotation if mode is GridSnapMode.OBJECT else 0.0
+                    center = QPointF(
+                        self._initial_center_scene.x() + dx,
+                        self._initial_center_scene.y() + dy,
+                    )
+                    self._callbacks.show_guides(
+                        _build_grid_guides(center, guide_angle),
+                        QColor(25, 118, 210, 130),
+                    )
+                if self._callbacks.show_hud is not None:
+                    self._callbacks.show_hud(scene_pos, f"Δ {dx:+.0f}, {dy:+.0f} pt")
+            elif shift_held and self._callbacks.get_other_rects is not None:
+                others = self._callbacks.get_other_rects("stamp", self._uid, self._group_id)
+                base_rect = self.mapRectToScene(QRectF(0.0, 0.0, self._width, self._height))
+                shift_dx = self._initial_pos.x() + dx - self.pos().x()
+                shift_dy = self._initial_pos.y() + dy - self.pos().y()
+                cand_rect = base_rect.translated(shift_dx, shift_dy)
+                sdx, sdy, guides = snap_rect_to_edges(
+                    cand_rect, others, threshold=10.0 * self._inv_zoom()
+                )
+                dx += sdx
+                dy += sdy
+                if guides:
+                    if self._callbacks.show_guides is not None:
+                        self._callbacks.show_guides(guides, QColor(220, 40, 140, 210))
+                    if self._callbacks.show_hud is not None:
+                        self._callbacks.show_hud(scene_pos, "Snap")
+                else:
+                    self._clear_feedback()
+            else:
+                self._clear_feedback()
+            new_x = self._initial_pos.x() + dx
+            new_y = self._initial_pos.y() + dy
             self.setPos(new_x, new_y)
             self._spec = replace(
                 self._spec,
@@ -623,12 +823,14 @@ class TransformableStampItem(QGraphicsObject):
             cx = self._initial_center_scene.x()
             cy = self._initial_center_scene.y()
             angle_deg = math.degrees(math.atan2(scene_pos.y() - cy, scene_pos.x() - cx)) + 90.0
-            final_angle = snap_rotation_angle(angle_deg, shift_held=shift_held, step_deg=30.0)
+            final_angle = snap_rotation_angle(angle_deg, shift_held=shift_held, step_deg=10.0)
             self.setRotation(final_angle)
             self._spec = replace(
                 self._spec,
                 placement=replace(self._spec.placement, rotation=final_angle),
             )
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(scene_pos, f"{final_angle:.1f}°")
             self._spec_dirty_during_drag = True
             event.accept()
             return
@@ -669,6 +871,8 @@ class TransformableStampItem(QGraphicsObject):
                 height=new_h,
             ),
         )
+        if self._callbacks.show_hud is not None:
+            self._callbacks.show_hud(scene_pos, f"{new_w:.0f} × {new_h:.0f} pt")
         self._spec_dirty_during_drag = True
         event.accept()
 
@@ -677,6 +881,7 @@ class TransformableStampItem(QGraphicsObject):
         was_active = self._active_handle is not None or self._dragging_body
         self._active_handle = None
         self._dragging_body = False
+        self._clear_feedback()
         if was_active:
             if self._spec_dirty_during_drag:
                 self._spec_dirty_during_drag = False
@@ -728,6 +933,8 @@ class SelectableMeasurementItem(QGraphicsObject):
         self._initial_rect_tuple: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
         self._initial_center = QPointF()
         self._initial_rot_angle = 0.0
+        self._initial_spec = spec
+        self._callbacks = InteractionCallbacks()
         self._spec_dirty_during_drag = False
 
         self.setFlag(QGraphicsObject.GraphicsItemFlag.ItemIsSelectable, True)
@@ -745,6 +952,40 @@ class SelectableMeasurementItem(QGraphicsObject):
     def spec(self) -> MeasurementSpec:
         """Current measurement specification."""
         return self._spec
+
+    def set_interaction_callbacks(self, callbacks: InteractionCallbacks) -> None:
+        self._callbacks = callbacks
+
+    def scene_content_rect(self) -> QRectF:
+        """Return tight content bounding rect in scene coordinates (excluding handles)."""
+        return self.mapRectToScene(self._geom_rect)
+
+    def _clear_feedback(self) -> None:
+        if self._callbacks.clear_guides is not None:
+            self._callbacks.clear_guides()
+        if self._callbacks.hide_hud is not None:
+            self._callbacks.hide_hud()
+
+    def cancel_active_interaction(self) -> bool:
+        """Abort an active drag/vertex/edge/rotate and restore the pre-drag spec."""
+        if (
+            self._active_vertex is None
+            and self._active_edge is None
+            and not self._rotating
+            and not self._dragging_body
+        ):
+            return False
+        self._active_vertex = None
+        self._active_edge = None
+        self._rotating = False
+        self._dragging_body = False
+        self._spec_dirty_during_drag = False
+        self.update_spec(self._initial_spec)
+        self.spec_preview.emit(self._uid, self._initial_spec)
+        self._clear_feedback()
+        with contextlib.suppress(RuntimeError):
+            self.ungrabMouse()
+        return True
 
     def set_locked(self, locked: bool) -> None:
         self._locked = bool(locked)
@@ -854,14 +1095,19 @@ class SelectableMeasurementItem(QGraphicsObject):
         self._geom_rect = path.boundingRect()
 
         value = evaluate_measurement(spec)
-        self._label_text = (
+        base_label = (
             spec.label_override if spec.label_override is not None else value.formatted
         )
+        if spec.comment and spec.comment.strip():
+            self._label_text = f"{base_label}\n{spec.comment.strip()}"
+        else:
+            self._label_text = base_label
 
         fm = QFontMetricsF(self._font)
-        tw = fm.horizontalAdvance(self._label_text)
-        th = fm.height()
-        pad_x, pad_y = 5.0, 2.5
+        lines = self._label_text.splitlines() or [self._label_text]
+        tw = max(fm.horizontalAdvance(line) for line in lines)
+        th = fm.lineSpacing() * len(lines)
+        pad_x, pad_y = 6.0, 3.0
         anchor = self._anchor_point()
         self._label_rect = QRectF(
             anchor.x() - tw * 0.5 - pad_x,
@@ -1082,6 +1328,7 @@ class SelectableMeasurementItem(QGraphicsObject):
                 event.scenePos().x() - self._initial_center.x(),
             )
         )
+        self._initial_spec = self._spec
         self._spec_dirty_during_drag = False
 
         if hit is not None:
@@ -1139,6 +1386,8 @@ class SelectableMeasurementItem(QGraphicsObject):
             self._rebuild_geometry()
             self._spec_dirty_during_drag = True
             self.spec_preview.emit(self._uid, self._spec)
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(scene_pos, evaluate_measurement(self._spec).formatted)
             event.accept()
             return
 
@@ -1168,6 +1417,8 @@ class SelectableMeasurementItem(QGraphicsObject):
             self._rebuild_geometry()
             self._spec_dirty_during_drag = True
             self.spec_preview.emit(self._uid, self._spec)
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(scene_pos, evaluate_measurement(self._spec).formatted)
             event.accept()
             return
 
@@ -1178,17 +1429,63 @@ class SelectableMeasurementItem(QGraphicsObject):
             delta_angle = snap_rotation_angle(
                 cur_angle - self._initial_rot_angle,
                 shift_held=shift_held,
-                step_deg=30.0,
+                step_deg=10.0,
             )
             rotated = rotate_points_around_center(self._initial_points, cx, cy, delta_angle)
             self._spec = replace(self._spec, points=rotated)
             self._rebuild_geometry()
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(scene_pos, f"{delta_angle:.1f}°")
             self._spec_dirty_during_drag = True
             event.accept()
             return
 
         delta = scene_pos - self._drag_start_scene
-        moved = translate_points(self._initial_points, float(delta.x()), float(delta.y()))
+        dx, dy = float(delta.x()), float(delta.y())
+        if ctrl_held:
+            mode = (
+                self._callbacks.get_grid_mode()
+                if self._callbacks.get_grid_mode is not None
+                else GridSnapMode.OBJECT
+            )
+            base_angle = _measurement_base_angle_deg(self._initial_points)
+            dx, dy = snap_translation_to_grid(
+                (float(self._initial_points[0].x), float(self._initial_points[0].y)),
+                dx,
+                dy,
+                angle_deg=base_angle,
+                mode=mode,
+                step=DEFAULT_GRID_STEP_PT,
+            )
+            if self._callbacks.show_guides is not None:
+                guide_angle = base_angle if mode is GridSnapMode.OBJECT else 0.0
+                center = QPointF(self._initial_center.x() + dx, self._initial_center.y() + dy)
+                self._callbacks.show_guides(
+                    _build_grid_guides(center, guide_angle),
+                    QColor(25, 118, 210, 130),
+                )
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(scene_pos, f"Δ {dx:+.0f}, {dy:+.0f} pt")
+        elif shift_held and self._callbacks.get_other_rects is not None:
+            ox, oy, ow, oh = self._initial_rect_tuple
+            cand_rect = QRectF(ox + dx, oy + dy, ow, oh)
+            others = self._callbacks.get_other_rects("measurement", self._uid, self._group_id)
+            sdx, sdy, guides = snap_rect_to_edges(
+                cand_rect, others, threshold=10.0 * self._inv_zoom()
+            )
+            dx += sdx
+            dy += sdy
+            if guides:
+                if self._callbacks.show_guides is not None:
+                    self._callbacks.show_guides(guides, QColor(220, 40, 140, 210))
+                if self._callbacks.show_hud is not None:
+                    self._callbacks.show_hud(scene_pos, "Snap")
+            else:
+                self._clear_feedback()
+        else:
+            self._clear_feedback()
+
+        moved = translate_points(self._initial_points, dx, dy)
         self._spec = replace(self._spec, points=moved)
         self._rebuild_geometry()
         self._spec_dirty_during_drag = True
@@ -1206,6 +1503,7 @@ class SelectableMeasurementItem(QGraphicsObject):
         self._active_edge = None
         self._rotating = False
         self._dragging_body = False
+        self._clear_feedback()
         if was_active:
             if self._spec_dirty_during_drag:
                 self._spec_dirty_during_drag = False
@@ -1312,15 +1610,22 @@ class TransformableAnnotationItem(QGraphicsObject):
         self._group_id: int | None = None
         self._active_handle: str | None = None
         self._active_vertex: int | None = None
+        self._rotating: bool = False
         self._dragging_body: bool = False
         self._drag_start_scene = QPointF()
         self._initial_spec = spec
+        self._initial_center_scene = QPointF()
+        self._initial_rot_angle = 0.0
+        self._initial_rotation = float(spec.rotation)
+        self._callbacks = InteractionCallbacks()
         self._dirty_during_drag = False
 
         self.setFlag(QGraphicsObject.GraphicsItemFlag.ItemIsSelectable, True)
         self.setAcceptHoverEvents(True)
         self.setZValue(18.0)
         self.setData(0, ("annotation", uid))
+        if spec.kind is AnnotationKind.NOTE:
+            self.setToolTip(spec.text)
 
     @property
     def uid(self) -> int:
@@ -1329,6 +1634,39 @@ class TransformableAnnotationItem(QGraphicsObject):
     @property
     def spec(self) -> AnnotationSpec:
         return self._spec
+
+    def set_interaction_callbacks(self, callbacks: InteractionCallbacks) -> None:
+        self._callbacks = callbacks
+
+    def scene_content_rect(self) -> QRectF:
+        if self._spec.kind in (AnnotationKind.TEXT, AnnotationKind.CALLOUT):
+            return QPolygonF(self._rotated_corners()).boundingRect()
+        return self.mapRectToScene(self._box_rect())
+
+    def _clear_feedback(self) -> None:
+        if self._callbacks.clear_guides is not None:
+            self._callbacks.clear_guides()
+        if self._callbacks.hide_hud is not None:
+            self._callbacks.hide_hud()
+
+    def cancel_active_interaction(self) -> bool:
+        if (
+            not self._dragging_body
+            and self._active_handle is None
+            and self._active_vertex is None
+            and not self._rotating
+        ):
+            return False
+        self._dragging_body = False
+        self._active_handle = None
+        self._active_vertex = None
+        self._rotating = False
+        self._dirty_during_drag = False
+        self.update_spec(self._initial_spec)
+        self._clear_feedback()
+        with contextlib.suppress(RuntimeError):
+            self.ungrabMouse()
+        return True
 
     @property
     def locked(self) -> bool:
@@ -1357,10 +1695,46 @@ class TransformableAnnotationItem(QGraphicsObject):
     def update_spec(self, new_spec: AnnotationSpec) -> None:
         self.prepareGeometryChange()
         self._spec = new_spec
+        if new_spec.kind is AnnotationKind.NOTE:
+            self.setToolTip(new_spec.text)
         self.update()
 
     def _inv_zoom(self) -> float:
         return 1.0 / self._view_zoom
+
+    def _is_rotatable_box(self) -> bool:
+        return self._spec.kind in (AnnotationKind.TEXT, AnnotationKind.CALLOUT)
+
+    def _box_center(self, spec: AnnotationSpec | None = None) -> QPointF:
+        s = self._spec if spec is None else spec
+        return QPointF(s.x + s.width * 0.5, s.y + s.height * 0.5)
+
+    def _to_box_local(self, pos: QPointF, spec: AnnotationSpec | None = None) -> QPointF:
+        s = self._spec if spec is None else spec
+        c = self._box_center(s)
+        lx, ly = _rotate_vec(pos.x() - c.x(), pos.y() - c.y(), -s.rotation)
+        return QPointF(lx, ly)
+
+    def _from_box_local(self, local: QPointF, spec: AnnotationSpec | None = None) -> QPointF:
+        s = self._spec if spec is None else spec
+        c = self._box_center(s)
+        sx, sy = _rotate_vec(local.x(), local.y(), s.rotation)
+        return QPointF(c.x() + sx, c.y() + sy)
+
+    def _rotated_corners(self) -> list[QPointF]:
+        s = self._spec
+        hw, hh = s.width * 0.5, s.height * 0.5
+        return [
+            self._from_box_local(QPointF(-hw, -hh)),
+            self._from_box_local(QPointF(hw, -hh)),
+            self._from_box_local(QPointF(hw, hh)),
+            self._from_box_local(QPointF(-hw, hh)),
+        ]
+
+    def _rotate_handle_pos(self) -> QPointF:
+        inv = self._inv_zoom()
+        hh = self._spec.height * 0.5
+        return self._from_box_local(QPointF(0.0, -hh - _ROTATE_OFFSET * inv))
 
     def _box_rect(self) -> QRectF:
         s = self._spec
@@ -1384,6 +1758,14 @@ class TransformableAnnotationItem(QGraphicsObject):
         return QRectF(s.x, s.y, s.width, s.height)
 
     def _corner_handles(self) -> dict[str, QPointF]:
+        if self._is_rotatable_box():
+            corners = self._rotated_corners()
+            return {
+                "nw": corners[0],
+                "ne": corners[1],
+                "se": corners[2],
+                "sw": corners[3],
+            }
         r = self._box_rect()
         return {
             "nw": r.topLeft(),
@@ -1394,7 +1776,12 @@ class TransformableAnnotationItem(QGraphicsObject):
 
     def boundingRect(self) -> QRectF:  # noqa: N802
         inv = self._inv_zoom()
-        r = self._box_rect()
+        if self._is_rotatable_box():
+            pts = self._rotated_corners()
+            pts.append(self._rotate_handle_pos())
+            r = QPolygonF(pts).boundingRect()
+        else:
+            r = self._box_rect()
         if self._spec.kind is AnnotationKind.CALLOUT and self._spec.anchor is not None:
             r = r.united(QRectF(self._spec.anchor.x - 4.0, self._spec.anchor.y - 4.0, 8.0, 8.0))
         pad = max(12.0, (_HANDLE_HIT_HALF + 8.0) * inv)
@@ -1420,6 +1807,8 @@ class TransformableAnnotationItem(QGraphicsObject):
             stroker = QPainterPathStroker()
             stroker.setWidth(max(12.0 * inv, self._spec.line_width + 8.0 * inv))
             path.addPath(stroker.createStroke(line_path))
+        elif self._is_rotatable_box():
+            path.addPolygon(QPolygonF(self._rotated_corners()))
         else:
             path.addRect(self._box_rect())
         if self.isSelected() and not self._locked:
@@ -1430,6 +1819,10 @@ class TransformableAnnotationItem(QGraphicsObject):
             elif self._spec.kind is not AnnotationKind.NOTE:
                 for hp in self._corner_handles().values():
                     path.addRect(QRectF(hp.x() - hh, hp.y() - hh, hh * 2.0, hh * 2.0))
+            if self._is_rotatable_box():
+                rot_pt = self._rotate_handle_pos()
+                rot_hit = _ROTATE_HIT_RADIUS * inv
+                path.addEllipse(rot_pt, rot_hit, rot_hit)
             if self._spec.kind is AnnotationKind.CALLOUT and self._spec.anchor is not None:
                 a = self._spec.anchor
                 path.addEllipse(QPointF(a.x, a.y), hh, hh)
@@ -1496,6 +1889,8 @@ class TransformableAnnotationItem(QGraphicsObject):
 
         else:  # TEXT or CALLOUT
             rect = self._box_rect()
+            center = self._box_center()
+            local_rect = QRectF(-s.width * 0.5, -s.height * 0.5, s.width, s.height)
             fill_rgb = s.fill_color or (1.0, 1.0, 0.92 if s.kind is AnnotationKind.TEXT else 0.85)
             fr, fg, fb = (round(c * 255) for c in fill_rgb)
             if s.kind is AnnotationKind.CALLOUT and s.anchor is not None:
@@ -1506,6 +1901,9 @@ class TransformableAnnotationItem(QGraphicsObject):
                 painter.setPen(leader_pen)
                 painter.drawLine(a_pt, c_pt)
                 _draw_arrowhead(painter, c_pt, a_pt, stroke, max(7.0, s.line_width * 4.0))
+            painter.save()
+            painter.translate(center)
+            painter.rotate(s.rotation)
             box_pen = QPen(stroke, s.line_width)
             box_pen.setCosmetic(True)
             painter.setPen(box_pen)
@@ -1513,7 +1911,7 @@ class TransformableAnnotationItem(QGraphicsObject):
                 painter.setBrush(QBrush(QColor(fr, fg, fb, round(s.bg_opacity * 255))))
             else:
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(rect)
+            painter.drawRect(local_rect)
             font = QFont(s.font_family or "Arial")
             font.setPointSizeF(max(6.0, s.font_size))
             font.setBold(s.bold)
@@ -1529,10 +1927,11 @@ class TransformableAnnotationItem(QGraphicsObject):
             }
             h_align = align_map.get(s.text_align, Qt.AlignmentFlag.AlignLeft)
             painter.drawText(
-                rect.adjusted(4.0, 2.0, -4.0, -2.0),
+                local_rect.adjusted(4.0, 2.0, -4.0, -2.0),
                 h_align | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
                 s.text or "",
             )
+            painter.restore()
 
         if selected:
             h_half = _HANDLE_HALF * inv
@@ -1549,6 +1948,8 @@ class TransformableAnnotationItem(QGraphicsObject):
                 for pt in s.points[1:]:
                     stroke_path.lineTo(QPointF(pt.x, pt.y))
                 painter.drawPath(stroke_path)
+            elif self._is_rotatable_box():
+                painter.drawPolygon(QPolygonF(self._rotated_corners()))
             else:
                 painter.drawRect(self._box_rect())
             if not self._locked:
@@ -1568,6 +1969,13 @@ class TransformableAnnotationItem(QGraphicsObject):
                         painter.drawRect(
                             QRectF(pt.x() - h_half, pt.y() - h_half, h_half * 2.0, h_half * 2.0)
                         )
+                if self._is_rotatable_box():
+                    top_mid = self._from_box_local(QPointF(0.0, -s.height * 0.5))
+                    rot_pt = self._rotate_handle_pos()
+                    painter.drawLine(top_mid, rot_pt)
+                    painter.setBrush(QBrush(sel_color))
+                    rot_r = _ROTATE_RADIUS * inv
+                    painter.drawEllipse(rot_pt, rot_r, rot_r)
                 if s.kind is AnnotationKind.CALLOUT and s.anchor is not None:
                     painter.setBrush(QBrush(QColor(255, 200, 50)))
                     painter.drawEllipse(QPointF(s.anchor.x, s.anchor.y), h_half, h_half)
@@ -1588,6 +1996,7 @@ class TransformableAnnotationItem(QGraphicsObject):
             self._dragging_body = False
             self._active_handle = None
             self._active_vertex = None
+            self._rotating = False
             event.accept()
             return
 
@@ -1596,9 +2005,20 @@ class TransformableAnnotationItem(QGraphicsObject):
         hh = _HANDLE_HIT_HALF * inv
         self._drag_start_scene = event.scenePos()
         self._initial_spec = self._spec
+        self._initial_rotation = float(self._spec.rotation)
+        self._initial_center_scene = self._box_center(self._spec)
         self._dirty_during_drag = False
         self._active_handle = None
         self._active_vertex = None
+        self._rotating = False
+
+        if self._is_rotatable_box():
+            rot_pt = self._rotate_handle_pos()
+            if math.hypot(pos.x() - rot_pt.x(), pos.y() - rot_pt.y()) <= _ROTATE_HIT_RADIUS * inv:
+                self._rotating = True
+                self._dragging_body = False
+                event.accept()
+                return
 
         if self._spec.kind is AnnotationKind.ARROW and len(self._spec.points) == 2:
             for idx, pt in enumerate(self._spec.points):
@@ -1628,14 +2048,33 @@ class TransformableAnnotationItem(QGraphicsObject):
         event.accept()
 
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
-        if not self._dragging_body and self._active_handle is None and self._active_vertex is None:
+        if (
+            not self._dragging_body
+            and self._active_handle is None
+            and self._active_vertex is None
+            and not self._rotating
+        ):
             super().mouseMoveEvent(event)
             return
         sp = event.scenePos()
         s0 = self._initial_spec
         dx = float(sp.x() - self._drag_start_scene.x())
         dy = float(sp.y() - self._drag_start_scene.y())
-        ctrl_held = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        mods = event.modifiers()
+        ctrl_held = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift_held = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+        if self._rotating:
+            cx = self._initial_center_scene.x()
+            cy = self._initial_center_scene.y()
+            angle_deg = math.degrees(math.atan2(sp.y() - cy, sp.x() - cx)) + 90.0
+            final_angle = snap_rotation_angle(angle_deg, shift_held=shift_held, step_deg=10.0)
+            self.update_spec(replace(s0, rotation=final_angle))
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(sp, f"{final_angle:.1f}°")
+            self._dirty_during_drag = True
+            event.accept()
+            return
 
         if self._active_vertex is not None and len(s0.points) == 2:
             pts = list(s0.points)
@@ -1657,23 +2096,108 @@ class TransformableAnnotationItem(QGraphicsObject):
             return
 
         if self._active_handle in ("nw", "ne", "se", "sw"):
-            x, y, w, h = s0.x, s0.y, s0.width, s0.height
-            if "n" in self._active_handle:
-                nh = max(14.0, h - dy)
-                y = y + (h - nh)
-                h = nh
-            if "s" in self._active_handle:
-                h = max(14.0, h + dy)
-            if "w" in self._active_handle:
-                nw = max(20.0, w - dx)
-                x = x + (w - nw)
-                w = nw
-            if "e" in self._active_handle:
-                w = max(20.0, w + dx)
+            if self._is_rotatable_box():
+                role_map = {
+                    "nw": HandleRole.NW,
+                    "ne": HandleRole.NE,
+                    "se": HandleRole.SE,
+                    "sw": HandleRole.SW,
+                }
+                dx_local, dy_local = _rotate_vec(dx, dy, -self._initial_rotation)
+                off_x, off_y, new_w, new_h = compute_resized_local_rect(
+                    s0.width,
+                    s0.height,
+                    role_map[self._active_handle],
+                    dx_local,
+                    dy_local,
+                    keep_aspect=shift_held,
+                    min_w=20.0,
+                    min_h=14.0,
+                )
+                dcx_local = off_x + (new_w - s0.width) * 0.5
+                dcy_local = off_y + (new_h - s0.height) * 0.5
+                dcx_scene, dcy_scene = _rotate_vec(dcx_local, dcy_local, self._initial_rotation)
+                new_cx = self._initial_center_scene.x() + dcx_scene
+                new_cy = self._initial_center_scene.y() + dcy_scene
+                x, y, w, h = new_cx - new_w * 0.5, new_cy - new_h * 0.5, new_w, new_h
+            else:
+                x, y, w, h = s0.x, s0.y, s0.width, s0.height
+                if "n" in self._active_handle:
+                    nh = max(14.0, h - dy)
+                    y = y + (h - nh)
+                    h = nh
+                if "s" in self._active_handle:
+                    h = max(14.0, h + dy)
+                if "w" in self._active_handle:
+                    nw = max(20.0, w - dx)
+                    x = x + (w - nw)
+                    w = nw
+                if "e" in self._active_handle:
+                    w = max(20.0, w + dx)
             self.update_spec(replace(s0, x=x, y=y, width=w, height=h))
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(sp, f"{w:.0f} × {h:.0f} pt")
             self._dirty_during_drag = True
             event.accept()
             return
+
+        if ctrl_held:
+            mode = (
+                self._callbacks.get_grid_mode()
+                if self._callbacks.get_grid_mode is not None
+                else GridSnapMode.OBJECT
+            )
+            if s0.kind in (AnnotationKind.TEXT, AnnotationKind.CALLOUT):
+                angle_deg = self._initial_rotation
+                origin = (s0.x, s0.y)
+            elif s0.kind is AnnotationKind.ARROW and len(s0.points) == 2:
+                angle_deg = _measurement_base_angle_deg(s0.points)
+                origin = (s0.points[0].x, s0.points[0].y)
+            else:
+                angle_deg = 0.0
+                origin = (s0.x, s0.y)
+            dx, dy = snap_translation_to_grid(
+                origin, dx, dy, angle_deg=angle_deg, mode=mode, step=DEFAULT_GRID_STEP_PT
+            )
+            if self._callbacks.show_guides is not None:
+                guide_angle = angle_deg if mode is GridSnapMode.OBJECT else 0.0
+                center = QPointF(
+                    self._initial_center_scene.x() + dx,
+                    self._initial_center_scene.y() + dy,
+                )
+                self._callbacks.show_guides(
+                    _build_grid_guides(center, guide_angle),
+                    QColor(25, 118, 210, 130),
+                )
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(sp, f"Δ {dx:+.0f}, {dy:+.0f} pt")
+        elif shift_held and self._callbacks.get_other_rects is not None:
+            others = self._callbacks.get_other_rects("annotation", self._uid, self._group_id)
+            cur_rect = self.scene_content_rect()
+            if (s0.kind is AnnotationKind.ARROW and len(s0.points) == 2) or (
+                s0.kind is AnnotationKind.HIGHLIGHT and len(s0.points) >= 2
+            ):
+                shift_dx = (s0.points[0].x + dx) - self._spec.points[0].x
+                shift_dy = (s0.points[0].y + dy) - self._spec.points[0].y
+            else:
+                shift_dx = (s0.x + dx) - self._spec.x
+                shift_dy = (s0.y + dy) - self._spec.y
+            sdx, sdy, guides = snap_rect_to_edges(
+                cur_rect.translated(shift_dx, shift_dy),
+                others,
+                threshold=10.0 * self._inv_zoom(),
+            )
+            dx += sdx
+            dy += sdy
+            if guides:
+                if self._callbacks.show_guides is not None:
+                    self._callbacks.show_guides(guides, QColor(220, 40, 140, 210))
+                if self._callbacks.show_hud is not None:
+                    self._callbacks.show_hud(sp, "Snap")
+            else:
+                self._clear_feedback()
+        else:
+            self._clear_feedback()
 
         if (s0.kind is AnnotationKind.ARROW and len(s0.points) == 2) or (
             s0.kind is AnnotationKind.HIGHLIGHT and len(s0.points) >= 2
@@ -1689,12 +2213,17 @@ class TransformableAnnotationItem(QGraphicsObject):
         event.accept()
 
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
-        was_active = self._dragging_body or self._active_handle is not None or (
-            self._active_vertex is not None
+        was_active = (
+            self._dragging_body
+            or self._active_handle is not None
+            or self._active_vertex is not None
+            or self._rotating
         )
         self._dragging_body = False
         self._active_handle = None
         self._active_vertex = None
+        self._rotating = False
+        self._clear_feedback()
         if was_active:
             if self._dirty_during_drag:
                 self._dirty_during_drag = False
@@ -1730,6 +2259,7 @@ class TransformableRedactionItem(QGraphicsObject):
         self._dragging_body: bool = False
         self._drag_start_scene = QPointF()
         self._initial_spec = spec
+        self._callbacks = InteractionCallbacks()
         self._dirty_during_drag = False
 
         self.setFlag(QGraphicsObject.GraphicsItemFlag.ItemIsSelectable, True)
@@ -1744,6 +2274,30 @@ class TransformableRedactionItem(QGraphicsObject):
     @property
     def spec(self) -> RedactionBox:
         return self._spec
+
+    def set_interaction_callbacks(self, callbacks: InteractionCallbacks) -> None:
+        self._callbacks = callbacks
+
+    def scene_content_rect(self) -> QRectF:
+        return self.mapRectToScene(self._rect())
+
+    def _clear_feedback(self) -> None:
+        if self._callbacks.clear_guides is not None:
+            self._callbacks.clear_guides()
+        if self._callbacks.hide_hud is not None:
+            self._callbacks.hide_hud()
+
+    def cancel_active_interaction(self) -> bool:
+        if not self._dragging_body and self._active_handle is None:
+            return False
+        self._dragging_body = False
+        self._active_handle = None
+        self._dirty_during_drag = False
+        self.update_spec(self._initial_spec)
+        self._clear_feedback()
+        with contextlib.suppress(RuntimeError):
+            self.ungrabMouse()
+        return True
 
     @property
     def locked(self) -> bool:
@@ -1871,6 +2425,9 @@ class TransformableRedactionItem(QGraphicsObject):
         s0 = self._initial_spec
         dx = float(sp.x() - self._drag_start_scene.x())
         dy = float(sp.y() - self._drag_start_scene.y())
+        mods = event.modifiers()
+        ctrl_held = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift_held = bool(mods & Qt.KeyboardModifier.ShiftModifier)
         if self._active_handle in ("nw", "ne", "se", "sw"):
             x, y, w, h = s0.x, s0.y, s0.width, s0.height
             if "n" in self._active_handle:
@@ -1886,7 +2443,43 @@ class TransformableRedactionItem(QGraphicsObject):
             if "e" in self._active_handle:
                 w = max(16.0, w + dx)
             self.update_spec(replace(s0, x=x, y=y, width=w, height=h))
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(sp, f"{w:.0f} × {h:.0f} pt")
         else:
+            if ctrl_held:
+                mode = (
+                    self._callbacks.get_grid_mode()
+                    if self._callbacks.get_grid_mode is not None
+                    else GridSnapMode.OBJECT
+                )
+                dx, dy = snap_translation_to_grid(
+                    (s0.x, s0.y), dx, dy, angle_deg=0.0, mode=mode, step=DEFAULT_GRID_STEP_PT
+                )
+                if self._callbacks.show_guides is not None:
+                    center = QPointF(s0.x + s0.width * 0.5 + dx, s0.y + s0.height * 0.5 + dy)
+                    self._callbacks.show_guides(
+                        _build_grid_guides(center, 0.0),
+                        QColor(25, 118, 210, 130),
+                    )
+                if self._callbacks.show_hud is not None:
+                    self._callbacks.show_hud(sp, f"Δ {dx:+.0f}, {dy:+.0f} pt")
+            elif shift_held and self._callbacks.get_other_rects is not None:
+                others = self._callbacks.get_other_rects("redaction", self._uid, self._group_id)
+                cand_rect = QRectF(s0.x + dx, s0.y + dy, s0.width, s0.height)
+                sdx, sdy, guides = snap_rect_to_edges(
+                    cand_rect, others, threshold=10.0 * self._inv_zoom()
+                )
+                dx += sdx
+                dy += sdy
+                if guides:
+                    if self._callbacks.show_guides is not None:
+                        self._callbacks.show_guides(guides, QColor(220, 40, 140, 210))
+                    if self._callbacks.show_hud is not None:
+                        self._callbacks.show_hud(sp, "Snap")
+                else:
+                    self._clear_feedback()
+            else:
+                self._clear_feedback()
             self.update_spec(replace(s0, x=s0.x + dx, y=s0.y + dy))
         self._dirty_during_drag = True
         event.accept()
@@ -1895,6 +2488,7 @@ class TransformableRedactionItem(QGraphicsObject):
         was_active = self._dragging_body or self._active_handle is not None
         self._dragging_body = False
         self._active_handle = None
+        self._clear_feedback()
         if was_active:
             if self._dirty_during_drag:
                 self._dirty_during_drag = False

@@ -188,6 +188,14 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "viewer_scale_set_default": "Set as default scale for this file",
         "viewer_unit": "Unit:",
         "viewer_meas_group": "Measurement Properties",
+        "viewer_copy": "Copy",
+        "viewer_duplicate": "Duplicate",
+        "viewer_grid_object": "Grid: Object",
+        "viewer_grid_global": "Grid: Page",
+        "viewer_grid_tooltip": (
+            "Toggle Ctrl grid snapping between the object's rotated edge frame "
+            "and the global page grid"
+        ),
         "viewer_meas_label_override": "Label override:",
         "viewer_meas_label_placeholder": "Auto-calculated",
         "viewer_meas_line_width": "Line width:",
@@ -472,7 +480,15 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "viewer_thumb_up": "W górę",
         "viewer_thumb_down": "W dół",
         "viewer_thumb_delete": "Usuń",
-        "viewer_mode_select": "Wybierz",
+        "viewer_mode_select": "Zaznaczanie",
+        "viewer_copy": "Kopiuj",
+        "viewer_duplicate": "Duplikuj",
+        "viewer_grid_object": "Siatka: Obiekt",
+        "viewer_grid_global": "Siatka: Strona",
+        "viewer_grid_tooltip": (
+            "Przełącz siatkę przyciągania (Ctrl) między układem obróconego obiektu "
+            "a globalną siatką strony"
+        ),
         "viewer_mode_pan": "Przesuwanie",
         "viewer_mode_calibrate": "Kalibracja",
         "viewer_mode_distance": "Odległość",

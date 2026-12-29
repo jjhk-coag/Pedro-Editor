@@ -81,6 +81,7 @@ from pedro_editor.ui.viewer.canvas import PdfCanvasView, ViewerMode, extract_dro
 from pedro_editor.ui.viewer.document_session import DocumentSession, SessionSnapshot
 from pedro_editor.ui.viewer.thumbnails import ThumbnailSidebar
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
+from pedro_editor.ui.viewer.transform_handles import GridSnapMode
 from pedro_editor.ui.worker import CoreTaskWorker
 
 _SCALE_PRESETS: tuple[float, ...] = (1.0, 20.0, 50.0, 100.0, 200.0, 500.0)
@@ -193,6 +194,11 @@ class PdfViewerTab(QWidget):
         self._syncing_controls: bool = False
         self._syncing_docks: bool = False
         self._drag_before_snapshot: SessionSnapshot | None = None
+        self._internal_clipboard: list[tuple[str, object]] = []
+        self._paste_cascade: int = 0
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.dataChanged.connect(self._on_system_clipboard_changed)
 
         self.setAcceptDrops(True)
         self._build_ui()
@@ -331,6 +337,12 @@ class PdfViewerTab(QWidget):
             self._mode_buttons[mode] = btn
             tool_bar.addWidget(btn)
         self._mode_buttons[ViewerMode.SELECT].setChecked(True)
+        tool_bar.addSpacing(6)
+        self._grid_mode_btn = QToolButton()
+        self._grid_mode_btn.setCheckable(True)
+        self._grid_mode_btn.setChecked(False)
+        self._grid_mode_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        tool_bar.addWidget(self._grid_mode_btn)
         tool_bar.addStretch(1)
         self._doc_info_label = QLabel()
         tool_bar.addWidget(self._doc_info_label)
@@ -567,10 +579,6 @@ class PdfViewerTab(QWidget):
         self._meas_opacity_spin.setSuffix("%")
         m_vis_form.addRow(self._meas_opacity_lbl, self._meas_opacity_spin)
 
-        self._meas_label_lbl = QLabel()
-        self._meas_label_edit = QLineEdit()
-        m_vis_form.addRow(self._meas_label_lbl, self._meas_label_edit)
-
         self._meas_comment_lbl = QLabel()
         self._meas_comment_edit = QLineEdit()
         m_vis_form.addRow(self._meas_comment_lbl, self._meas_comment_edit)
@@ -799,8 +807,13 @@ class PdfViewerTab(QWidget):
         self._undo_stack.canUndoChanged.connect(self._undo_btn.setEnabled)
         self._undo_stack.canRedoChanged.connect(self._redo_btn.setEnabled)
 
+        esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        esc_shortcut.activated.connect(self._canvas.cancel_active_interactions)
         QShortcut(QKeySequence.StandardKey.Undo, self, self._undo_stack.undo)
         QShortcut(QKeySequence.StandardKey.Redo, self, self._undo_stack.redo)
+        QShortcut(QKeySequence.StandardKey.Copy, self, self.copy_selected)
+        QShortcut(QKeySequence("Ctrl+D"), self, self.duplicate_selected)
 
         self._prev_btn.clicked.connect(lambda: self.go_to_page(self._current_page_index - 1))
         self._next_btn.clicked.connect(lambda: self.go_to_page(self._current_page_index + 1))
@@ -848,7 +861,6 @@ class PdfViewerTab(QWidget):
         self._meas_unit_combo.currentIndexChanged.connect(self._on_meas_editor_changed)
         self._meas_scale_combo.currentIndexChanged.connect(self._on_meas_scale_preset_changed)
         self._meas_line_style_combo.currentIndexChanged.connect(self._on_meas_editor_changed)
-        self._meas_label_edit.textEdited.connect(self._on_meas_editor_changed)
         self._meas_comment_edit.textEdited.connect(self._on_meas_editor_changed)
         self._meas_width_spin.valueChanged.connect(self._on_meas_editor_changed)
         self._meas_opacity_spin.valueChanged.connect(self._on_meas_editor_changed)
@@ -910,12 +922,17 @@ class PdfViewerTab(QWidget):
         self._canvas.redaction_changed.connect(self._on_canvas_redaction_changed)
         self._canvas.element_edit_requested.connect(self.edit_element)
         self._canvas.element_selected.connect(self._on_canvas_element_selected)
+        self._canvas.selection_cleared.connect(self._on_canvas_selection_cleared)
         self._canvas.delete_selected_requested.connect(self._on_delete_selected_overlay)
+        self._canvas.copy_requested.connect(self.copy_selected)
+        self._canvas.duplicate_requested.connect(self.duplicate_selected)
         self._canvas.paste_requested.connect(self.paste_from_clipboard)
         self._canvas.group_requested.connect(self.group_selected)
         self._canvas.ungroup_requested.connect(self.ungroup_selected)
         self._canvas.lock_toggle_requested.connect(self.toggle_lock_selected)
+        self._canvas.mode_shortcut_requested.connect(self._on_mode_shortcut)
         self._canvas.pdf_file_dropped.connect(self._on_pdf_dropped)
+        self._grid_mode_btn.toggled.connect(self._on_grid_mode_toggled)
 
     # ------------------------------------------------------------------
     # i18n
@@ -998,10 +1015,9 @@ class PdfViewerTab(QWidget):
         self._meas_color_lbl.setText(self._t("viewer_meas_line_color"))
         self._meas_color_btn.setText(self._t("viewer_choose_color"))
         self._meas_opacity_lbl.setText(self._t("viewer_meas_line_opacity"))
-        self._meas_label_lbl.setText(self._t("viewer_meas_label_override"))
-        self._meas_label_edit.setPlaceholderText(self._t("viewer_meas_label_placeholder"))
         self._meas_comment_lbl.setText(self._t("viewer_meas_comment"))
         self._meas_width_lbl.setText(self._t("viewer_meas_line_width"))
+        self._update_grid_mode_button()
         self._meas_independent_cb.setText(self._t("viewer_meas_independent"))
         self._meas_ref_lbl.setText(self._t("viewer_meas_ref_length"))
         self._meas_apply_scale_btn.setText(self._t("viewer_meas_apply_scale"))
@@ -1482,42 +1498,197 @@ class PdfViewerTab(QWidget):
         self._refresh_doc_info()
         return entry.uid
 
-    def edit_element(self, kind: str, uid: int) -> None:
+    @property
+    def grid_mode(self) -> GridSnapMode:
+        return self._canvas.grid_mode
+
+    def set_grid_mode(self, mode: GridSnapMode) -> None:
+        self._canvas.set_grid_mode(mode)
+        self._grid_mode_btn.blockSignals(True)
+        self._grid_mode_btn.setChecked(mode is GridSnapMode.GLOBAL)
+        self._grid_mode_btn.blockSignals(False)
+        self._update_grid_mode_button()
+
+    def _update_grid_mode_button(self) -> None:
+        if not hasattr(self, "_grid_mode_btn"):
+            return
+        is_global = self._canvas.grid_mode is GridSnapMode.GLOBAL
+        key = "viewer_grid_global" if is_global else "viewer_grid_object"
+        self._grid_mode_btn.setText(self._t(key))
+        self._grid_mode_btn.setToolTip(self._t("viewer_grid_tooltip"))
+
+    def _on_grid_mode_toggled(self, checked: bool) -> None:
+        mode = GridSnapMode.GLOBAL if checked else GridSnapMode.OBJECT
+        self._canvas.set_grid_mode(mode)
+        self._update_grid_mode_button()
+
+    def _on_mode_shortcut(self, mode: object) -> None:
+        if isinstance(mode, ViewerMode):
+            self.set_mode(mode)
+
+    def _sync_properties_target(self, kind: str, uid: int, *, open_dock: bool) -> bool:
         if kind == "stamp":
             entry = self._session.get_stamp(uid)
             if entry is None:
-                return
+                return False
             self._editing_target = ("stamp", uid)
             self._load_stamp_into_controls(entry.spec)
         elif kind == "measurement":
             meas = self._session.get_measurement(uid)
             if meas is None:
-                return
+                return False
             self._editing_target = ("measurement", uid)
             self._load_measurement_into_controls(meas.spec, meas.uses_default_scale)
         elif kind == "annotation":
             ann = self._session.get_annotation(uid)
             if ann is None:
-                return
+                return False
             self._editing_target = ("annotation", uid)
             self._load_annotation_into_controls(ann.spec)
         elif kind == "redaction":
             red = self._session.get_redaction(uid)
             if red is None:
-                return
+                return False
             self._editing_target = ("redaction", uid)
             self._load_redaction_into_controls(red.spec)
         else:
-            return
+            return False
 
-        self._canvas.select_overlay(kind, uid)
         self._update_edit_mode_ui()
-        self.set_properties_visible(True)
+        if open_dock:
+            self.set_properties_visible(True)
+        return True
+
+    def edit_element(self, kind: str, uid: int) -> None:
+        if not self._sync_properties_target(kind, uid, open_dock=True):
+            return
+        self._canvas.select_overlay(kind, uid)
+
+    def _on_system_clipboard_changed(self) -> None:
+        self._internal_clipboard.clear()
+        self._paste_cascade = 0
+
+    def copy_selected(self) -> int:
+        """Copy currently selected overlays into the internal clipboard."""
+        keys = self._active_selected_keys()
+        copied: list[tuple[str, object]] = []
+        for kind, uid in keys:
+            if kind == "measurement" and (m := self._session.get_measurement(uid)) is not None:
+                copied.append((kind, (m.spec, m.uses_default_scale)))
+            elif kind == "stamp" and (s := self._session.get_stamp(uid)) is not None:
+                copied.append((kind, s.spec))
+            elif kind == "annotation" and (a := self._session.get_annotation(uid)) is not None:
+                copied.append((kind, a.spec))
+            elif kind == "redaction" and (r := self._session.get_redaction(uid)) is not None:
+                copied.append((kind, r.spec))
+        if copied:
+            self._internal_clipboard = copied
+            self._paste_cascade = 0
+        return len(copied)
+
+    def _clone_specs_onto_current_page(
+        self,
+        entries: list[tuple[str, object]],
+        offset_x: float,
+        offset_y: float,
+        desc: str,
+    ) -> list[tuple[str, int]]:
+        if self._session.page_count == 0 or not entries:
+            return []
+        before = self._session.capture_snapshot()
+        page_uid = self._session.page_uid_at(self._current_page_index)
+        page_num = self._current_page_index + 1
+        created_keys: list[tuple[str, int]] = []
+        for kind, payload in entries:
+            if kind == "measurement":
+                assert isinstance(payload, tuple)
+                m_spec, uses_default = payload
+                assert isinstance(m_spec, MeasurementSpec)
+                new_pts = tuple(Point2D(p.x + offset_x, p.y + offset_y) for p in m_spec.points)
+                cloned_m = replace(m_spec, page_number=page_num, points=new_pts)
+                entry_m = self._session.add_measurement(
+                    page_uid, cloned_m, uses_default_scale=bool(uses_default)
+                )
+                created_keys.append(("measurement", entry_m.uid))
+            elif kind == "stamp" and isinstance(payload, StampSpec):
+                pl = payload.placement
+                cloned_s = replace(
+                    payload,
+                    placement=replace(
+                        pl, page_number=page_num, x=pl.x + offset_x, y=pl.y + offset_y
+                    ),
+                )
+                entry_s = self._session.add_stamp(page_uid, cloned_s)
+                created_keys.append(("stamp", entry_s.uid))
+            elif kind == "annotation" and isinstance(payload, AnnotationSpec):
+                if payload.kind in (AnnotationKind.ARROW, AnnotationKind.HIGHLIGHT) and (
+                    len(payload.points) >= 2
+                ):
+                    new_apts = tuple(
+                        Point2D(p.x + offset_x, p.y + offset_y) for p in payload.points
+                    )
+                    cloned_a = replace(payload, page_number=page_num, points=new_apts)
+                else:
+                    new_anchor = (
+                        Point2D(payload.anchor.x + offset_x, payload.anchor.y + offset_y)
+                        if payload.anchor is not None
+                        else None
+                    )
+                    cloned_a = replace(
+                        payload,
+                        page_number=page_num,
+                        x=payload.x + offset_x,
+                        y=payload.y + offset_y,
+                        anchor=new_anchor,
+                    )
+                entry_a = self._session.add_annotation(page_uid, cloned_a)
+                created_keys.append(("annotation", entry_a.uid))
+            elif kind == "redaction" and isinstance(payload, RedactionBox):
+                cloned_r = replace(
+                    payload,
+                    page_number=page_num,
+                    x=payload.x + offset_x,
+                    y=payload.y + offset_y,
+                )
+                entry_r = self._session.add_redaction(page_uid, cloned_r)
+                created_keys.append(("redaction", entry_r.uid))
+        if created_keys:
+            self._push_snapshot(before, desc)
+            self._reload_current_page_overlays()
+            self._canvas.select_overlays(created_keys)
+            self._refresh_overlays_list()
+            self._update_save_button_label()
+            self._refresh_doc_info()
+        return created_keys
+
+    def duplicate_selected(self) -> list[tuple[str, int]]:
+        """Duplicate currently selected overlays in-place with a small offset."""
+        keys = self._active_selected_keys()
+        if not keys:
+            return []
+        entries: list[tuple[str, object]] = []
+        for kind, uid in keys:
+            if kind == "measurement" and (m := self._session.get_measurement(uid)) is not None:
+                entries.append((kind, (m.spec, m.uses_default_scale)))
+            elif kind == "stamp" and (s := self._session.get_stamp(uid)) is not None:
+                entries.append((kind, s.spec))
+            elif kind == "annotation" and (a := self._session.get_annotation(uid)) is not None:
+                entries.append((kind, a.spec))
+            elif kind == "redaction" and (r := self._session.get_redaction(uid)) is not None:
+                entries.append((kind, r.spec))
+        return self._clone_specs_onto_current_page(entries, 18.0, 18.0, "Duplicate overlays")
 
     def paste_from_clipboard(self) -> tuple[str, int] | None:
-        """Paste an image or plain text from the system clipboard onto the current page."""
+        """Paste internal copied overlays, or an image/text from the system clipboard."""
         if self._session.page_count == 0:
             return None
+        if self._internal_clipboard:
+            self._paste_cascade += 1
+            offset = 18.0 * self._paste_cascade
+            created = self._clone_specs_onto_current_page(
+                self._internal_clipboard, offset, offset, "Paste overlays"
+            )
+            return created[0] if created else None
         clipboard = QApplication.clipboard()
         mime = clipboard.mimeData()
         if mime is None:
@@ -2042,7 +2213,6 @@ class PdfViewerTab(QWidget):
             if not matched:
                 self._meas_scale_combo.setCurrentIndex(self._meas_scale_combo.count() - 1)
 
-            self._meas_label_edit.setText(spec.label_override or "")
             self._meas_comment_edit.setText(spec.comment or "")
             self._meas_width_spin.setValue(float(spec.line_width))
             self._meas_opacity_spin.setValue(round(spec.opacity * 100))
@@ -2397,6 +2567,14 @@ class PdfViewerTab(QWidget):
             act_props.setEnabled(False)
 
         menu.addSeparator()
+        act_copy = menu.addAction(self._t("viewer_copy"))
+        act_copy.setEnabled(bool(keys))
+        act_copy.triggered.connect(self.copy_selected)
+        act_dup = menu.addAction(self._t("viewer_duplicate"))
+        act_dup.setEnabled(bool(keys))
+        act_dup.triggered.connect(self.duplicate_selected)
+
+        menu.addSeparator()
         act_group = menu.addAction(self._t("viewer_group_btn"))
         act_group.setEnabled(len(keys) >= 2)
         act_group.triggered.connect(self.group_selected)
@@ -2450,14 +2628,12 @@ class PdfViewerTab(QWidget):
         ls_data = self._meas_line_style_combo.currentData()
         new_style = _coerce_enum(ls_data, LineStyle, entry.spec.line_style)
         unit_changed = new_unit is not entry.spec.unit
-        raw_label = self._meas_label_edit.text().strip()
         raw_comment = self._meas_comment_edit.text().strip()
         updated = replace(
             entry.spec,
             unit=new_unit,
             line_style=new_style,
             opacity=self._meas_opacity_spin.value() / 100.0,
-            label_override=raw_label if raw_label else None,
             comment=raw_comment if raw_comment else None,
             line_width=float(self._meas_width_spin.value()),
         )
@@ -2903,6 +3079,13 @@ class PdfViewerTab(QWidget):
                 self._overlays_list.setCurrentRow(row)
                 self._overlays_list.blockSignals(False)
                 break
+        if self._canvas.mode is ViewerMode.SELECT:
+            self._sync_properties_target(kind, uid, open_dock=False)
+
+    def _on_canvas_selection_cleared(self) -> None:
+        if self._canvas.mode is ViewerMode.SELECT and self._editing_target is not None:
+            self._editing_target = None
+            self._update_edit_mode_ui()
 
     def _on_overlay_list_double_clicked(self, item: QListWidgetItem) -> None:
         data = item.data(Qt.ItemDataRole.UserRole)
