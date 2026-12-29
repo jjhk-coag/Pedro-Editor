@@ -6,8 +6,16 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThreadPool, QUrl
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QDragEnterEvent, QDragMoveEvent, QDropEvent
+from PySide6.QtCore import QSettings, Qt, QThreadPool, QUrl
+from PySide6.QtGui import (
+    QCloseEvent,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -62,8 +70,13 @@ from pedro_editor.core import (
     split_pdf,
 )
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
+from pedro_editor.ui.icons import get_icon
+from pedro_editor.ui.preferences import AppPreferences, ThemeMode
+from pedro_editor.ui.shortcuts_dialog import ShortcutsDialog
+from pedro_editor.ui.theme import apply_theme
 from pedro_editor.ui.viewer import PdfViewerTab
 from pedro_editor.ui.viewer.canvas import extract_dropped_pdf
+from pedro_editor.ui.viewer.transform_handles import GridSnapMode
 from pedro_editor.ui.worker import CoreTaskWorker
 
 
@@ -87,11 +100,20 @@ def _format_bytes(num_bytes: int) -> str:
 
 
 class MainWindow(QMainWindow):
-    """Main desktop window exposing all Stage 1 Pedro-Editor PDF operations."""
+    """Main desktop window exposing all Pedro-Editor PDF operations."""
 
-    def __init__(self, lang: str = DEFAULT_LANGUAGE) -> None:
+    def __init__(
+        self,
+        lang: str | None = None,
+        *,
+        settings: QSettings | None = None,
+    ) -> None:
         super().__init__()
-        self._lang = lang if lang in ("pl", "en") else DEFAULT_LANGUAGE
+        self._prefs = AppPreferences(settings=settings)
+        initial_lang = lang if lang is not None else self._prefs.get_language()
+        self._lang = initial_lang if initial_lang in ("pl", "en") else DEFAULT_LANGUAGE
+        self._theme_mode: ThemeMode = self._prefs.get_theme_mode()
+        self._dark_theme: bool = False
         self._thread_pool = QThreadPool.globalInstance()
         self._active_worker: CoreTaskWorker | None = None
         self._last_output_dir: Path | None = None
@@ -106,11 +128,14 @@ class MainWindow(QMainWindow):
         self._action_buttons: list[QPushButton] = []
 
         self.setMinimumSize(560, 400)
-        self.resize(1240, 800)
+        self.resize(1280, 820)
         self.setAcceptDrops(True)
         self._build_ui()
+        self._restore_saved_state()
+        self._apply_current_theme()
         self._retranslate_ui()
         self._set_status_ready()
+        QShortcut(QKeySequence("F1"), self, self.show_shortcuts_dialog)
 
     # ------------------------------------------------------------------
     # i18n helpers
@@ -136,6 +161,7 @@ class MainWindow(QMainWindow):
         if tooltip_key is not None:
             self._button_tooltips.append((btn, tooltip_key))
         if is_action:
+            btn.setProperty("primary", True)
             self._action_buttons.append(btn)
         return btn
 
@@ -165,12 +191,108 @@ class MainWindow(QMainWindow):
         if target == self._lang:
             return
         self._lang = target
+        self._prefs.set_language(target)
         idx = self._lang_combo.findData(target)
         if idx >= 0 and self._lang_combo.currentIndex() != idx:
             self._lang_combo.blockSignals(True)
             self._lang_combo.setCurrentIndex(idx)
             self._lang_combo.blockSignals(False)
         self._retranslate_ui()
+
+    def set_theme_mode(self, mode: ThemeMode) -> None:
+        """Switch UI color theme between system, light, and dark at runtime."""
+        self._theme_mode = mode
+        self._prefs.set_theme_mode(mode)
+        if hasattr(self, "_theme_combo"):
+            idx = self._theme_combo.findData(mode.value)
+            if idx >= 0 and self._theme_combo.currentIndex() != idx:
+                self._theme_combo.blockSignals(True)
+                self._theme_combo.setCurrentIndex(idx)
+                self._theme_combo.blockSignals(False)
+        self._apply_current_theme()
+
+    def _on_theme_changed(self, _index: int) -> None:
+        raw = self._theme_combo.currentData()
+        if isinstance(raw, str):
+            try:
+                self.set_theme_mode(ThemeMode(raw))
+            except ValueError:
+                self.set_theme_mode(ThemeMode.SYSTEM)
+
+    def _apply_current_theme(self) -> None:
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            effective = apply_theme(app, self._theme_mode)
+            self._dark_theme = effective == "dark"
+        else:
+            self._dark_theme = self._theme_mode is ThemeMode.DARK
+        self._refresh_tab_and_header_icons()
+        if hasattr(self, "_viewer_tab"):
+            self._viewer_tab.apply_theme(self._dark_theme)
+
+    def _refresh_tab_and_header_icons(self) -> None:
+        dark = self._dark_theme
+        tab_icons = (
+            "viewer",
+            "compress",
+            "convert",
+            "pages",
+            "split_merge",
+            "rotate",
+            "reorder",
+            "flatten",
+            "watermark",
+        )
+        for idx, name in enumerate(tab_icons):
+            if idx < self._tabs.count():
+                self._tabs.setTabIcon(idx, get_icon(name, dark=dark, size=16))
+        if hasattr(self, "_shortcuts_btn"):
+            self._shortcuts_btn.setIcon(get_icon("shortcuts", dark=dark, size=16))
+        if hasattr(self, "_open_folder_btn"):
+            self._open_folder_btn.setIcon(get_icon("folder", dark=dark, size=16))
+
+    def show_shortcuts_dialog(self) -> None:
+        """Open the localized keyboard shortcuts reference dialog."""
+        dialog = ShortcutsDialog(self._lang, self)
+        dialog.exec()
+
+    def _restore_saved_state(self) -> None:
+        geom = self._prefs.get_window_geometry()
+        if geom:
+            self.restoreGeometry(geom)
+        saved_grid = self._prefs.get_grid_mode()
+        if hasattr(self, "_viewer_tab"):
+            self._viewer_tab.set_grid_mode(
+                GridSnapMode.GLOBAL if saved_grid == "global" else GridSnapMode.OBJECT
+            )
+            ws_state = self._prefs.get_workspace_state()
+            if ws_state:
+                self._viewer_tab.restore_workspace_state(ws_state)
+
+    def send_pdf_to_tool(self, tool_key: str, pdf_path: Path) -> None:
+        """Pre-fill a batch tool tab with ``pdf_path`` and switch directly to it."""
+        src = Path(pdf_path)
+        src_str = str(src)
+        mapping: dict[str, tuple[int, QLineEdit, QLineEdit | None, str]] = {
+            "compress": (1, self._comp_in, self._comp_out, "_compressed.pdf"),
+            "convert": (2, self._p2i_in, None, ""),
+            "pages": (3, self._pages_in, self._pages_out, "_pages.pdf"),
+            "split": (4, self._split_in, None, ""),
+            "rotate": (5, self._rot_in, self._rot_out, "_rotated.pdf"),
+            "reorder": (6, self._reord_in, self._reord_out, "_reordered.pdf"),
+            "flatten": (7, self._flat_in, self._flat_out, "_flattened.pdf"),
+            "watermark": (8, self._wm_in, self._wm_out, "_watermarked.pdf"),
+        }
+        entry = mapping.get(tool_key)
+        if entry is None:
+            return
+        tab_idx, in_edit, out_edit, suffix = entry
+        in_edit.setText(src_str)
+        if out_edit is not None and not out_edit.text().strip():
+            out_edit.setText(str(src.with_name(f"{src.stem}{suffix}")))
+        if tool_key == "watermark" and not self._num_in.text().strip():
+            self._num_in.setText(src_str)
+        self._tabs.setCurrentIndex(tab_idx)
 
     def _on_language_changed(self, _index: int) -> None:
         lang = self._lang_combo.currentData()
@@ -252,9 +374,30 @@ class MainWindow(QMainWindow):
         font.setBold(True)
         self._header_title.setFont(font)
         self._header_subtitle = QLabel()
+        self._header_subtitle.setProperty("muted", True)
         title_box.addWidget(self._header_title)
         title_box.addWidget(self._header_subtitle)
         header.addLayout(title_box, stretch=1)
+
+        header.addWidget(self._make_label("theme_label"))
+        self._theme_combo = QComboBox()
+        self._bind_combo(
+            self._theme_combo,
+            [
+                ("theme_system", ThemeMode.SYSTEM.value),
+                ("theme_light", ThemeMode.LIGHT.value),
+                ("theme_dark", ThemeMode.DARK.value),
+            ],
+        )
+        t_idx = self._theme_combo.findData(self._theme_mode.value)
+        if t_idx >= 0:
+            self._theme_combo.setCurrentIndex(t_idx)
+        self._theme_combo.currentIndexChanged.connect(self._on_theme_changed)
+        header.addWidget(self._theme_combo)
+
+        self._shortcuts_btn = self._make_button("shortcuts_btn")
+        self._shortcuts_btn.clicked.connect(self.show_shortcuts_dialog)
+        header.addWidget(self._shortcuts_btn)
 
         header.addWidget(self._make_label("language_label"))
         self._lang_combo = QComboBox()
@@ -273,7 +416,9 @@ class MainWindow(QMainWindow):
             self._lang,
             on_result=self._display_result,
             on_error=self._on_task_failed,
+            preferences=self._prefs,
         )
+        self._viewer_tab.send_to_tool_requested.connect(self.send_pdf_to_tool)
         self._tabs.addTab(self._viewer_tab, "")
         self._tabs.addTab(_wrap_in_scroll_area(self._build_compress_tab()), "")
         self._tabs.addTab(_wrap_in_scroll_area(self._build_convert_tab()), "")
@@ -1435,7 +1580,9 @@ class MainWindow(QMainWindow):
         super().dropEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        """Ensure any open PDF document handle in the viewer tab is closed cleanly."""
+        """Persist window/workspace preferences and close any open PDF handle cleanly."""
+        self._prefs.set_window_geometry(bytes(self.saveGeometry()))
+        self._prefs.set_workspace_state(self._viewer_tab.save_workspace_state())
         self._viewer_tab.close_document()
         super().closeEvent(event)
 
