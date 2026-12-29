@@ -1,0 +1,334 @@
+"""Modern Fluent-inspired Light & Dark QSS theme engine (100% offline)."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication
+
+from pedro_editor.ui.preferences import ThemeMode
+
+EffectiveTheme = Literal["light", "dark"]
+
+_LIGHT_PALETTE = {
+    "bg": "#F4F6F9",
+    "surface": "#FFFFFF",
+    "surface_alt": "#EEF2F6",
+    "border": "#CBD5E1",
+    "border_strong": "#94A3B8",
+    "text": "#0F172A",
+    "text_muted": "#475569",
+    "accent": "#2563EB",
+    "accent_hover": "#1D4ED8",
+    "accent_pressed": "#1E40AF",
+    "accent_soft": "#DBEAFE",
+    "selection_bg": "#BFDBFE",
+    "dock_title": "#E2E8F0",
+    "scrollbar_handle": "#94A3B8",
+    "scrollbar_hover": "#64748B",
+}
+
+_DARK_PALETTE = {
+    "bg": "#181B21",
+    "surface": "#22262E",
+    "surface_alt": "#2A2F3A",
+    "border": "#363D4A",
+    "border_strong": "#4C5566",
+    "text": "#E6EAF2",
+    "text_muted": "#9AA5B8",
+    "accent": "#3B82F6",
+    "accent_hover": "#2563EB",
+    "accent_pressed": "#1D4ED8",
+    "accent_soft": "#1E3A5F",
+    "selection_bg": "#2B4C7E",
+    "dock_title": "#262B35",
+    "scrollbar_handle": "#4C5566",
+    "scrollbar_hover": "#667288",
+}
+
+
+def resolve_effective_theme(
+    mode: ThemeMode,
+    app: QApplication | None = None,
+) -> EffectiveTheme:
+    """Resolve ``ThemeMode`` into concrete ``'light'`` or ``'dark'``."""
+    _ = app
+    if mode is ThemeMode.LIGHT:
+        return "light"
+    if mode is ThemeMode.DARK:
+        return "dark"
+    try:
+        hints = QGuiApplication.styleHints()
+        if hints is not None and hints.colorScheme() == Qt.ColorScheme.Dark:
+            return "dark"
+    except Exception:
+        pass
+    return "light"
+
+
+def build_stylesheet(effective: EffectiveTheme) -> str:
+    """Generate a cohesive Windows 11 Fluent-inspired QSS stylesheet."""
+    p = _DARK_PALETTE if effective == "dark" else _LIGHT_PALETTE
+    return f"""
+QWidget {{
+    background-color: {p["bg"]};
+    color: {p["text"]};
+    font-family: "Segoe UI", "Arial", sans-serif;
+    font-size: 9pt;
+}}
+
+QMainWindow, QDialog {{
+    background-color: {p["bg"]};
+}}
+
+QLabel {{
+    background-color: transparent;
+}}
+
+QLabel[muted="true"] {{
+    color: {p["text_muted"]};
+}}
+
+QFrame[separator="true"] {{
+    color: {p["border"]};
+    background-color: {p["border"]};
+    max-width: 1px;
+    margin: 2px 4px;
+}}
+
+QTabWidget::pane {{
+    border: 1px solid {p["border"]};
+    border-radius: 6px;
+    background-color: {p["surface"]};
+    top: -1px;
+}}
+
+QTabBar::tab {{
+    background-color: transparent;
+    color: {p["text_muted"]};
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 5px 10px;
+    margin-right: 2px;
+    font-weight: 500;
+}}
+
+QTabBar::tab:hover {{
+    color: {p["text"]};
+    background-color: {p["surface_alt"]};
+    border-top-left-radius: 5px;
+    border-top-right-radius: 5px;
+}}
+
+QTabBar::tab:selected {{
+    color: {p["accent"]};
+    border-bottom: 2px solid {p["accent"]};
+    background-color: {p["surface"]};
+    border-top-left-radius: 5px;
+    border-top-right-radius: 5px;
+    font-weight: 600;
+}}
+
+QGroupBox {{
+    border: 1px solid {p["border"]};
+    border-radius: 6px;
+    margin-top: 10px;
+    padding-top: 8px;
+    background-color: {p["surface"]};
+    font-weight: 600;
+}}
+
+QGroupBox::title {{
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 10px;
+    padding: 0 4px;
+    color: {p["text_muted"]};
+    background-color: {p["surface"]};
+}}
+
+QPushButton, QToolButton {{
+    background-color: {p["surface_alt"]};
+    color: {p["text"]};
+    border: 1px solid {p["border"]};
+    border-radius: 5px;
+    padding: 4px 8px;
+}}
+
+QPushButton:hover, QToolButton:hover {{
+    border-color: {p["border_strong"]};
+    background-color: {p["selection_bg"]};
+}}
+
+QPushButton:pressed, QToolButton:pressed {{
+    background-color: {p["accent_soft"]};
+}}
+
+QPushButton:disabled, QToolButton:disabled {{
+    color: {p["text_muted"]};
+    opacity: 0.6;
+}}
+
+QToolButton:checked {{
+    background-color: {p["accent_soft"]};
+    border-color: {p["accent"]};
+    color: {p["accent"]};
+    font-weight: 600;
+}}
+
+QPushButton[primary="true"] {{
+    background-color: {p["accent"]};
+    color: #FFFFFF;
+    border: 1px solid {p["accent"]};
+    font-weight: 600;
+    padding: 6px 14px;
+}}
+
+QPushButton[primary="true"]:hover {{
+    background-color: {p["accent_hover"]};
+    border-color: {p["accent_hover"]};
+}}
+
+QPushButton[primary="true"]:pressed {{
+    background-color: {p["accent_pressed"]};
+    border-color: {p["accent_pressed"]};
+}}
+
+QPushButton[primary="true"]:disabled {{
+    background-color: {p["border"]};
+    border-color: {p["border"]};
+    color: {p["text_muted"]};
+}}
+
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QListWidget, QTableWidget {{
+    background-color: {p["surface"]};
+    color: {p["text"]};
+    border: 1px solid {p["border"]};
+    border-radius: 5px;
+    padding: 3px 6px;
+    selection-background-color: {p["accent"]};
+    selection-color: #FFFFFF;
+}}
+
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{
+    border-color: {p["accent"]};
+}}
+
+QComboBox::drop-down {{
+    border: none;
+    width: 18px;
+}}
+
+QListWidget::item:selected, QTableWidget::item:selected {{
+    background-color: {p["selection_bg"]};
+    color: {p["text"]};
+}}
+
+QDockWidget {{
+    titlebar-close-icon: none;
+    titlebar-normal-icon: none;
+}}
+
+QDockWidget::title {{
+    background-color: {p["dock_title"]};
+    color: {p["text"]};
+    padding: 5px 8px;
+    border: 1px solid {p["border"]};
+    border-radius: 4px;
+    font-weight: 600;
+}}
+
+QMenu {{
+    background-color: {p["surface"]};
+    color: {p["text"]};
+    border: 1px solid {p["border_strong"]};
+    border-radius: 6px;
+    padding: 4px;
+}}
+
+QMenu::item {{
+    padding: 5px 18px 5px 10px;
+    border-radius: 4px;
+}}
+
+QMenu::item:selected {{
+    background-color: {p["accent_soft"]};
+    color: {p["text"]};
+}}
+
+QMenu::separator {{
+    height: 1px;
+    background-color: {p["border"]};
+    margin: 4px 6px;
+}}
+
+QProgressBar {{
+    background-color: {p["surface_alt"]};
+    border: 1px solid {p["border"]};
+    border-radius: 4px;
+}}
+
+QProgressBar::chunk {{
+    background-color: {p["accent"]};
+    border-radius: 3px;
+}}
+
+QScrollArea {{
+    background-color: transparent;
+    border: none;
+}}
+
+QScrollBar:vertical {{
+    background: transparent;
+    width: 10px;
+    margin: 2px;
+}}
+
+QScrollBar::handle:vertical {{
+    background: {p["scrollbar_handle"]};
+    border-radius: 4px;
+    min-height: 24px;
+}}
+
+QScrollBar::handle:vertical:hover {{
+    background: {p["scrollbar_hover"]};
+}}
+
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 10px;
+    margin: 2px;
+}}
+
+QScrollBar::handle:horizontal {{
+    background: {p["scrollbar_handle"]};
+    border-radius: 4px;
+    min-width: 24px;
+}}
+
+QScrollBar::handle:horizontal:hover {{
+    background: {p["scrollbar_hover"]};
+}}
+
+QScrollBar::add-line, QScrollBar::sub-line {{
+    width: 0px;
+    height: 0px;
+}}
+
+QHeaderView::section {{
+    background-color: {p["surface_alt"]};
+    color: {p["text"]};
+    border: 1px solid {p["border"]};
+    padding: 4px 6px;
+    font-weight: 600;
+}}
+"""
+
+
+def apply_theme(app: QApplication, mode: ThemeMode) -> EffectiveTheme:
+    """Resolve and apply the selected theme stylesheet to ``app``."""
+    effective = resolve_effective_theme(mode, app)
+    app.setStyleSheet(build_stylesheet(effective))
+    return effective

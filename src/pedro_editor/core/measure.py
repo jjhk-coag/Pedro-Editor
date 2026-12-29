@@ -348,8 +348,10 @@ def _clamped_label_rect(
     fontsize: float = 10.0,
 ) -> pymupdf.Rect:
     """Compute a callout rectangle near ``(anchor_x, anchor_y)`` clamped inside ``page_rect``."""
-    width = max(56.0, len(text) * (fontsize * 0.62) + 14.0)
-    height = fontsize + 10.0
+    lines = text.splitlines() or [text]
+    max_chars = max(len(line) for line in lines)
+    width = max(56.0, max_chars * (fontsize * 0.62) + 14.0)
+    height = len(lines) * (fontsize + 3.0) + 8.0
 
     # Handle very small pages defensively.
     max_w = max(10.0, page_rect.width - 4.0)
@@ -495,18 +497,23 @@ def apply_measurements(
             # Base14 Helvetica renders U+00B2 ('²') cleanly in PyMuPDF.
             # Note: border_color is omitted because PyMuPDF forbids it when richtext=False,
             # and richtext=True degrades font/color/alignment fidelity.
+            display_label = (
+                f"{label_text}\n{spec.comment.strip()}"
+                if spec.comment and spec.comment.strip()
+                else label_text
+            )
             ax, ay = _compute_anchor(spec)
-            label_rect = _clamped_label_rect(ax, ay, label_text, page.rect, fontsize=10.0)
+            label_rect = _clamped_label_rect(ax, ay, display_label, page.rect, fontsize=10.0)
             label_annot = page.add_freetext_annot(
                 label_rect,
-                label_text,
+                display_label,
                 fontsize=10,
                 fontname="helv",
                 text_color=spec.color,
                 fill_color=(1.0, 1.0, 0.94),
                 align=pymupdf.TEXT_ALIGN_CENTER,
             )
-            label_annot.set_info(title=spec.author, content=label_text)
+            label_annot.set_info(title=spec.author, content=display_label)
             label_annot.update()
             annotations_added += 1
 
