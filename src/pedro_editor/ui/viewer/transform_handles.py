@@ -30,7 +30,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pedro_editor.core.annotations import AnnotationKind, AnnotationSpec, TextAlign
+from pedro_editor.core.annotations import (
+    AnnotationKind,
+    AnnotationSpec,
+    TextAlign,
+    build_revision_cloud_points,
+    regular_polygon_points,
+)
 from pedro_editor.core.measure import (
     LineStyle,
     MeasurementKind,
@@ -1073,6 +1079,8 @@ class SelectableMeasurementItem(QGraphicsObject):
         pts = self._spec.points
         if self._spec.kind is MeasurementKind.DISTANCE:
             return QPointF(0.5 * (pts[0].x + pts[1].x), 0.5 * (pts[0].y + pts[1].y))
+        if self._spec.kind is MeasurementKind.ANGLE:
+            return QPointF(pts[1].x, pts[1].y)
         if self._spec.kind is MeasurementKind.POLYLINE:
             mid = pts[len(pts) // 2]
             return QPointF(mid.x, mid.y)
@@ -1201,6 +1209,19 @@ class SelectableMeasurementItem(QGraphicsObject):
                 painter.drawPath(p_right)
             else:
                 painter.drawPath(self._geometry_path)
+            if spec.kind is MeasurementKind.ANGLE and len(spec.points) == 3:
+                pa, pv, pb = spec.points
+                la = math.hypot(pa.x - pv.x, pa.y - pv.y)
+                lb = math.hypot(pb.x - pv.x, pb.y - pv.y)
+                arc_r = min(26.0, 0.4 * min(la, lb))
+                if arc_r > 2.0:
+                    a1 = math.degrees(math.atan2(-(pa.y - pv.y), pa.x - pv.x))
+                    a2 = math.degrees(math.atan2(-(pb.y - pv.y), pb.x - pv.x))
+                    span = (a2 - a1) % 360.0
+                    if span > 180.0:
+                        span -= 360.0
+                    arc_rect = QRectF(pv.x - arc_r, pv.y - arc_r, arc_r * 2.0, arc_r * 2.0)
+                    painter.drawArc(arc_rect, round(a1 * 16.0), round(span * 16.0))
 
         if selected:
             handle_color = QColor(120, 120, 120) if self._locked else QColor(25, 118, 210)
@@ -1703,7 +1724,31 @@ class TransformableAnnotationItem(QGraphicsObject):
         return 1.0 / self._view_zoom
 
     def _is_rotatable_box(self) -> bool:
-        return self._spec.kind in (AnnotationKind.TEXT, AnnotationKind.CALLOUT)
+        s = self._spec
+        if s.kind in (
+            AnnotationKind.TEXT,
+            AnnotationKind.TYPEWRITER,
+            AnnotationKind.CALLOUT,
+            AnnotationKind.RECT,
+            AnnotationKind.ELLIPSE,
+        ):
+            return True
+        return s.kind in (AnnotationKind.POLYGON, AnnotationKind.CLOUD) and len(s.points) < 3
+
+    def _is_point_list_kind(self) -> bool:
+        s = self._spec
+        if s.kind in (
+            AnnotationKind.ARROW,
+            AnnotationKind.LINE,
+            AnnotationKind.PENCIL,
+            AnnotationKind.POLYLINE,
+        ):
+            return len(s.points) >= 2
+        if s.kind is AnnotationKind.HIGHLIGHT and len(s.points) >= 2:
+            return True
+        if s.kind in (AnnotationKind.UNDERLINE, AnnotationKind.STRIKETHROUGH):
+            return len(s.points) >= 2
+        return s.kind in (AnnotationKind.POLYGON, AnnotationKind.CLOUD) and len(s.points) >= 3
 
     def _box_center(self, spec: AnnotationSpec | None = None) -> QPointF:
         s = self._spec if spec is None else spec
@@ -1740,20 +1785,15 @@ class TransformableAnnotationItem(QGraphicsObject):
         s = self._spec
         if s.kind is AnnotationKind.NOTE:
             return QRectF(s.x, s.y, 26.0, 26.0)
-        if s.kind is AnnotationKind.HIGHLIGHT and len(s.points) >= 2:
+        if self._is_point_list_kind():
             xs = [p.x for p in s.points]
             ys = [p.y for p in s.points]
-            pad = s.line_width * 0.5
+            pad = max(2.0, s.line_width * 0.5)
             return QRectF(
                 min(xs) - pad,
                 min(ys) - pad,
                 max(xs) - min(xs) + pad * 2.0,
                 max(ys) - min(ys) + pad * 2.0,
-            )
-        if s.kind is AnnotationKind.ARROW and len(s.points) == 2:
-            p0, p1 = s.points
-            return QRectF(
-                min(p0.x, p1.x), min(p0.y, p1.y), abs(p1.x - p0.x), abs(p1.y - p0.y)
             )
         return QRectF(s.x, s.y, s.width, s.height)
 
@@ -1790,41 +1830,54 @@ class TransformableAnnotationItem(QGraphicsObject):
     def shape(self) -> QPainterPath:  # noqa: N802
         inv = self._inv_zoom()
         path = QPainterPath()
-        if self._spec.kind is AnnotationKind.HIGHLIGHT and len(self._spec.points) >= 2:
-            stroke_path = QPainterPath(QPointF(self._spec.points[0].x, self._spec.points[0].y))
-            for pt in self._spec.points[1:]:
+        s = self._spec
+        if (
+            s.kind
+            in (
+                AnnotationKind.HIGHLIGHT,
+                AnnotationKind.PENCIL,
+                AnnotationKind.POLYLINE,
+                AnnotationKind.ARROW,
+                AnnotationKind.LINE,
+                AnnotationKind.UNDERLINE,
+                AnnotationKind.STRIKETHROUGH,
+            )
+            and len(s.points) >= 2
+        ):
+            stroke_path = QPainterPath(QPointF(s.points[0].x, s.points[0].y))
+            for pt in s.points[1:]:
                 stroke_path.lineTo(QPointF(pt.x, pt.y))
             stroker = QPainterPathStroker()
-            stroker.setWidth(max(12.0 * inv, self._spec.line_width + 6.0 * inv))
+            stroker.setWidth(max(12.0 * inv, s.line_width + 8.0 * inv))
             stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
             stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             path.addPath(stroker.createStroke(stroke_path))
-            return path
-        if self._spec.kind is AnnotationKind.ARROW and len(self._spec.points) == 2:
-            p0, p1 = self._spec.points
-            line_path = QPainterPath(QPointF(p0.x, p0.y))
-            line_path.lineTo(QPointF(p1.x, p1.y))
-            stroker = QPainterPathStroker()
-            stroker.setWidth(max(12.0 * inv, self._spec.line_width + 8.0 * inv))
-            path.addPath(stroker.createStroke(line_path))
+        elif s.kind in (AnnotationKind.POLYGON, AnnotationKind.CLOUD) and len(s.points) >= 3:
+            path.addPolygon(QPolygonF([QPointF(p.x, p.y) for p in s.points]))
         elif self._is_rotatable_box():
             path.addPolygon(QPolygonF(self._rotated_corners()))
         else:
             path.addRect(self._box_rect())
         if self.isSelected() and not self._locked:
             hh = _HANDLE_HIT_HALF * inv
-            if self._spec.kind is AnnotationKind.ARROW and len(self._spec.points) == 2:
-                for pt in self._spec.points:
+            if (
+                s.kind in (AnnotationKind.ARROW, AnnotationKind.LINE) and len(s.points) == 2
+            ) or (s.kind is AnnotationKind.POLYLINE and len(s.points) >= 2):
+                for pt in s.points:
                     path.addRect(QRectF(pt.x - hh, pt.y - hh, hh * 2.0, hh * 2.0))
-            elif self._spec.kind is not AnnotationKind.NOTE:
+            elif s.kind not in (
+                AnnotationKind.NOTE,
+                AnnotationKind.PENCIL,
+                AnnotationKind.HIGHLIGHT,
+            ):
                 for hp in self._corner_handles().values():
                     path.addRect(QRectF(hp.x() - hh, hp.y() - hh, hh * 2.0, hh * 2.0))
             if self._is_rotatable_box():
                 rot_pt = self._rotate_handle_pos()
                 rot_hit = _ROTATE_HIT_RADIUS * inv
                 path.addEllipse(rot_pt, rot_hit, rot_hit)
-            if self._spec.kind is AnnotationKind.CALLOUT and self._spec.anchor is not None:
-                a = self._spec.anchor
+            if s.kind is AnnotationKind.CALLOUT and s.anchor is not None:
+                a = s.anchor
                 path.addEllipse(QPointF(a.x, a.y), hh, hh)
         return path
 
@@ -1860,14 +1913,138 @@ class TransformableAnnotationItem(QGraphicsObject):
                 painter.setBrush(QBrush(hl_color))
                 painter.drawRect(self._box_rect())
 
-        elif s.kind is AnnotationKind.ARROW and len(s.points) == 2:
+        elif s.kind in (AnnotationKind.ARROW, AnnotationKind.LINE) and len(s.points) == 2:
             p0 = QPointF(s.points[0].x, s.points[0].y)
             p1 = QPointF(s.points[1].x, s.points[1].y)
-            pen = QPen(stroke, s.line_width)
+            pen_style = Qt.PenStyle.SolidLine
+            if s.line_style is LineStyle.DASHED:
+                pen_style = Qt.PenStyle.DashLine
+            elif s.line_style is LineStyle.DOTTED:
+                pen_style = Qt.PenStyle.DotLine
+            pen = QPen(stroke, s.line_width, pen_style)
             pen.setCosmetic(True)
             painter.setPen(pen)
-            painter.drawLine(p0, p1)
-            _draw_arrowhead(painter, p0, p1, stroke, max(8.0, s.line_width * 4.5))
+            if s.line_style is LineStyle.WAVY:
+                painter.drawPath(_build_wavy_path(s.points, s.line_width))
+            elif s.line_style is LineStyle.DOUBLE:
+                pl, pr = _build_double_paths(s.points, s.line_width)
+                painter.drawPath(pl)
+                painter.drawPath(pr)
+            else:
+                painter.drawLine(p0, p1)
+            if s.kind is AnnotationKind.ARROW:
+                _draw_arrowhead(painter, p0, p1, stroke, max(8.0, s.line_width * 4.5))
+
+        elif s.kind is AnnotationKind.PENCIL and len(s.points) >= 2:
+            stroke_path = QPainterPath(QPointF(s.points[0].x, s.points[0].y))
+            for pt in s.points[1:]:
+                stroke_path.lineTo(QPointF(pt.x, pt.y))
+            pen = QPen(stroke, s.line_width, Qt.PenStyle.SolidLine)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(stroke_path)
+
+        elif s.kind is AnnotationKind.POLYLINE and len(s.points) >= 2:
+            pen_style = (
+                Qt.PenStyle.DashLine
+                if s.line_style is LineStyle.DASHED
+                else Qt.PenStyle.DotLine
+                if s.line_style is LineStyle.DOTTED
+                else Qt.PenStyle.SolidLine
+            )
+            pen = QPen(stroke, s.line_width, pen_style)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if s.line_style is LineStyle.WAVY:
+                painter.drawPath(_build_wavy_path(s.points, s.line_width))
+            elif s.line_style is LineStyle.DOUBLE:
+                pl, pr = _build_double_paths(s.points, s.line_width)
+                painter.drawPath(pl)
+                painter.drawPath(pr)
+            else:
+                path = QPainterPath(QPointF(s.points[0].x, s.points[0].y))
+                for pt in s.points[1:]:
+                    path.lineTo(QPointF(pt.x, pt.y))
+                painter.drawPath(path)
+
+        elif s.kind in (AnnotationKind.UNDERLINE, AnnotationKind.STRIKETHROUGH):
+            pen = QPen(stroke, max(1.5, s.line_width))
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            if len(s.points) == 2:
+                painter.drawLine(
+                    QPointF(s.points[0].x, s.points[0].y),
+                    QPointF(s.points[1].x, s.points[1].y),
+                )
+            else:
+                rect = self._box_rect()
+                y_line = (
+                    rect.bottom() - 1.5
+                    if s.kind is AnnotationKind.UNDERLINE
+                    else rect.center().y()
+                )
+                painter.drawLine(QPointF(rect.left(), y_line), QPointF(rect.right(), y_line))
+
+        elif s.kind in (
+            AnnotationKind.RECT,
+            AnnotationKind.ELLIPSE,
+            AnnotationKind.POLYGON,
+            AnnotationKind.CLOUD,
+        ):
+            pen_style = (
+                Qt.PenStyle.DashLine
+                if s.line_style is LineStyle.DASHED
+                else Qt.PenStyle.DotLine
+                if s.line_style is LineStyle.DOTTED
+                else Qt.PenStyle.SolidLine
+            )
+            shape_pen = QPen(stroke, s.line_width, pen_style)
+            shape_pen.setCosmetic(True)
+            painter.setPen(shape_pen)
+            if s.fill_color is not None and s.bg_opacity > 0.01:
+                fr, fg, fb = (round(c * 255) for c in s.fill_color)
+                painter.setBrush(QBrush(QColor(fr, fg, fb, round(s.bg_opacity * 255))))
+            else:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+
+            if s.kind in (AnnotationKind.RECT, AnnotationKind.ELLIPSE):
+                center = self._box_center()
+                local_rect = QRectF(-s.width * 0.5, -s.height * 0.5, s.width, s.height)
+                painter.save()
+                painter.translate(center)
+                painter.rotate(s.rotation)
+                if s.kind is AnnotationKind.RECT:
+                    painter.drawRect(local_rect)
+                else:
+                    painter.drawEllipse(local_rect)
+                painter.restore()
+            elif s.kind is AnnotationKind.POLYGON:
+                if len(s.points) >= 3:
+                    poly_pts = s.points
+                elif s.sides >= 3:
+                    poly_pts = regular_polygon_points(
+                        s.x + s.width * 0.5,
+                        s.y + s.height * 0.5,
+                        s.width * 0.5,
+                        s.height * 0.5,
+                        s.sides,
+                        s.rotation,
+                    )
+                else:
+                    c_pts = self._rotated_corners()
+                    poly_pts = tuple(Point2D(p.x(), p.y()) for p in c_pts)
+                painter.drawPolygon(QPolygonF([QPointF(p.x, p.y) for p in poly_pts]))
+            else:  # CLOUD
+                base_verts = (
+                    s.points
+                    if len(s.points) >= 3
+                    else tuple(Point2D(p.x(), p.y()) for p in self._rotated_corners())
+                )
+                scallops = build_revision_cloud_points(base_verts)
+                painter.drawPolygon(QPolygonF([QPointF(p.x, p.y) for p in scallops]))
 
         elif s.kind is AnnotationKind.NOTE:
             rect = self._box_rect()
@@ -1887,10 +2064,11 @@ class TransformableAnnotationItem(QGraphicsObject):
                 QPointF(rect.right() - 9, rect.top() + 20),
             )
 
-        else:  # TEXT or CALLOUT
+        else:  # TEXT, TYPEWRITER, or CALLOUT
             rect = self._box_rect()
             center = self._box_center()
             local_rect = QRectF(-s.width * 0.5, -s.height * 0.5, s.width, s.height)
+            is_typewriter = s.kind is AnnotationKind.TYPEWRITER
             fill_rgb = s.fill_color or (1.0, 1.0, 0.92 if s.kind is AnnotationKind.TEXT else 0.85)
             fr, fg, fb = (round(c * 255) for c in fill_rgb)
             if s.kind is AnnotationKind.CALLOUT and s.anchor is not None:
@@ -1904,14 +2082,15 @@ class TransformableAnnotationItem(QGraphicsObject):
             painter.save()
             painter.translate(center)
             painter.rotate(s.rotation)
-            box_pen = QPen(stroke, s.line_width)
-            box_pen.setCosmetic(True)
-            painter.setPen(box_pen)
-            if s.bg_opacity > 0.01:
-                painter.setBrush(QBrush(QColor(fr, fg, fb, round(s.bg_opacity * 255))))
-            else:
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(local_rect)
+            if not is_typewriter:
+                box_pen = QPen(stroke, s.line_width)
+                box_pen.setCosmetic(True)
+                painter.setPen(box_pen)
+                if s.bg_opacity > 0.01:
+                    painter.setBrush(QBrush(QColor(fr, fg, fb, round(s.bg_opacity * 255))))
+                else:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(local_rect)
             font = QFont(s.font_family or "Arial")
             font.setPointSizeF(max(6.0, s.font_size))
             font.setBold(s.bold)
@@ -1939,11 +2118,15 @@ class TransformableAnnotationItem(QGraphicsObject):
             dash.setCosmetic(True)
             painter.setPen(dash)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            if s.kind is AnnotationKind.ARROW and len(s.points) == 2:
+            if s.kind in (AnnotationKind.ARROW, AnnotationKind.LINE) and len(s.points) == 2:
                 half_w = max(4.0, s.line_width * 0.5 + 3.0) * inv
                 corners = oriented_segment_outline(s.points[0], s.points[1], half_w)
                 painter.drawPolygon(QPolygonF([QPointF(c.x, c.y) for c in corners]))
-            elif s.kind is AnnotationKind.HIGHLIGHT and len(s.points) >= 2:
+            elif s.kind in (
+                AnnotationKind.HIGHLIGHT,
+                AnnotationKind.PENCIL,
+                AnnotationKind.POLYLINE,
+            ) and len(s.points) >= 2:
                 stroke_path = QPainterPath(QPointF(s.points[0].x, s.points[0].y))
                 for pt in s.points[1:]:
                     stroke_path.lineTo(QPointF(pt.x, pt.y))
@@ -1957,13 +2140,20 @@ class TransformableAnnotationItem(QGraphicsObject):
                 hp.setCosmetic(True)
                 painter.setPen(hp)
                 painter.setBrush(QBrush(QColor(255, 255, 255)))
-                if s.kind is AnnotationKind.ARROW and len(s.points) == 2:
+                if s.kind in (AnnotationKind.ARROW, AnnotationKind.LINE) and len(s.points) == 2:
                     for pt in s.points:
                         painter.drawRect(
                             QRectF(pt.x - h_half, pt.y - h_half, h_half * 2.0, h_half * 2.0)
                         )
-                elif s.kind is AnnotationKind.HIGHLIGHT and len(s.points) >= 2:
+                elif s.kind in (AnnotationKind.HIGHLIGHT, AnnotationKind.PENCIL) and (
+                    len(s.points) >= 2
+                ):
                     pass
+                elif s.kind is AnnotationKind.POLYLINE and len(s.points) >= 2:
+                    for pt in s.points:
+                        painter.drawRect(
+                            QRectF(pt.x - h_half, pt.y - h_half, h_half * 2.0, h_half * 2.0)
+                        )
                 elif s.kind is not AnnotationKind.NOTE:
                     for pt in self._corner_handles().values():
                         painter.drawRect(
@@ -2020,7 +2210,12 @@ class TransformableAnnotationItem(QGraphicsObject):
                 event.accept()
                 return
 
-        if self._spec.kind is AnnotationKind.ARROW and len(self._spec.points) == 2:
+        if (
+            self._spec.kind in (AnnotationKind.ARROW, AnnotationKind.LINE)
+            and len(self._spec.points) == 2
+        ) or (
+            self._spec.kind is AnnotationKind.POLYLINE and len(self._spec.points) >= 2
+        ):
             for idx, pt in enumerate(self._spec.points):
                 if abs(pos.x() - pt.x) <= hh and abs(pos.y() - pt.y) <= hh:
                     self._active_vertex = idx
@@ -2034,7 +2229,13 @@ class TransformableAnnotationItem(QGraphicsObject):
                 self._dragging_body = False
                 event.accept()
                 return
-        if self._spec.kind not in (AnnotationKind.ARROW, AnnotationKind.NOTE) and not (
+        if self._spec.kind not in (
+            AnnotationKind.ARROW,
+            AnnotationKind.LINE,
+            AnnotationKind.NOTE,
+            AnnotationKind.PENCIL,
+            AnnotationKind.POLYLINE,
+        ) and not (
             self._spec.kind is AnnotationKind.HIGHLIGHT and len(self._spec.points) >= 2
         ):
             for name, hp in self._corner_handles().items():
@@ -2076,12 +2277,13 @@ class TransformableAnnotationItem(QGraphicsObject):
             event.accept()
             return
 
-        if self._active_vertex is not None and len(s0.points) == 2:
+        if self._active_vertex is not None and len(s0.points) >= 2:
             pts = list(s0.points)
             target = Point2D(float(sp.x()), float(sp.y()))
             if ctrl_held:
+                anchor_idx = self._active_vertex - 1 if self._active_vertex > 0 else 1
                 target = snap_point_to_angle_step(
-                    pts[1 - self._active_vertex], target, ctrl_held=True, step_deg=30.0
+                    pts[anchor_idx], target, ctrl_held=True, step_deg=30.0
                 )
             pts[self._active_vertex] = target
             self.update_spec(replace(s0, points=tuple(pts)))
@@ -2147,10 +2349,10 @@ class TransformableAnnotationItem(QGraphicsObject):
                 if self._callbacks.get_grid_mode is not None
                 else GridSnapMode.OBJECT
             )
-            if s0.kind in (AnnotationKind.TEXT, AnnotationKind.CALLOUT):
+            if self._is_rotatable_box():
                 angle_deg = self._initial_rotation
                 origin = (s0.x, s0.y)
-            elif s0.kind is AnnotationKind.ARROW and len(s0.points) == 2:
+            elif s0.kind in (AnnotationKind.ARROW, AnnotationKind.LINE) and len(s0.points) == 2:
                 angle_deg = _measurement_base_angle_deg(s0.points)
                 origin = (s0.points[0].x, s0.points[0].y)
             else:
@@ -2174,9 +2376,7 @@ class TransformableAnnotationItem(QGraphicsObject):
         elif shift_held and self._callbacks.get_other_rects is not None:
             others = self._callbacks.get_other_rects("annotation", self._uid, self._group_id)
             cur_rect = self.scene_content_rect()
-            if (s0.kind is AnnotationKind.ARROW and len(s0.points) == 2) or (
-                s0.kind is AnnotationKind.HIGHLIGHT and len(s0.points) >= 2
-            ):
+            if self._is_point_list_kind():
                 shift_dx = (s0.points[0].x + dx) - self._spec.points[0].x
                 shift_dy = (s0.points[0].y + dy) - self._spec.points[0].y
             else:
@@ -2199,9 +2399,7 @@ class TransformableAnnotationItem(QGraphicsObject):
         else:
             self._clear_feedback()
 
-        if (s0.kind is AnnotationKind.ARROW and len(s0.points) == 2) or (
-            s0.kind is AnnotationKind.HIGHLIGHT and len(s0.points) >= 2
-        ):
+        if self._is_point_list_kind():
             moved = translate_points(s0.points, dx, dy)
             self.update_spec(replace(s0, points=moved))
         else:

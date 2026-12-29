@@ -68,6 +68,8 @@ from pedro_editor.core import (
     AnnotationKind,
     AnnotationSpec,
     BookmarkEntry,
+    CustomShapeDefinition,
+    CustomShapeLibrary,
     InvalidInputError,
     LineStyle,
     MeasurementKind,
@@ -84,6 +86,10 @@ from pedro_editor.core import (
     TextAlign,
     evaluate_measurement,
     get_preset_stamp_text,
+    instantiate_custom_shape_points,
+    normalize_custom_shape_points,
+    rect_box_corners,
+    regular_polygon_points,
     resize_measurement_to_length,
 )
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
@@ -91,6 +97,7 @@ from pedro_editor.ui.icons import get_icon
 from pedro_editor.ui.preferences import AppPreferences
 from pedro_editor.ui.viewer.canvas import PdfCanvasView, ViewerMode, extract_dropped_pdf
 from pedro_editor.ui.viewer.document_session import DocumentSession, SessionSnapshot
+from pedro_editor.ui.viewer.shape_dialog import ExactShapeDialog
 from pedro_editor.ui.viewer.thumbnails import ThumbnailSidebar
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
 from pedro_editor.ui.viewer.transform_handles import GridSnapMode
@@ -199,6 +206,8 @@ class PdfViewerTab(QWidget):
         on_result: Callable[[OperationResult], None] | None = None,
         on_error: Callable[[str], None] | None = None,
         preferences: AppPreferences | None = None,
+        custom_shapes: CustomShapeLibrary | None = None,
+        show_internal_ribbon: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -206,6 +215,8 @@ class PdfViewerTab(QWidget):
         self._on_result = on_result
         self._on_error = on_error
         self._prefs = preferences
+        self._shape_library = custom_shapes if custom_shapes is not None else CustomShapeLibrary()
+        self._show_internal_ribbon = show_internal_ribbon
         self._dark_theme: bool = False
         self._thread_pool = QThreadPool.globalInstance()
         self._active_worker: CoreTaskWorker | None = None
@@ -227,6 +238,10 @@ class PdfViewerTab(QWidget):
 
         self.setAcceptDrops(True)
         self._build_ui()
+        if self._prefs is not None:
+            saved_styles = self._prefs.get_tool_styles()
+            if saved_styles:
+                self._canvas.set_tool_styles(saved_styles)
         self._connect_signals()
         self.retranslate_ui(self._lang)
         self._update_doc_controls()
@@ -264,14 +279,28 @@ class PdfViewerTab(QWidget):
     # UI construction
     # ------------------------------------------------------------------
 
+    def _make_mode_btn(self, mode: ViewerMode) -> QToolButton:
+        btn = QToolButton()
+        btn.setCheckable(True)
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._mode_group.addButton(btn)
+        self._mode_buttons[mode] = btn
+        return btn
+
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(6)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(4)
 
-        # Row 1: grouped file / edit / send-to / page nav / zoom / panel toggles
-        top_bar = QHBoxLayout()
-        top_bar.setSpacing(4)
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        self._mode_buttons: dict[ViewerMode, QToolButton] = {}
+
+        # ---------------- Ribbon Page 0: Home (Start) ----------------
+        self._ribbon_home = QWidget()
+        home_bar = QHBoxLayout(self._ribbon_home)
+        home_bar.setContentsMargins(6, 3, 6, 3)
+        home_bar.setSpacing(4)
 
         self._open_btn = QPushButton()
         self._recent_btn = QToolButton()
@@ -282,12 +311,12 @@ class PdfViewerTab(QWidget):
 
         self._save_btn = QPushButton()
         self._flatten_save_cb = QCheckBox()
-        top_bar.addWidget(self._open_btn)
-        top_bar.addWidget(self._recent_btn)
-        top_bar.addWidget(self._save_btn)
-        top_bar.addWidget(self._flatten_save_cb)
+        home_bar.addWidget(self._open_btn)
+        home_bar.addWidget(self._recent_btn)
+        home_bar.addWidget(self._save_btn)
+        home_bar.addWidget(self._flatten_save_cb)
 
-        top_bar.addWidget(_make_separator())
+        home_bar.addWidget(_make_separator())
         self._undo_btn = QToolButton()
         self._undo_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._redo_btn = QToolButton()
@@ -299,40 +328,45 @@ class PdfViewerTab(QWidget):
         self._undo_btn.setEnabled(False)
         self._redo_btn.setEnabled(False)
         self._dup_btn.setEnabled(False)
-        top_bar.addWidget(self._undo_btn)
-        top_bar.addWidget(self._redo_btn)
-        top_bar.addWidget(self._paste_btn)
-        top_bar.addWidget(self._dup_btn)
+        home_bar.addWidget(self._undo_btn)
+        home_bar.addWidget(self._redo_btn)
+        home_bar.addWidget(self._paste_btn)
+        home_bar.addWidget(self._dup_btn)
 
-        top_bar.addWidget(_make_separator())
+        home_bar.addWidget(_make_separator())
+        home_bar.addWidget(self._make_mode_btn(ViewerMode.SELECT))
+        home_bar.addWidget(self._make_mode_btn(ViewerMode.PAN))
+        self._mode_buttons[ViewerMode.SELECT].setChecked(True)
+
+        home_bar.addWidget(_make_separator())
         self._send_to_btn = QToolButton()
         self._send_to_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._send_to_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._send_to_menu = QMenu(self._send_to_btn)
         self._send_to_btn.setMenu(self._send_to_menu)
         self._send_to_btn.setEnabled(False)
-        top_bar.addWidget(self._send_to_btn)
+        home_bar.addWidget(self._send_to_btn)
 
-        top_bar.addWidget(_make_separator())
+        home_bar.addWidget(_make_separator())
         self._prev_btn = QPushButton("<")
         self._prev_btn.setFixedWidth(26)
         self._page_spin = QSpinBox()
         self._page_spin.setMinimum(1)
         self._page_spin.setMaximum(1)
-        self._page_spin.setFixedWidth(56)
+        self._page_spin.setFixedWidth(52)
         self._page_total_label = QLabel("/ 0")
         self._next_btn = QPushButton(">")
         self._next_btn.setFixedWidth(26)
-        top_bar.addWidget(self._prev_btn)
-        top_bar.addWidget(self._page_spin)
-        top_bar.addWidget(self._page_total_label)
-        top_bar.addWidget(self._next_btn)
+        home_bar.addWidget(self._prev_btn)
+        home_bar.addWidget(self._page_spin)
+        home_bar.addWidget(self._page_total_label)
+        home_bar.addWidget(self._next_btn)
 
-        top_bar.addStretch(1)
+        home_bar.addStretch(1)
         self._zoom_out_btn = QToolButton()
         self._zoom_out_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._zoom_label = QLabel("100%")
-        self._zoom_label.setMinimumWidth(42)
+        self._zoom_label.setMinimumWidth(40)
         self._zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._zoom_in_btn = QToolButton()
         self._zoom_in_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -340,13 +374,13 @@ class PdfViewerTab(QWidget):
         self._fit_width_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._fit_page_btn = QToolButton()
         self._fit_page_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        top_bar.addWidget(self._zoom_out_btn)
-        top_bar.addWidget(self._zoom_label)
-        top_bar.addWidget(self._zoom_in_btn)
-        top_bar.addWidget(self._fit_width_btn)
-        top_bar.addWidget(self._fit_page_btn)
+        home_bar.addWidget(self._zoom_out_btn)
+        home_bar.addWidget(self._zoom_label)
+        home_bar.addWidget(self._zoom_in_btn)
+        home_bar.addWidget(self._fit_width_btn)
+        home_bar.addWidget(self._fit_page_btn)
 
-        top_bar.addWidget(_make_separator())
+        home_bar.addWidget(_make_separator())
         self._toggle_thumbs_btn = QToolButton()
         self._toggle_thumbs_btn.setCheckable(True)
         self._toggle_thumbs_btn.setChecked(True)
@@ -357,57 +391,125 @@ class PdfViewerTab(QWidget):
         self._toggle_props_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._reset_layout_btn = QToolButton()
         self._reset_layout_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        top_bar.addWidget(self._toggle_thumbs_btn)
-        top_bar.addWidget(self._toggle_props_btn)
-        top_bar.addWidget(self._reset_layout_btn)
-        root.addLayout(top_bar)
-
-        # Row 2: grouped tool mode toolbar (navigate | measure | annotate | grid)
-        tool_bar = QHBoxLayout()
-        tool_bar.setSpacing(3)
-        self._mode_group = QButtonGroup(self)
-        self._mode_group.setExclusive(True)
-        self._mode_buttons: dict[ViewerMode, QToolButton] = {}
-        mode_groups: tuple[tuple[ViewerMode, ...], ...] = (
-            (ViewerMode.SELECT, ViewerMode.PAN),
-            (
-                ViewerMode.CALIBRATE,
-                ViewerMode.DISTANCE,
-                ViewerMode.POLYLINE,
-                ViewerMode.AREA,
-            ),
-            (
-                ViewerMode.STAMP,
-                ViewerMode.TEXT,
-                ViewerMode.CALLOUT,
-                ViewerMode.ARROW,
-                ViewerMode.HIGHLIGHT,
-                ViewerMode.NOTE,
-                ViewerMode.REDACT,
-            ),
-        )
-        for g_idx, group in enumerate(mode_groups):
-            if g_idx > 0:
-                tool_bar.addWidget(_make_separator())
-            for mode in group:
-                btn = QToolButton()
-                btn.setCheckable(True)
-                btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-                self._mode_group.addButton(btn)
-                self._mode_buttons[mode] = btn
-                tool_bar.addWidget(btn)
-        self._mode_buttons[ViewerMode.SELECT].setChecked(True)
-        tool_bar.addWidget(_make_separator())
         self._grid_mode_btn = QToolButton()
         self._grid_mode_btn.setCheckable(True)
         self._grid_mode_btn.setChecked(False)
         self._grid_mode_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        tool_bar.addWidget(self._grid_mode_btn)
-        tool_bar.addStretch(1)
+        home_bar.addWidget(self._toggle_thumbs_btn)
+        home_bar.addWidget(self._toggle_props_btn)
+        home_bar.addWidget(self._reset_layout_btn)
+        home_bar.addWidget(self._grid_mode_btn)
+
+        # ---------------- Ribbon Page 1: Comment (Komentarze) ----------------
+        self._ribbon_comment = QWidget()
+        comment_bar = QHBoxLayout(self._ribbon_comment)
+        comment_bar.setContentsMargins(6, 3, 6, 3)
+        comment_bar.setSpacing(4)
+
+        for mode in (
+            ViewerMode.TEXT,
+            ViewerMode.TYPEWRITER,
+            ViewerMode.CALLOUT,
+            ViewerMode.NOTE,
+        ):
+            comment_bar.addWidget(self._make_mode_btn(mode))
+        comment_bar.addWidget(_make_separator())
+        for mode in (
+            ViewerMode.HIGHLIGHT,
+            ViewerMode.UNDERLINE,
+            ViewerMode.STRIKETHROUGH,
+        ):
+            comment_bar.addWidget(self._make_mode_btn(mode))
+        comment_bar.addWidget(_make_separator())
+        for mode in (
+            ViewerMode.LINE,
+            ViewerMode.ARROW,
+            ViewerMode.PENCIL,
+            ViewerMode.POLYLINE_SHAPE,
+            ViewerMode.POLYGON_FREE,
+            ViewerMode.CLOUD,
+        ):
+            comment_bar.addWidget(self._make_mode_btn(mode))
+        comment_bar.addWidget(_make_separator())
+
+        self._shapes_btn = QToolButton()
+        self._shapes_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._shapes_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._shapes_menu = QMenu(self._shapes_btn)
+        self._shapes_btn.setMenu(self._shapes_menu)
+        comment_bar.addWidget(self._shapes_btn)
+
+        self._custom_shapes_btn = QToolButton()
+        self._custom_shapes_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._custom_shapes_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._custom_shapes_menu = QMenu(self._custom_shapes_btn)
+        self._custom_shapes_btn.setMenu(self._custom_shapes_menu)
+        comment_bar.addWidget(self._custom_shapes_btn)
+
+        self._shape_dim_btn = QToolButton()
+        self._shape_dim_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        comment_bar.addWidget(self._shape_dim_btn)
+
+        comment_bar.addWidget(_make_separator())
+        comment_bar.addWidget(self._make_mode_btn(ViewerMode.STAMP))
+        comment_bar.addWidget(self._make_mode_btn(ViewerMode.REDACT))
+        comment_bar.addStretch(1)
+
+        # ---------------- Ribbon Page 2: Measure (Pomiary) ----------------
+        self._ribbon_measure = QWidget()
+        measure_bar = QHBoxLayout(self._ribbon_measure)
+        measure_bar.setContentsMargins(6, 3, 6, 3)
+        measure_bar.setSpacing(5)
+
+        for mode in (
+            ViewerMode.CALIBRATE,
+            ViewerMode.DISTANCE,
+            ViewerMode.POLYLINE,
+            ViewerMode.AREA,
+            ViewerMode.ANGLE,
+        ):
+            measure_bar.addWidget(self._make_mode_btn(mode))
+
+        measure_bar.addWidget(_make_separator())
+        self._meas_ribbon_scale_lbl = QLabel()
+        self._meas_ribbon_scale_combo = QComboBox()
+        for ratio in _SCALE_PRESETS:
+            self._meas_ribbon_scale_combo.addItem(f"1:{int(ratio)}", ratio)
+        self._meas_ribbon_scale_combo.addItem("Custom", None)
+        measure_bar.addWidget(self._meas_ribbon_scale_lbl)
+        measure_bar.addWidget(self._meas_ribbon_scale_combo)
+
+        self._meas_ribbon_unit_lbl = QLabel()
+        self._meas_ribbon_unit_combo = QComboBox()
+        self._meas_ribbon_unit_combo.addItem("m", MeasureUnit.M)
+        self._meas_ribbon_unit_combo.addItem("cm", MeasureUnit.CM)
+        self._meas_ribbon_unit_combo.addItem("mm", MeasureUnit.MM)
+        measure_bar.addWidget(self._meas_ribbon_unit_lbl)
+        measure_bar.addWidget(self._meas_ribbon_unit_combo)
+
+        measure_bar.addWidget(_make_separator())
+        self._meas_shape_dim_btn = QToolButton()
+        self._meas_shape_dim_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        measure_bar.addWidget(self._meas_shape_dim_btn)
+        measure_bar.addStretch(1)
+
+        self._ribbon: QTabWidget | None = None
+        if self._show_internal_ribbon:
+            self._ribbon = QTabWidget()
+            self._ribbon.setMaximumHeight(74)
+            self._ribbon.addTab(self._ribbon_home, "")
+            self._ribbon.addTab(self._ribbon_comment, "")
+            self._ribbon.addTab(self._ribbon_measure, "")
+            root.addWidget(self._ribbon)
+
+        # Compact document status strip above canvas workspace
+        info_row = QHBoxLayout()
+        info_row.setContentsMargins(6, 0, 6, 0)
         self._doc_info_label = QLabel()
         self._doc_info_label.setProperty("muted", True)
-        tool_bar.addWidget(self._doc_info_label)
-        root.addLayout(tool_bar)
+        info_row.addWidget(self._doc_info_label)
+        info_row.addStretch(1)
+        root.addLayout(info_row)
 
         # Embedded QMainWindow for freely movable, floatable, and dockable tool panels
         self._workspace = QMainWindow(self)
@@ -733,6 +835,40 @@ class PdfViewerTab(QWidget):
         self._annot_opacity_spin.setValue(100)
         self._annot_opacity_spin.setSuffix("%")
         annot_form.addRow(self._annot_opacity_lbl, self._annot_opacity_spin)
+
+        self._annot_line_style_lbl = QLabel()
+        self._annot_line_style_combo = QComboBox()
+        self._annot_line_style_combo.addItem("", LineStyle.SOLID)
+        self._annot_line_style_combo.addItem("", LineStyle.DASHED)
+        self._annot_line_style_combo.addItem("", LineStyle.DOTTED)
+        self._annot_line_style_combo.addItem("", LineStyle.WAVY)
+        self._annot_line_style_combo.addItem("", LineStyle.DOUBLE)
+        annot_form.addRow(self._annot_line_style_lbl, self._annot_line_style_combo)
+
+        self._annot_rot_lbl = QLabel()
+        self._annot_rot_spin = QDoubleSpinBox()
+        self._annot_rot_spin.setRange(-180.0, 180.0)
+        self._annot_rot_spin.setValue(0.0)
+        self._annot_rot_spin.setSuffix("°")
+        annot_form.addRow(self._annot_rot_lbl, self._annot_rot_spin)
+
+        self._annot_w_lbl = QLabel()
+        self._annot_w_spin = QDoubleSpinBox()
+        self._annot_w_spin.setRange(4.0, 2000.0)
+        self._annot_w_spin.setValue(100.0)
+        self._annot_w_spin.setSuffix(" pt")
+        annot_form.addRow(self._annot_w_lbl, self._annot_w_spin)
+
+        self._annot_h_lbl = QLabel()
+        self._annot_h_spin = QDoubleSpinBox()
+        self._annot_h_spin.setRange(4.0, 2000.0)
+        self._annot_h_spin.setValue(60.0)
+        self._annot_h_spin.setSuffix(" pt")
+        annot_form.addRow(self._annot_h_lbl, self._annot_h_spin)
+
+        self._annot_save_custom_btn = QPushButton()
+        annot_form.addRow("", self._annot_save_custom_btn)
+
         self._annot_edit_group.setVisible(False)
         layout.addWidget(self._annot_edit_group)
 
@@ -868,6 +1004,14 @@ class PdfViewerTab(QWidget):
         self._dup_btn.clicked.connect(self.duplicate_selected)
         self._recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
         self._send_to_menu.aboutToShow.connect(self._rebuild_send_to_menu)
+        self._shapes_menu.aboutToShow.connect(self._rebuild_shapes_menu)
+        self._custom_shapes_menu.aboutToShow.connect(self._rebuild_custom_shapes_menu)
+        self._shape_dim_btn.clicked.connect(self.open_exact_shape_dialog)
+        self._meas_shape_dim_btn.clicked.connect(self.open_exact_shape_dialog)
+        self._meas_ribbon_scale_combo.currentIndexChanged.connect(
+            self._on_ribbon_scale_preset_changed
+        )
+        self._meas_ribbon_unit_combo.currentIndexChanged.connect(self._on_ribbon_unit_changed)
         self._undo_stack.canUndoChanged.connect(self._undo_btn.setEnabled)
         self._undo_stack.canRedoChanged.connect(self._redo_btn.setEnabled)
 
@@ -951,6 +1095,11 @@ class PdfViewerTab(QWidget):
         self._annot_bg_opacity_spin.valueChanged.connect(self._on_annot_editor_changed)
         self._annot_line_width_spin.valueChanged.connect(self._on_annot_editor_changed)
         self._annot_opacity_spin.valueChanged.connect(self._on_annot_editor_changed)
+        self._annot_line_style_combo.currentIndexChanged.connect(self._on_annot_editor_changed)
+        self._annot_rot_spin.valueChanged.connect(self._on_annot_editor_changed)
+        self._annot_w_spin.valueChanged.connect(self._on_annot_editor_changed)
+        self._annot_h_spin.valueChanged.connect(self._on_annot_editor_changed)
+        self._annot_save_custom_btn.clicked.connect(self.save_selected_as_custom_shape)
         self._redact_overlay_edit.textEdited.connect(self._on_redact_editor_changed)
         self._redact_fill_color_btn.clicked.connect(self._on_pick_redact_color)
 
@@ -1036,16 +1185,40 @@ class PdfViewerTab(QWidget):
             ViewerMode.DISTANCE: "viewer_mode_distance",
             ViewerMode.POLYLINE: "viewer_mode_polyline",
             ViewerMode.AREA: "viewer_mode_area",
+            ViewerMode.ANGLE: "viewer_mode_angle",
             ViewerMode.STAMP: "viewer_mode_stamp",
             ViewerMode.TEXT: "viewer_mode_text",
+            ViewerMode.TYPEWRITER: "viewer_mode_typewriter",
             ViewerMode.CALLOUT: "viewer_mode_callout",
             ViewerMode.ARROW: "viewer_mode_arrow",
+            ViewerMode.LINE: "viewer_mode_line",
             ViewerMode.HIGHLIGHT: "viewer_mode_highlight",
+            ViewerMode.UNDERLINE: "viewer_mode_underline",
+            ViewerMode.STRIKETHROUGH: "viewer_mode_strikethrough",
+            ViewerMode.PENCIL: "viewer_mode_pencil",
+            ViewerMode.POLYLINE_SHAPE: "viewer_mode_polyline_shape",
+            ViewerMode.POLYGON_FREE: "viewer_mode_polygon",
+            ViewerMode.CLOUD: "viewer_mode_cloud",
             ViewerMode.NOTE: "viewer_mode_note",
             ViewerMode.REDACT: "viewer_mode_redact",
         }
         for mode, btn in self._mode_buttons.items():
-            btn.setText(self._t(mode_keys[mode]))
+            if mode in mode_keys:
+                btn.setText(self._t(mode_keys[mode]))
+
+        if self._ribbon is not None:
+            self._ribbon.setTabText(0, self._t("ribbon_home"))
+            self._ribbon.setTabText(1, self._t("ribbon_comment"))
+            self._ribbon.setTabText(2, self._t("ribbon_measure"))
+        self._shapes_btn.setText(self._t("viewer_shapes_btn"))
+        self._custom_shapes_btn.setText(self._t("viewer_custom_shapes_btn"))
+        self._shape_dim_btn.setText(self._t("viewer_shape_by_dim"))
+        self._meas_shape_dim_btn.setText(self._t("viewer_shape_by_dim"))
+        self._meas_ribbon_scale_lbl.setText(self._t("viewer_scale_preset"))
+        self._meas_ribbon_unit_lbl.setText(self._t("viewer_unit"))
+        rc_idx = self._meas_ribbon_scale_combo.count() - 1
+        if rc_idx >= 0 and self._meas_ribbon_scale_combo.itemData(rc_idx) is None:
+            self._meas_ribbon_scale_combo.setItemText(rc_idx, self._t("viewer_scale_custom"))
 
         self._thumbnails.retranslate_ui(self._lang)
         self._thumbs_dock.setWindowTitle(self._t("viewer_pages_title"))
@@ -1120,6 +1293,15 @@ class PdfViewerTab(QWidget):
         self._annot_bg_opacity_lbl.setText(self._t("viewer_annot_bg_opacity"))
         self._annot_line_width_lbl.setText(self._t("viewer_annot_line_width"))
         self._annot_opacity_lbl.setText(self._t("viewer_annot_opacity"))
+        self._annot_line_style_lbl.setText(self._t("viewer_meas_line_style"))
+        for i in range(self._annot_line_style_combo.count()):
+            data = self._annot_line_style_combo.itemData(i)
+            ls = _coerce_enum(data, LineStyle, LineStyle.SOLID)
+            self._annot_line_style_combo.setItemText(i, self._t(line_style_keys[ls]))
+        self._annot_rot_lbl.setText(self._t("viewer_annot_rotation"))
+        self._annot_w_lbl.setText(self._t("viewer_annot_width"))
+        self._annot_h_lbl.setText(self._t("viewer_annot_height"))
+        self._annot_save_custom_btn.setText(self._t("viewer_annot_save_custom"))
         self._redact_edit_group.setTitle(self._t("viewer_redact_group"))
         self._redact_overlay_lbl.setText(self._t("viewer_redact_overlay"))
         self._redact_fill_color_lbl.setText(self._t("viewer_redact_fill_color"))
@@ -1194,6 +1376,10 @@ class PdfViewerTab(QWidget):
         self._toggle_props_btn.setIcon(get_icon("props_panel", dark=dark, size=16))
         self._reset_layout_btn.setIcon(get_icon("reset_layout", dark=dark, size=16))
         self._grid_mode_btn.setIcon(get_icon("grid", dark=dark, size=16))
+        self._shapes_btn.setIcon(get_icon("rect", dark=dark, size=16))
+        self._custom_shapes_btn.setIcon(get_icon("custom_shape", dark=dark, size=16))
+        self._shape_dim_btn.setIcon(get_icon("dim_shape", dark=dark, size=16))
+        self._meas_shape_dim_btn.setIcon(get_icon("dim_shape", dark=dark, size=16))
         mode_icons = {
             ViewerMode.SELECT: "select",
             ViewerMode.PAN: "pan",
@@ -1201,16 +1387,26 @@ class PdfViewerTab(QWidget):
             ViewerMode.DISTANCE: "distance",
             ViewerMode.POLYLINE: "polyline",
             ViewerMode.AREA: "area",
+            ViewerMode.ANGLE: "angle",
             ViewerMode.STAMP: "stamp",
             ViewerMode.TEXT: "text",
+            ViewerMode.TYPEWRITER: "typewriter",
             ViewerMode.CALLOUT: "callout",
             ViewerMode.ARROW: "arrow",
+            ViewerMode.LINE: "line",
             ViewerMode.HIGHLIGHT: "highlight",
+            ViewerMode.UNDERLINE: "underline",
+            ViewerMode.STRIKETHROUGH: "strikethrough",
+            ViewerMode.PENCIL: "pencil",
+            ViewerMode.POLYLINE_SHAPE: "polyline_shape",
+            ViewerMode.POLYGON_FREE: "polygon",
+            ViewerMode.CLOUD: "cloud",
             ViewerMode.NOTE: "note",
             ViewerMode.REDACT: "redact",
         }
         for mode, btn in self._mode_buttons.items():
-            btn.setIcon(get_icon(mode_icons[mode], dark=dark, size=16))
+            if mode in mode_icons:
+                btn.setIcon(get_icon(mode_icons[mode], dark=dark, size=16))
 
     def _rebuild_recent_menu(self) -> None:
         self._recent_menu.clear()
@@ -1261,6 +1457,249 @@ class PdfViewerTab(QWidget):
             act.triggered.connect(
                 lambda _checked=False, t=key, p=src: self.send_to_tool_requested.emit(t, p)
             )
+
+    @property
+    def ribbon_home_widget(self) -> QWidget:
+        """Home (Start) ribbon page widget for host window mounting."""
+        return self._ribbon_home
+
+    @property
+    def ribbon_comment_widget(self) -> QWidget:
+        """Comment (Komentarze) ribbon page widget for host window mounting."""
+        return self._ribbon_comment
+
+    @property
+    def ribbon_measure_widget(self) -> QWidget:
+        """Measure (Pomiary) ribbon page widget for host window mounting."""
+        return self._ribbon_measure
+
+    @property
+    def shape_library(self) -> CustomShapeLibrary:
+        """Custom shape library backing this viewer tab."""
+        return self._shape_library
+
+    def _rebuild_shapes_menu(self) -> None:
+        self._shapes_menu.clear()
+        dark = self._dark_theme
+        for label_key, icon_name, mode, sides in (
+            ("shape_rect", "rect", ViewerMode.RECT, 0),
+            ("shape_square", "square", ViewerMode.SQUARE, 0),
+            ("shape_ellipse", "ellipse", ViewerMode.ELLIPSE, 0),
+            ("shape_circle", "circle", ViewerMode.CIRCLE, 0),
+            ("shape_triangle", "polygon", ViewerMode.REGULAR_POLYGON, 3),
+            ("shape_pentagon", "polygon", ViewerMode.REGULAR_POLYGON, 5),
+            ("shape_hexagon", "polygon", ViewerMode.REGULAR_POLYGON, 6),
+            ("shape_octagon", "polygon", ViewerMode.REGULAR_POLYGON, 8),
+        ):
+            act = self._shapes_menu.addAction(
+                get_icon(icon_name, dark=dark, size=16), self._t(label_key)
+            )
+            act.triggered.connect(
+                lambda _checked=False, m=mode, n=sides: self._activate_shape_mode(m, n)
+            )
+        self._shapes_menu.addSeparator()
+        n_act = self._shapes_menu.addAction(self._t("shape_polygon"))
+        n_act.triggered.connect(self._prompt_custom_ngon_mode)
+
+    def _activate_shape_mode(self, mode: ViewerMode, sides: int = 0) -> None:
+        if sides >= 3:
+            self._canvas.set_regular_polygon_sides(sides)
+        self.set_mode(mode)
+
+    def _prompt_custom_ngon_mode(self) -> None:
+        sides, ok = QInputDialog.getInt(
+            self,
+            self._t("shape_polygon"),
+            self._t("shape_dlg_sides"),
+            5,
+            3,
+            24,
+            1,
+        )
+        if ok:
+            self._activate_shape_mode(ViewerMode.REGULAR_POLYGON, sides)
+
+    def _rebuild_custom_shapes_menu(self) -> None:
+        self._custom_shapes_menu.clear()
+        shapes = self._shape_library.list_shapes()
+        if not shapes:
+            empty = self._custom_shapes_menu.addAction(self._t("viewer_shape_custom_empty"))
+            empty.setEnabled(False)
+        else:
+            for cs in shapes:
+                act = self._custom_shapes_menu.addAction(cs.name)
+                act.triggered.connect(
+                    lambda _checked=False, s=cs: self._activate_custom_shape_mode(s)
+                )
+        self._custom_shapes_menu.addSeparator()
+        save_act = self._custom_shapes_menu.addAction(self._t("viewer_shape_save_custom"))
+        save_act.triggered.connect(self.save_selected_as_custom_shape)
+
+    def _activate_custom_shape_mode(self, shape: CustomShapeDefinition) -> None:
+        self._canvas.set_active_custom_shape(shape)
+        self.set_mode(ViewerMode.CUSTOM_SHAPE)
+
+    def save_selected_as_custom_shape(
+        self, name: str | None = None
+    ) -> CustomShapeDefinition | None:
+        """Save the currently selected shape/polygon/polyline into the custom shape library."""
+        keys = self._active_selected_keys()
+        ann_key = next((k for k in keys if k[0] == "annotation"), None)
+        if ann_key is None:
+            return None
+        entry = self._session.get_annotation(ann_key[1])
+        if entry is None:
+            return None
+        s = entry.spec
+        if len(s.points) >= 2:
+            raw_pts = s.points
+            closed = s.kind not in (
+                AnnotationKind.POLYLINE,
+                AnnotationKind.LINE,
+                AnnotationKind.PENCIL,
+            )
+        elif s.kind is AnnotationKind.RECT:
+            raw_pts = rect_box_corners(s.x, s.y, s.width, s.height, s.rotation)
+            closed = True
+        elif s.kind is AnnotationKind.POLYGON and s.sides >= 3:
+            raw_pts = regular_polygon_points(
+                s.x + s.width * 0.5, s.y + s.height * 0.5, s.width * 0.5, s.height * 0.5, s.sides
+            )
+            closed = True
+        else:
+            return None
+
+        if name is None:
+            chosen, ok = QInputDialog.getText(
+                self,
+                self._t("viewer_shape_prompt_title"),
+                self._t("viewer_shape_prompt_label"),
+            )
+            if not ok or not chosen.strip():
+                return None
+            name = chosen.strip()
+
+        norm = normalize_custom_shape_points(raw_pts)
+        xs = [p.x for p in raw_pts]
+        ys = [p.y for p in raw_pts]
+        definition = CustomShapeDefinition(
+            name=name.strip(),
+            norm_points=norm,
+            closed=closed,
+            default_width_pt=max(16.0, max(xs) - min(xs)),
+            default_height_pt=max(16.0, max(ys) - min(ys)),
+        )
+        self._shape_library.save_shape(definition)
+        return definition
+
+    def open_exact_shape_dialog(self) -> int | None:
+        """Open the exact-dimension shape dialog and place the shape at page center."""
+        if self._session.page_count == 0:
+            return None
+        dlg = ExactShapeDialog(
+            calibration=self._session.default_calibration,
+            default_unit=self._session.unit,
+            custom_shapes=self._shape_library.list_shapes(),
+            lang=self._lang,
+            parent=self,
+        )
+        if dlg.exec() != ExactShapeDialog.DialogCode.Accepted:
+            return None
+        kind_key, w_pt, h_pt, sides, custom_name = dlg.selected_shape_params()
+        return self.insert_shape_by_params(kind_key, w_pt, h_pt, sides, custom_name)
+
+    def insert_shape_by_params(
+        self,
+        kind_key: str,
+        width_pt: float,
+        height_pt: float,
+        sides: int = 0,
+        custom_shape_name: str | None = None,
+    ) -> int:
+        """Insert a shape centered on the current page from exact PDF-point dimensions."""
+        page = self._session.get_pymupdf_page(self._current_page_index)
+        x0 = max(4.0, float(page.rect.width) * 0.5 - width_pt * 0.5)
+        y0 = max(4.0, float(page.rect.height) * 0.5 - height_pt * 0.5)
+        page_num = self._current_page_index + 1
+
+        if kind_key in ("rect", "square"):
+            spec = AnnotationSpec(
+                page_number=page_num,
+                kind=AnnotationKind.RECT,
+                x=x0, y=y0, width=width_pt, height=height_pt,
+                color=(0.12, 0.35, 0.85), fill_color=(0.25, 0.55, 0.95), bg_opacity=0.12,
+            )
+        elif kind_key in ("ellipse", "circle"):
+            spec = AnnotationSpec(
+                page_number=page_num,
+                kind=AnnotationKind.ELLIPSE,
+                x=x0, y=y0, width=width_pt, height=height_pt,
+                color=(0.12, 0.35, 0.85), fill_color=(0.25, 0.55, 0.95), bg_opacity=0.12,
+            )
+        elif kind_key == "polygon":
+            n = max(3, int(sides or 5))
+            pts = regular_polygon_points(
+                x0 + width_pt * 0.5, y0 + height_pt * 0.5, width_pt * 0.5, height_pt * 0.5, n
+            )
+            spec = AnnotationSpec(
+                page_number=page_num,
+                kind=AnnotationKind.POLYGON,
+                x=x0, y=y0, width=width_pt, height=height_pt,
+                points=pts, sides=n,
+                color=(0.12, 0.35, 0.85), fill_color=(0.25, 0.55, 0.95), bg_opacity=0.12,
+            )
+        elif kind_key == "cloud":
+            spec = AnnotationSpec(
+                page_number=page_num,
+                kind=AnnotationKind.CLOUD,
+                x=x0, y=y0, width=width_pt, height=height_pt,
+                color=(0.85, 0.12, 0.12), bg_opacity=0.0,
+            )
+        elif kind_key == "custom" and custom_shape_name:
+            cs = self._shape_library.get_shape(custom_shape_name)
+            if cs is None:
+                raise InvalidInputError(f"Custom shape not found: {custom_shape_name}")
+            pts = instantiate_custom_shape_points(cs.norm_points, x0, y0, width_pt, height_pt)
+            spec = AnnotationSpec(
+                page_number=page_num,
+                kind=AnnotationKind.POLYGON if cs.closed else AnnotationKind.POLYLINE,
+                x=x0, y=y0, width=width_pt, height=height_pt,
+                points=pts, custom_shape_name=cs.name,
+                color=(0.12, 0.35, 0.85), fill_color=(0.25, 0.55, 0.95), bg_opacity=0.12,
+            )
+        else:
+            spec = AnnotationSpec(
+                page_number=page_num,
+                kind=AnnotationKind.RECT,
+                x=x0, y=y0, width=width_pt, height=height_pt,
+            )
+
+        uid = self.add_annotation(spec)
+        self.set_mode(ViewerMode.SELECT)
+        self._canvas.select_overlay("annotation", uid)
+        return uid
+
+    def _on_ribbon_scale_preset_changed(self, _index: int) -> None:
+        if self._syncing_controls:
+            return
+        data = self._meas_ribbon_scale_combo.currentData()
+        if isinstance(data, (int, float)):
+            cal = ScaleCalibration.from_ratio(float(data))
+            self.set_default_file_scale(cal, update_existing=True)
+
+    def _on_ribbon_unit_changed(self, _index: int) -> None:
+        if self._syncing_controls:
+            return
+        unit = _coerce_enum(
+            self._meas_ribbon_unit_combo.currentData(), MeasureUnit, self._session.unit
+        )
+        idx = self._unit_combo.findData(unit)
+        if idx >= 0:
+            self._unit_combo.setCurrentIndex(idx)
+
+    def _persist_tool_styles(self) -> None:
+        if self._prefs is not None:
+            self._prefs.set_tool_styles(self._canvas.get_tool_styles())
 
     def save_workspace_state(self) -> bytes:
         """Serialize the embedded dock workspace layout."""
@@ -1568,11 +2007,16 @@ class PdfViewerTab(QWidget):
     def set_unit(self, unit: MeasureUnit) -> None:
         self._session.set_unit(unit)
         self._canvas.set_unit(unit)
+        self._unit_combo.blockSignals(True)
         idx = self._unit_combo.findData(unit)
-        if idx >= 0 and self._unit_combo.currentIndex() != idx:
-            self._unit_combo.blockSignals(True)
+        if idx >= 0:
             self._unit_combo.setCurrentIndex(idx)
-            self._unit_combo.blockSignals(False)
+        self._unit_combo.blockSignals(False)
+        self._meas_ribbon_unit_combo.blockSignals(True)
+        r_idx = self._meas_ribbon_unit_combo.findData(unit)
+        if r_idx >= 0:
+            self._meas_ribbon_unit_combo.setCurrentIndex(r_idx)
+        self._meas_ribbon_unit_combo.blockSignals(False)
 
     def go_to_page(self, index_0based: int) -> None:
         if self._session.page_count == 0:
@@ -2200,18 +2644,22 @@ class PdfViewerTab(QWidget):
 
     def _sync_scale_controls(self, calibration: ScaleCalibration) -> None:
         self._active_scale_value.setText(calibration.label)
-        self._scale_combo.blockSignals(True)
-        matched = False
-        if calibration.scale_ratio is not None:
-            for i in range(self._scale_combo.count()):
-                data = self._scale_combo.itemData(i)
-                if isinstance(data, (int, float)) and abs(data - calibration.scale_ratio) < 1e-6:
-                    self._scale_combo.setCurrentIndex(i)
-                    matched = True
-                    break
-        if not matched:
-            self._scale_combo.setCurrentIndex(self._scale_combo.count() - 1)
-        self._scale_combo.blockSignals(False)
+        for combo in (self._scale_combo, self._meas_ribbon_scale_combo):
+            combo.blockSignals(True)
+            matched = False
+            if calibration.scale_ratio is not None:
+                for i in range(combo.count()):
+                    data = combo.itemData(i)
+                    if (
+                        isinstance(data, (int, float))
+                        and abs(data - calibration.scale_ratio) < 1e-6
+                    ):
+                        combo.setCurrentIndex(i)
+                        matched = True
+                        break
+            if not matched:
+                combo.setCurrentIndex(combo.count() - 1)
+            combo.blockSignals(False)
 
     def _update_save_button_label(self) -> None:
         base = self._t("viewer_save_copy")
@@ -2422,12 +2870,35 @@ class PdfViewerTab(QWidget):
     def _load_annotation_into_controls(self, spec: AnnotationSpec) -> None:
         self._syncing_controls = True
         try:
-            is_text = spec.kind in (AnnotationKind.TEXT, AnnotationKind.CALLOUT)
-            is_arrow = spec.kind is AnnotationKind.ARROW
+            is_text = spec.kind in (
+                AnnotationKind.TEXT,
+                AnnotationKind.TYPEWRITER,
+                AnnotationKind.CALLOUT,
+            )
+            is_note = spec.kind is AnnotationKind.NOTE
+            is_line = spec.kind in (
+                AnnotationKind.ARROW,
+                AnnotationKind.LINE,
+                AnnotationKind.POLYLINE,
+            )
+            is_shape = spec.kind in (
+                AnnotationKind.RECT,
+                AnnotationKind.ELLIPSE,
+                AnnotationKind.POLYGON,
+                AnnotationKind.CLOUD,
+            )
             is_highlight = spec.kind is AnnotationKind.HIGHLIGHT
+            is_pencil = spec.kind is AnnotationKind.PENCIL
+            is_markup = spec.kind in (AnnotationKind.UNDERLINE, AnnotationKind.STRIKETHROUGH)
+            can_save_custom = spec.kind in (
+                AnnotationKind.RECT,
+                AnnotationKind.POLYGON,
+                AnnotationKind.CLOUD,
+                AnnotationKind.POLYLINE,
+            )
 
-            self._annot_text_lbl.setVisible(not is_highlight)
-            self._annot_text_edit.setVisible(not is_highlight)
+            self._annot_text_lbl.setVisible(is_text or is_note)
+            self._annot_text_edit.setVisible(is_text or is_note)
             self._annot_font_family_lbl.setVisible(is_text)
             self._annot_font_family_combo.setVisible(is_text)
             self._annot_font_lbl.setVisible(is_text)
@@ -2438,12 +2909,33 @@ class PdfViewerTab(QWidget):
             self._annot_align_combo.setVisible(is_text)
             self._annot_text_color_lbl.setVisible(not is_highlight)
             self._annot_text_color_btn.setVisible(not is_highlight)
-            self._annot_bg_color_lbl.setVisible(is_text or is_highlight)
-            self._annot_bg_color_btn.setVisible(is_text or is_highlight)
-            self._annot_bg_opacity_lbl.setVisible(is_text)
-            self._annot_bg_opacity_spin.setVisible(is_text)
-            self._annot_line_width_lbl.setVisible(is_arrow or is_text or is_highlight)
-            self._annot_line_width_spin.setVisible(is_arrow or is_text or is_highlight)
+            self._annot_bg_color_lbl.setVisible(
+                (is_text and spec.kind is not AnnotationKind.TYPEWRITER) or is_shape or is_highlight
+            )
+            self._annot_bg_color_btn.setVisible(
+                (is_text and spec.kind is not AnnotationKind.TYPEWRITER) or is_shape or is_highlight
+            )
+            self._annot_bg_opacity_lbl.setVisible(
+                (is_text and spec.kind is not AnnotationKind.TYPEWRITER) or is_shape
+            )
+            self._annot_bg_opacity_spin.setVisible(
+                (is_text and spec.kind is not AnnotationKind.TYPEWRITER) or is_shape
+            )
+            self._annot_line_width_lbl.setVisible(
+                is_line or is_shape or is_highlight or is_pencil or is_markup or is_text
+            )
+            self._annot_line_width_spin.setVisible(
+                is_line or is_shape or is_highlight or is_pencil or is_markup or is_text
+            )
+            self._annot_line_style_lbl.setVisible(is_line or is_shape)
+            self._annot_line_style_combo.setVisible(is_line or is_shape)
+            self._annot_rot_lbl.setVisible(is_text or is_shape)
+            self._annot_rot_spin.setVisible(is_text or is_shape)
+            self._annot_w_lbl.setVisible(is_text or is_shape)
+            self._annot_w_spin.setVisible(is_text or is_shape)
+            self._annot_h_lbl.setVisible(is_text or is_shape)
+            self._annot_h_spin.setVisible(is_text or is_shape)
+            self._annot_save_custom_btn.setVisible(can_save_custom)
 
             self._annot_text_edit.setText(spec.text)
             fi = self._annot_font_family_combo.findData(spec.font_family)
@@ -2456,6 +2948,12 @@ class PdfViewerTab(QWidget):
             ai = self._annot_align_combo.findData(spec.text_align)
             if ai >= 0:
                 self._annot_align_combo.setCurrentIndex(ai)
+            ls_i = self._annot_line_style_combo.findData(spec.line_style)
+            if ls_i >= 0:
+                self._annot_line_style_combo.setCurrentIndex(ls_i)
+            self._annot_rot_spin.setValue(float(spec.rotation))
+            self._annot_w_spin.setValue(max(4.0, float(spec.width)))
+            self._annot_h_spin.setValue(max(4.0, float(spec.height)))
             self._annot_bg_opacity_spin.setValue(round(spec.bg_opacity * 100))
             self._annot_line_width_spin.setValue(float(spec.line_width))
             self._annot_opacity_spin.setValue(round(spec.opacity * 100))
@@ -2720,6 +3218,9 @@ class PdfViewerTab(QWidget):
                 width=updated.line_width,
                 opacity=updated.opacity,
             )
+        else:
+            self._canvas.update_tool_style_from_spec(updated)
+            self._persist_tool_styles()
         if entry.page_uid == self._current_page_uid():
             self._canvas.update_annotation_overlay(uid, updated)
         self._update_save_button_label()
@@ -2850,7 +3351,9 @@ class PdfViewerTab(QWidget):
             return
         fam = self._annot_font_family_combo.currentData()
         align_data = self._annot_align_combo.currentData()
-        align = align_data if isinstance(align_data, TextAlign) else TextAlign(align_data)
+        align = _coerce_enum(align_data, TextAlign, entry.spec.text_align)
+        ls_data = self._annot_line_style_combo.currentData()
+        lstyle = _coerce_enum(ls_data, LineStyle, entry.spec.line_style)
         updated = replace(
             entry.spec,
             text=self._annot_text_edit.text(),
@@ -2860,6 +3363,10 @@ class PdfViewerTab(QWidget):
             italic=self._annot_italic_btn.isChecked(),
             underline=self._annot_underline_btn.isChecked(),
             text_align=align,
+            line_style=lstyle,
+            rotation=float(self._annot_rot_spin.value()),
+            width=max(4.0, float(self._annot_w_spin.value())),
+            height=max(4.0, float(self._annot_h_spin.value())),
             bg_opacity=self._annot_bg_opacity_spin.value() / 100.0,
             line_width=float(self._annot_line_width_spin.value()),
             opacity=self._annot_opacity_spin.value() / 100.0,
@@ -2870,6 +3377,9 @@ class PdfViewerTab(QWidget):
                 width=updated.line_width,
                 opacity=updated.opacity,
             )
+        else:
+            self._canvas.update_tool_style_from_spec(updated)
+            self._persist_tool_styles()
         if entry.page_uid == self._current_page_uid():
             self._canvas.update_annotation_overlay(uid, updated)
         self._refresh_overlays_list()

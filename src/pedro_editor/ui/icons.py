@@ -63,7 +63,8 @@ _ICON_PATHS: dict[str, str] = {
     "pan": '<path d="M12 2v20"/><path d="M2 12h20"/>'
     '<path d="M8 6l4-4 4 4"/><path d="M8 18l4 4 4-4"/>'
     '<path d="M6 8l-4 4 4 4"/><path d="M18 8l4 4-4 4"/>',
-    "calibrate": '<path d="M3 17L17 3l4 4L7 21H3v-4z"/><path d="M14 6l4 4"/>',
+    "calibrate": '<rect x="2" y="7" width="20" height="10" rx="1.5"/>'
+    '<path d="M6 7v4"/><path d="M10 7v3"/><path d="M14 7v4"/><path d="M18 7v3"/>',
     "distance": '<path d="M3 12h18"/><path d="M3 8v8"/><path d="M21 8v8"/>',
     "polyline": '<path d="M4 18l6-10 5 6 5-9"/>'
     '<circle cx="4" cy="18" r="1.5"/><circle cx="10" cy="8" r="1.5"/>'
@@ -87,6 +88,33 @@ _ICON_PATHS: dict[str, str] = {
     "folder": (
         '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
     ),
+    "typewriter": '<path d="M4 6h16"/><path d="M12 6v13"/><path d="M8 19h8"/>',
+    "underline": '<path d="M6 4v6a6 6 0 0 0 12 0V4"/><path d="M4 20h16"/>',
+    "strikethrough": '<path d="M4 12h16"/>'
+    '<path d="M16 7a4 4 0 0 0-8 0c0 2 2 3 4 3.5"/>'
+    '<path d="M8 17a4 4 0 0 0 8 0c0-1.5-1-2.5-2.5-3"/>',
+    "line": '<path d="M4 20L20 4"/>',
+    "pencil": '<path d="M17 3l4 4L8 20H4v-4L17 3z"/>',
+    "polyline_shape": '<path d="M4 18l5-10 6 8 5-10"/>',
+    "polygon": '<polygon points="12,3 21,9 18,20 6,20 3,9"/>',
+    "rect": '<rect x="3" y="6" width="18" height="12" rx="1"/>',
+    "square": '<rect x="5" y="5" width="14" height="14" rx="1"/>',
+    "ellipse": '<ellipse cx="12" cy="12" rx="9" ry="6"/>',
+    "circle": '<circle cx="12" cy="12" r="8"/>',
+    "cloud": '<path d="M7 18a4 4 0 0 1-.8-7.9A5.5 5.5 0 0 1 17 8.5'
+    'a3.5 3.5 0 0 1 1 6.9c0 1.4-1.2 2.6-2.7 2.6H7z"/>',
+    "custom_shape": '<polygon points="12,2 15,9 22,9 16.5,14 18.5,21 12,17 5.5,21 '
+    '7.5,14 2,9 9,9"/>',
+    "dim_shape": '<rect x="5" y="6" width="14" height="11" rx="1"/>'
+    '<path d="M5 20h14"/><path d="M2 6v11"/>',
+    "angle": '<path d="M4 19h16"/><path d="M4 19L15 6"/><path d="M10 19a6 6 0 0 0-2.5-4.8"/>',
+    "home": '<path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/>',
+    "comment_tab": '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    "measure_tab": '<rect x="2" y="7" width="20" height="10" rx="1.5"/>'
+    '<path d="M6 7v4"/><path d="M10 7v3"/><path d="M14 7v4"/><path d="M18 7v3"/>',
+    "processing_tab": '<path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.9 4.9l2.8 2.8"/>'
+    '<path d="M16.3 16.3l2.8 2.8"/><path d="M2 12h4"/><path d="M18 12h4"/>'
+    '<circle cx="12" cy="12" r="4"/>',
 }
 
 
