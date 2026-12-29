@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from enum import StrEnum
 from pathlib import Path
@@ -125,3 +126,16 @@ class AppPreferences:
 
     def set_workspace_state(self, data: bytes) -> None:
         self._set("viewer/workspace_state", QByteArray(data))
+
+    def get_tool_styles(self) -> dict[str, dict[str, object]]:
+        raw = self._get("viewer/tool_styles", "")
+        if not isinstance(raw, str) or not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def set_tool_styles(self, styles: dict[str, dict[str, object]]) -> None:
+        self._set("viewer/tool_styles", json.dumps(styles, ensure_ascii=False))

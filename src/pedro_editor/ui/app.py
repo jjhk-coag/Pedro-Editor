@@ -18,6 +18,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -246,6 +248,29 @@ class MainWindow(QMainWindow):
         for idx, name in enumerate(tab_icons):
             if idx < self._tabs.count():
                 self._tabs.setTabIcon(idx, get_icon(name, dark=dark, size=16))
+        if hasattr(self, "_ribbon"):
+            for r_idx, r_name in enumerate(
+                ("home", "comment_tab", "measure_tab", "processing_tab")
+            ):
+                if r_idx < self._ribbon.count():
+                    self._ribbon.setTabIcon(r_idx, get_icon(r_name, dark=dark, size=16))
+        if hasattr(self, "_proc_tool_buttons"):
+            proc_icons = (
+                "compress",
+                "convert",
+                "pages",
+                "split_merge",
+                "rotate",
+                "reorder",
+                "flatten",
+                "watermark",
+            )
+            for t_idx, p_name in enumerate(proc_icons):
+                btn = self._proc_tool_buttons.get(t_idx + 1)
+                if btn is not None:
+                    btn.setIcon(get_icon(p_name, dark=dark, size=16))
+        if hasattr(self, "_use_open_pdf_btn"):
+            self._use_open_pdf_btn.setIcon(get_icon("send_to", dark=dark, size=16))
         if hasattr(self, "_shortcuts_btn"):
             self._shortcuts_btn.setIcon(get_icon("shortcuts", dark=dark, size=16))
         if hasattr(self, "_open_folder_btn"):
@@ -292,7 +317,59 @@ class MainWindow(QMainWindow):
             out_edit.setText(str(src.with_name(f"{src.stem}{suffix}")))
         if tool_key == "watermark" and not self._num_in.text().strip():
             self._num_in.setText(src_str)
+        self._active_proc_index = tab_idx
+        if hasattr(self, "_proc_tool_buttons") and tab_idx in self._proc_tool_buttons:
+            self._proc_tool_buttons[tab_idx].setChecked(True)
+        if hasattr(self, "_ribbon"):
+            self._ribbon.blockSignals(True)
+            self._ribbon.setCurrentIndex(3)
+            self._ribbon.blockSignals(False)
         self._tabs.setCurrentIndex(tab_idx)
+
+    def _on_ribbon_tab_changed(self, ribbon_index: int) -> None:
+        if ribbon_index in (0, 1, 2):
+            self._tabs.setCurrentIndex(0)
+        elif ribbon_index == 3:
+            self._select_processing_tool(self._active_proc_index)
+
+    def _select_processing_tool(self, tab_idx: int) -> None:
+        self._active_proc_index = max(1, min(8, int(tab_idx)))
+        if self._active_proc_index in self._proc_tool_buttons:
+            self._proc_tool_buttons[self._active_proc_index].setChecked(True)
+        self._tabs.setCurrentIndex(self._active_proc_index)
+        self._prefill_active_tool_with_open_pdf(only_if_empty=True)
+
+    def _prefill_active_tool_with_open_pdf(self, *, only_if_empty: bool = False) -> None:
+        src = self._viewer_tab.document_path
+        if src is None:
+            return
+        idx_map: dict[int, str] = {
+            1: "compress",
+            2: "convert",
+            3: "pages",
+            4: "split",
+            5: "rotate",
+            6: "reorder",
+            7: "flatten",
+            8: "watermark",
+        }
+        in_map: dict[int, QLineEdit] = {
+            1: self._comp_in,
+            2: self._p2i_in,
+            3: self._pages_in,
+            4: self._split_in,
+            5: self._rot_in,
+            6: self._reord_in,
+            7: self._flat_in,
+            8: self._wm_in,
+        }
+        key = idx_map.get(self._active_proc_index)
+        in_edit = in_map.get(self._active_proc_index)
+        if key is None or in_edit is None:
+            return
+        if only_if_empty and in_edit.text().strip():
+            return
+        self.send_pdf_to_tool(key, src)
 
     def _on_language_changed(self, _index: int) -> None:
         lang = self._lang_combo.currentData()
@@ -342,6 +419,19 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "_viewer_tab"):
             self._viewer_tab.retranslate_ui(self._lang)
+
+        if hasattr(self, "_ribbon"):
+            self._ribbon.setTabText(0, self._t("ribbon_home"))
+            self._ribbon.setTabText(1, self._t("ribbon_comment"))
+            self._ribbon.setTabText(2, self._t("ribbon_measure"))
+            self._ribbon.setTabText(3, self._t("ribbon_processing"))
+        if hasattr(self, "_proc_tool_buttons"):
+            for idx, key in enumerate(tab_keys[1:], start=1):
+                btn = self._proc_tool_buttons.get(idx)
+                if btn is not None:
+                    btn.setText(self._t(key))
+        if hasattr(self, "_use_open_pdf_btn"):
+            self._use_open_pdf_btn.setText(self._t("ribbon_use_open_pdf"))
 
         if hasattr(self, "_toggle_report_btn"):
             self._update_report_toggle_text()
@@ -410,13 +500,14 @@ class MainWindow(QMainWindow):
         header.addWidget(self._lang_combo)
         root_layout.addLayout(header)
 
-        # Tabs
+        # Tabs (tab bar hidden; driven cleanly by the 4-tab PDF-XChange Ribbon)
         self._tabs = QTabWidget()
         self._viewer_tab = PdfViewerTab(
             self._lang,
             on_result=self._display_result,
             on_error=self._on_task_failed,
             preferences=self._prefs,
+            show_internal_ribbon=False,
         )
         self._viewer_tab.send_to_tool_requested.connect(self.send_pdf_to_tool)
         self._tabs.addTab(self._viewer_tab, "")
@@ -428,6 +519,43 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(_wrap_in_scroll_area(self._build_reorder_tab()), "")
         self._tabs.addTab(_wrap_in_scroll_area(self._build_flatten_tab()), "")
         self._tabs.addTab(_wrap_in_scroll_area(self._build_watermark_tab()), "")
+        self._tabs.tabBar().setVisible(False)
+
+        # Unified 4-tab PDF-XChange Ribbon: Home | Comment | Measure | PDF Processing
+        self._ribbon_processing = QWidget()
+        proc_bar = QHBoxLayout(self._ribbon_processing)
+        proc_bar.setContentsMargins(6, 3, 6, 3)
+        proc_bar.setSpacing(4)
+        self._proc_group = QButtonGroup(self)
+        self._proc_group.setExclusive(True)
+        self._proc_tool_buttons: dict[int, QToolButton] = {}
+        self._active_proc_index = 1
+        for tab_idx in range(1, 9):
+            pbtn = QToolButton()
+            pbtn.setCheckable(True)
+            pbtn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self._proc_group.addButton(pbtn, tab_idx)
+            self._proc_tool_buttons[tab_idx] = pbtn
+            proc_bar.addWidget(pbtn)
+            pbtn.clicked.connect(
+                lambda _checked=False, idx=tab_idx: self._select_processing_tool(idx)
+            )
+        self._proc_tool_buttons[1].setChecked(True)
+        proc_bar.addStretch(1)
+        self._use_open_pdf_btn = QToolButton()
+        self._use_open_pdf_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._use_open_pdf_btn.clicked.connect(self._prefill_active_tool_with_open_pdf)
+        proc_bar.addWidget(self._use_open_pdf_btn)
+
+        self._ribbon = QTabWidget()
+        self._ribbon.setMaximumHeight(74)
+        self._ribbon.addTab(self._viewer_tab.ribbon_home_widget, "")
+        self._ribbon.addTab(self._viewer_tab.ribbon_comment_widget, "")
+        self._ribbon.addTab(self._viewer_tab.ribbon_measure_widget, "")
+        self._ribbon.addTab(self._ribbon_processing, "")
+        self._ribbon.currentChanged.connect(self._on_ribbon_tab_changed)
+
+        root_layout.addWidget(self._ribbon)
         root_layout.addWidget(self._tabs, stretch=1)
 
         # Compact collapsible bottom status bar

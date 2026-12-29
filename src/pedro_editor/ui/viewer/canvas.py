@@ -39,8 +39,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pedro_editor.core.annotations import AnnotationKind, AnnotationSpec
+from pedro_editor.core.annotations import (
+    AnnotationKind,
+    AnnotationSpec,
+    build_revision_cloud_points,
+    instantiate_custom_shape_points,
+    regular_polygon_points,
+)
+from pedro_editor.core.custom_shapes import CustomShapeDefinition
 from pedro_editor.core.measure import (
+    LineStyle,
     MeasurementKind,
     MeasurementSpec,
     MeasureUnit,
@@ -74,11 +82,26 @@ class ViewerMode(StrEnum):
     DISTANCE = "distance"
     POLYLINE = "polyline"
     AREA = "area"
+    ANGLE = "angle"
     STAMP = "stamp"
     TEXT = "text"
+    TYPEWRITER = "typewriter"
     CALLOUT = "callout"
     ARROW = "arrow"
+    LINE = "line"
     HIGHLIGHT = "highlight"
+    UNDERLINE = "underline"
+    STRIKETHROUGH = "strikethrough"
+    PENCIL = "pencil"
+    POLYLINE_SHAPE = "polyline_shape"
+    POLYGON_FREE = "polygon_free"
+    RECT = "rect"
+    SQUARE = "square"
+    ELLIPSE = "ellipse"
+    CIRCLE = "circle"
+    REGULAR_POLYGON = "regular_polygon"
+    CLOUD = "cloud"
+    CUSTOM_SHAPE = "custom_shape"
     NOTE = "note"
     REDACT = "redact"
 
@@ -298,6 +321,35 @@ class PdfCanvasView(QGraphicsView):
         self._highlight_color: tuple[float, float, float] = (1.0, 0.92, 0.2)
         self._highlight_width: float = 16.0
         self._highlight_opacity: float = 0.35
+        self._polygon_sides: int = 5
+        self._active_custom_shape: CustomShapeDefinition | None = None
+        self._shape_dragging: bool = False
+        self._pencil_drawing: bool = False
+        self._tool_styles: dict[str, dict[str, object]] = {
+            "line": {
+                "color": [0.85, 0.12, 0.12],
+                "line_width": 1.8,
+                "line_style": "solid",
+                "opacity": 1.0,
+            },
+            "shape": {
+                "color": [0.12, 0.35, 0.85],
+                "fill_color": [0.25, 0.55, 0.95],
+                "bg_opacity": 0.12,
+                "line_width": 1.8,
+                "line_style": "solid",
+                "opacity": 1.0,
+            },
+            "pencil": {"color": [0.85, 0.12, 0.12], "line_width": 2.5, "opacity": 1.0},
+            "text": {
+                "color": [0.1, 0.1, 0.12],
+                "fill_color": [1.0, 1.0, 0.92],
+                "bg_opacity": 0.85,
+                "font_size": 12.0,
+                "opacity": 1.0,
+            },
+            "markup": {"color": [0.9, 0.12, 0.12], "line_width": 1.8, "opacity": 0.95},
+        }
 
         self._interaction_callbacks = InteractionCallbacks(
             get_grid_mode=lambda: self._grid_mode,
@@ -493,6 +545,91 @@ class PdfCanvasView(QGraphicsView):
             self._highlight_width = max(2.0, min(60.0, float(width)))
         if opacity is not None:
             self._highlight_opacity = max(0.05, min(0.95, float(opacity)))
+
+    def set_regular_polygon_sides(self, sides: int) -> None:
+        """Set number of sides used when drawing ``ViewerMode.REGULAR_POLYGON``."""
+        self._polygon_sides = max(3, min(24, int(sides)))
+
+    def set_active_custom_shape(self, shape: CustomShapeDefinition | None) -> None:
+        """Set the active custom shape used by ``ViewerMode.CUSTOM_SHAPE``."""
+        self._active_custom_shape = shape
+
+    def set_tool_styles(self, styles: dict[str, dict[str, object]]) -> None:
+        """Merge persisted per-category default tool styles."""
+        for cat, values in styles.items():
+            if isinstance(values, dict):
+                self._tool_styles.setdefault(cat, {}).update(values)
+
+    def get_tool_styles(self) -> dict[str, dict[str, object]]:
+        """Return a shallow copy of current per-category default tool styles."""
+        return {k: dict(v) for k, v in self._tool_styles.items()}
+
+    def update_tool_style_from_spec(self, spec: AnnotationSpec) -> None:
+        """Remember style attributes from an edited annotation for future items."""
+        if spec.kind in (AnnotationKind.LINE, AnnotationKind.ARROW, AnnotationKind.POLYLINE):
+            self._tool_styles["line"] = {
+                "color": list(spec.color),
+                "line_width": spec.line_width,
+                "line_style": spec.line_style.value,
+                "opacity": spec.opacity,
+            }
+        elif spec.kind in (
+            AnnotationKind.RECT,
+            AnnotationKind.ELLIPSE,
+            AnnotationKind.POLYGON,
+            AnnotationKind.CLOUD,
+        ):
+            self._tool_styles["shape"] = {
+                "color": list(spec.color),
+                "fill_color": list(spec.fill_color) if spec.fill_color else None,
+                "bg_opacity": spec.bg_opacity,
+                "line_width": spec.line_width,
+                "line_style": spec.line_style.value,
+                "opacity": spec.opacity,
+            }
+        elif spec.kind is AnnotationKind.PENCIL:
+            self._tool_styles["pencil"] = {
+                "color": list(spec.color),
+                "line_width": spec.line_width,
+                "opacity": spec.opacity,
+            }
+        elif spec.kind in (AnnotationKind.UNDERLINE, AnnotationKind.STRIKETHROUGH):
+            self._tool_styles["markup"] = {
+                "color": list(spec.color),
+                "line_width": spec.line_width,
+                "opacity": spec.opacity,
+            }
+        elif spec.kind in (AnnotationKind.TEXT, AnnotationKind.TYPEWRITER, AnnotationKind.CALLOUT):
+            self._tool_styles["text"] = {
+                "color": list(spec.color),
+                "fill_color": list(spec.fill_color) if spec.fill_color else [1.0, 1.0, 0.92],
+                "bg_opacity": spec.bg_opacity,
+                "font_size": spec.font_size,
+                "opacity": spec.opacity,
+            }
+
+    def _style_color(
+        self, cat: str, key: str, fallback: tuple[float, float, float]
+    ) -> tuple[float, float, float]:
+        raw = self._tool_styles.get(cat, {}).get(key)
+        if isinstance(raw, (list, tuple)) and len(raw) == 3:
+            return (float(raw[0]), float(raw[1]), float(raw[2]))
+        return fallback
+
+    def _style_float(self, cat: str, key: str, fallback: float) -> float:
+        raw = self._tool_styles.get(cat, {}).get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+        return fallback
+
+    def _style_line_style(self, cat: str) -> LineStyle:
+        raw = self._tool_styles.get(cat, {}).get("line_style", "solid")
+        if isinstance(raw, LineStyle):
+            return raw
+        try:
+            return LineStyle(str(raw))
+        except ValueError:
+            return LineStyle.SOLID
 
     # ------------------------------------------------------------------
     # Zoom & fit controls (anchored, no jump)
@@ -809,6 +946,8 @@ class PdfCanvasView(QGraphicsView):
         self._draft_points.clear()
         self._highlight_drawing = False
         self._highlight_snap_ctrl = False
+        self._shape_dragging = False
+        self._pencil_drawing = False
         self._clear_draft_preview()
         self.clear_snap_guides()
         self.hide_hud()
@@ -855,7 +994,110 @@ class PdfCanvasView(QGraphicsView):
         if not self._draft_points:
             return
 
-        if self._mode is ViewerMode.HIGHLIGHT:
+        if self._mode in (
+            ViewerMode.RECT,
+            ViewerMode.SQUARE,
+            ViewerMode.ELLIPSE,
+            ViewerMode.CIRCLE,
+            ViewerMode.REGULAR_POLYGON,
+            ViewerMode.CLOUD,
+            ViewerMode.CUSTOM_SHAPE,
+        ) and cursor_pt is not None:
+            p0 = self._draft_points[0]
+            dx = cursor_pt.x - p0.x
+            dy = cursor_pt.y - p0.y
+            if self._mode in (ViewerMode.SQUARE, ViewerMode.CIRCLE):
+                side = max(abs(dx), abs(dy))
+                dx = side if dx >= 0 else -side
+                dy = side if dy >= 0 else -side
+            x0, y0 = min(p0.x, p0.x + dx), min(p0.y, p0.y + dy)
+            w, h = max(4.0, abs(dx)), max(4.0, abs(dy))
+            sc = self._style_color("shape", "color", (0.12, 0.35, 0.85))
+            pen = QPen(
+                QColor(round(sc[0] * 255), round(sc[1] * 255), round(sc[2] * 255)),
+                1.5,
+                Qt.PenStyle.DashLine,
+            )
+            pen.setCosmetic(True)
+            if self._mode in (ViewerMode.ELLIPSE, ViewerMode.CIRCLE):
+                ep = QPainterPath()
+                ep.addEllipse(QRectF(x0, y0, w, h))
+                item = QGraphicsPathItem(ep)
+                item.setPen(pen)
+                item.setZValue(30.0)
+                self._scene.addItem(item)
+                self._draft_preview_items.append(item)
+            elif self._mode is ViewerMode.REGULAR_POLYGON:
+                poly = regular_polygon_points(
+                    x0 + w * 0.5, y0 + h * 0.5, w * 0.5, h * 0.5, self._polygon_sides
+                )
+                item_p = QGraphicsPolygonItem(QPolygonF([QPointF(p.x, p.y) for p in poly]))
+                item_p.setPen(pen)
+                item_p.setZValue(30.0)
+                self._scene.addItem(item_p)
+                self._draft_preview_items.append(item_p)
+            elif self._mode is ViewerMode.CLOUD:
+                base = (
+                    Point2D(x0, y0),
+                    Point2D(x0 + w, y0),
+                    Point2D(x0 + w, y0 + h),
+                    Point2D(x0, y0 + h),
+                )
+                cl = build_revision_cloud_points(base)
+                item_c = QGraphicsPolygonItem(QPolygonF([QPointF(p.x, p.y) for p in cl]))
+                item_c.setPen(pen)
+                item_c.setZValue(30.0)
+                self._scene.addItem(item_c)
+                self._draft_preview_items.append(item_c)
+            elif self._mode is ViewerMode.CUSTOM_SHAPE and self._active_custom_shape is not None:
+                cs_pts = instantiate_custom_shape_points(
+                    self._active_custom_shape.norm_points, x0, y0, w, h
+                )
+                item_cs = QGraphicsPolygonItem(QPolygonF([QPointF(p.x, p.y) for p in cs_pts]))
+                item_cs.setPen(pen)
+                item_cs.setZValue(30.0)
+                self._scene.addItem(item_cs)
+                self._draft_preview_items.append(item_cs)
+            else:
+                item_r = QGraphicsPolygonItem(
+                    QPolygonF(
+                        [
+                            QPointF(x0, y0),
+                            QPointF(x0 + w, y0),
+                            QPointF(x0 + w, y0 + h),
+                            QPointF(x0, y0 + h),
+                        ]
+                    )
+                )
+                item_r.setPen(pen)
+                item_r.setZValue(30.0)
+                self._scene.addItem(item_r)
+                self._draft_preview_items.append(item_r)
+            return
+
+        if self._mode is ViewerMode.PENCIL:
+            pts = list(self._draft_points)
+            if cursor_pt is not None:
+                pts.append(cursor_pt)
+            if len(pts) >= 2:
+                sc = self._style_color("pencil", "color", (0.85, 0.12, 0.12))
+                lw = self._style_float("pencil", "line_width", 2.5)
+                path = QPainterPath(QPointF(pts[0].x, pts[0].y))
+                for pt in pts[1:]:
+                    path.lineTo(pt.x, pt.y)
+                pen = QPen(
+                    QColor(round(sc[0] * 255), round(sc[1] * 255), round(sc[2] * 255)), lw
+                )
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                path_item = QGraphicsPathItem(path)
+                path_item.setPen(pen)
+                path_item.setZValue(30.0)
+                self._scene.addItem(path_item)
+                self._draft_preview_items.append(path_item)
+            return
+
+        if self._mode in (ViewerMode.HIGHLIGHT, ViewerMode.UNDERLINE, ViewerMode.STRIKETHROUGH):
             fr, fg, fb = (round(c * 255) for c in self._highlight_color)
             hl_color = QColor(fr, fg, fb, round(self._highlight_opacity * 255))
             if self._highlight_snap_ctrl and cursor_pt is not None and self._page_item is not None:
@@ -954,6 +1196,32 @@ class PdfCanvasView(QGraphicsView):
             )
             self.cancel_draft()
             self.measurement_created.emit(spec)
+        elif self._mode is ViewerMode.POLYLINE_SHAPE and len(self._draft_points) >= 2:
+            spec_pl = AnnotationSpec(
+                page_number=self._current_page_number,
+                kind=AnnotationKind.POLYLINE,
+                points=tuple(self._draft_points),
+                color=self._style_color("line", "color", (0.85, 0.12, 0.12)),
+                line_width=self._style_float("line", "line_width", 1.8),
+                line_style=self._style_line_style("line"),
+                opacity=self._style_float("line", "opacity", 1.0),
+            )
+            self.cancel_draft()
+            self.annotation_created.emit(spec_pl)
+        elif self._mode is ViewerMode.POLYGON_FREE and len(self._draft_points) >= 3:
+            spec_pg = AnnotationSpec(
+                page_number=self._current_page_number,
+                kind=AnnotationKind.POLYGON,
+                points=tuple(self._draft_points),
+                color=self._style_color("shape", "color", (0.12, 0.35, 0.85)),
+                fill_color=self._style_color("shape", "fill_color", (0.25, 0.55, 0.95)),
+                bg_opacity=self._style_float("shape", "bg_opacity", 0.12),
+                line_width=self._style_float("shape", "line_width", 1.8),
+                line_style=self._style_line_style("shape"),
+                opacity=self._style_float("shape", "opacity", 1.0),
+            )
+            self.cancel_draft()
+            self.annotation_created.emit(spec_pg)
 
     def _scene_point_clamped(self, scene_pos: QPointF) -> Point2D | None:
         if self._page_item is None:
@@ -1046,7 +1314,12 @@ class PdfCanvasView(QGraphicsView):
             return
 
         if event.button() == Qt.MouseButton.RightButton:
-            if self._mode in (ViewerMode.POLYLINE, ViewerMode.AREA) and self._draft_points:
+            if self._mode in (
+                ViewerMode.POLYLINE,
+                ViewerMode.AREA,
+                ViewerMode.POLYLINE_SHAPE,
+                ViewerMode.POLYGON_FREE,
+            ) and self._draft_points:
                 self._finish_draft()
                 event.accept()
                 return
@@ -1077,8 +1350,91 @@ class PdfCanvasView(QGraphicsView):
                 width=160.0,
                 height=44.0,
                 text="Text",
+                color=self._style_color("text", "color", (0.1, 0.1, 0.12)),
+                fill_color=self._style_color("text", "fill_color", (1.0, 1.0, 0.92)),
+                bg_opacity=self._style_float("text", "bg_opacity", 0.85),
+                font_size=self._style_float("text", "font_size", 12.0),
+                opacity=self._style_float("text", "opacity", 1.0),
             )
             self.annotation_created.emit(spec)
+            event.accept()
+            return
+
+        if self._mode is ViewerMode.TYPEWRITER:
+            spec = AnnotationSpec(
+                page_number=self._current_page_number,
+                kind=AnnotationKind.TYPEWRITER,
+                x=pt.x,
+                y=pt.y,
+                width=160.0,
+                height=28.0,
+                text="Text",
+                color=self._style_color("text", "color", (0.1, 0.1, 0.12)),
+                bg_opacity=0.0,
+                font_size=self._style_float("text", "font_size", 12.0),
+                opacity=self._style_float("text", "opacity", 1.0),
+            )
+            self.annotation_created.emit(spec)
+            event.accept()
+            return
+
+        if self._mode is ViewerMode.LINE:
+            if self._draft_points and ctrl_held:
+                pt = snap_point_to_angle_step(self._draft_points[-1], pt, ctrl_held=True)
+            self._draft_points.append(pt)
+            if len(self._draft_points) >= 2:
+                spec_ln = AnnotationSpec(
+                    page_number=self._current_page_number,
+                    kind=AnnotationKind.LINE,
+                    points=(self._draft_points[0], self._draft_points[1]),
+                    color=self._style_color("line", "color", (0.85, 0.12, 0.12)),
+                    line_width=self._style_float("line", "line_width", 1.8),
+                    line_style=self._style_line_style("line"),
+                    opacity=self._style_float("line", "opacity", 1.0),
+                )
+                self.cancel_draft()
+                self.annotation_created.emit(spec_ln)
+            else:
+                self._update_draft_preview()
+            event.accept()
+            return
+
+        if self._mode is ViewerMode.PENCIL:
+            self._pencil_drawing = True
+            self._draft_points = [pt]
+            self._update_draft_preview(pt)
+            event.accept()
+            return
+
+        if self._mode in (
+            ViewerMode.RECT,
+            ViewerMode.SQUARE,
+            ViewerMode.ELLIPSE,
+            ViewerMode.CIRCLE,
+            ViewerMode.REGULAR_POLYGON,
+            ViewerMode.CLOUD,
+            ViewerMode.CUSTOM_SHAPE,
+        ):
+            self._shape_dragging = True
+            self._draft_points = [pt]
+            self._update_draft_preview(pt)
+            event.accept()
+            return
+
+        if self._mode is ViewerMode.ANGLE:
+            self._draft_points.append(pt)
+            if len(self._draft_points) >= 3:
+                spec_ang = MeasurementSpec(
+                    page_number=self._current_page_number,
+                    kind=MeasurementKind.ANGLE,
+                    points=(self._draft_points[0], self._draft_points[1], self._draft_points[2]),
+                    unit=self._unit,
+                    calibration=self._calibration,
+                )
+                self.cancel_draft()
+                self.measurement_created.emit(spec_ang)
+            else:
+                self._update_draft_preview()
             event.accept()
             return
 
@@ -1129,9 +1485,9 @@ class PdfCanvasView(QGraphicsView):
             event.accept()
             return
 
-        if self._mode is ViewerMode.HIGHLIGHT:
+        if self._mode in (ViewerMode.HIGHLIGHT, ViewerMode.UNDERLINE, ViewerMode.STRIKETHROUGH):
             self._highlight_drawing = True
-            self._highlight_snap_ctrl = ctrl_held
+            self._highlight_snap_ctrl = ctrl_held or self._mode is not ViewerMode.HIGHLIGHT
             self._draft_points = [pt]
             self._update_draft_preview(pt)
             event.accept()
@@ -1188,7 +1544,12 @@ class PdfCanvasView(QGraphicsView):
             event.accept()
             return
 
-        if self._mode in (ViewerMode.POLYLINE, ViewerMode.AREA):
+        if self._mode in (
+            ViewerMode.POLYLINE,
+            ViewerMode.AREA,
+            ViewerMode.POLYLINE_SHAPE,
+            ViewerMode.POLYGON_FREE,
+        ):
             if self._draft_points and ctrl_held:
                 pt = snap_point_to_angle_step(self._draft_points[-1], pt, ctrl_held=True)
             self._draft_points.append(pt)
@@ -1200,12 +1561,32 @@ class PdfCanvasView(QGraphicsView):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Update live drafting rubber-band geometry under the cursor (Ctrl snaps 30°)."""
-        if self._highlight_drawing and self._mode is ViewerMode.HIGHLIGHT:
+        if self._pencil_drawing and self._mode is ViewerMode.PENCIL:
+            scene_pt = self.mapToScene(event.position().toPoint())
+            cursor_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
+            if self._draft_points:
+                last = self._draft_points[-1]
+                if math.hypot(cursor_pt.x - last.x, cursor_pt.y - last.y) >= 2.0:
+                    self._draft_points.append(cursor_pt)
+            self._update_draft_preview(cursor_pt)
+            event.accept()
+            return
+        if self._shape_dragging and self._draft_points:
+            scene_pt = self.mapToScene(event.position().toPoint())
+            cursor_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
+            self._update_draft_preview(cursor_pt)
+            event.accept()
+            return
+        if self._highlight_drawing and self._mode in (
+            ViewerMode.HIGHLIGHT,
+            ViewerMode.UNDERLINE,
+            ViewerMode.STRIKETHROUGH,
+        ):
             scene_pt = self.mapToScene(event.position().toPoint())
             cursor_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
             self._highlight_snap_ctrl = bool(
                 event.modifiers() & Qt.KeyboardModifier.ControlModifier
-            )
+            ) or self._mode is not ViewerMode.HIGHLIGHT
             if not self._highlight_snap_ctrl and self._draft_points:
                 last = self._draft_points[-1]
                 if math.hypot(cursor_pt.x - last.x, cursor_pt.y - last.y) >= 2.5:
@@ -1218,8 +1599,14 @@ class PdfCanvasView(QGraphicsView):
             ViewerMode.DISTANCE,
             ViewerMode.POLYLINE,
             ViewerMode.AREA,
+            ViewerMode.ANGLE,
             ViewerMode.ARROW,
+            ViewerMode.LINE,
+            ViewerMode.POLYLINE_SHAPE,
+            ViewerMode.POLYGON_FREE,
             ViewerMode.HIGHLIGHT,
+            ViewerMode.UNDERLINE,
+            ViewerMode.STRIKETHROUGH,
             ViewerMode.REDACT,
         ):
             scene_pt = self.mapToScene(event.position().toPoint())
@@ -1229,6 +1616,9 @@ class PdfCanvasView(QGraphicsView):
                 ViewerMode.DISTANCE,
                 ViewerMode.POLYLINE,
                 ViewerMode.ARROW,
+                ViewerMode.LINE,
+                ViewerMode.POLYLINE_SHAPE,
+                ViewerMode.POLYGON_FREE,
             ):
                 cursor_pt = snap_point_to_angle_step(
                     self._draft_points[-1], cursor_pt, ctrl_held=True
@@ -1238,20 +1628,160 @@ class PdfCanvasView(QGraphicsView):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Restore drag mode after middle-mouse panning or finalize freehand highlight."""
+        if event.button() == Qt.MouseButton.LeftButton and self._pencil_drawing:
+            scene_pt = self.mapToScene(event.position().toPoint())
+            end_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
+            pts = list(self._draft_points)
+            self.cancel_draft()
+            if pts:
+                if len(pts) == 1:
+                    pts.append(Point2D(end_pt.x + 1.0, end_pt.y))
+                self.annotation_created.emit(
+                    AnnotationSpec(
+                        page_number=self._current_page_number,
+                        kind=AnnotationKind.PENCIL,
+                        points=tuple(pts),
+                        color=self._style_color("pencil", "color", (0.85, 0.12, 0.12)),
+                        line_width=self._style_float("pencil", "line_width", 2.5),
+                        opacity=self._style_float("pencil", "opacity", 1.0),
+                    )
+                )
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self._shape_dragging:
+            scene_pt = self.mapToScene(event.position().toPoint())
+            end_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
+            mode = self._mode
+            p0 = self._draft_points[0] if self._draft_points else end_pt
+            self.cancel_draft()
+            dx, dy = end_pt.x - p0.x, end_pt.y - p0.y
+            shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            if mode in (ViewerMode.SQUARE, ViewerMode.CIRCLE) or shift_held:
+                side = max(abs(dx), abs(dy))
+                dx = side if dx >= 0 else -side
+                dy = side if dy >= 0 else -side
+            x0, y0 = min(p0.x, p0.x + dx), min(p0.y, p0.y + dy)
+            w, h = max(16.0, abs(dx)), max(16.0, abs(dy))
+            sc = self._style_color("shape", "color", (0.12, 0.35, 0.85))
+            fc = self._style_color("shape", "fill_color", (0.25, 0.55, 0.95))
+            bg_op = self._style_float("shape", "bg_opacity", 0.12)
+            lw = self._style_float("shape", "line_width", 1.8)
+            ls = self._style_line_style("shape")
+            op = self._style_float("shape", "opacity", 1.0)
+            if mode in (ViewerMode.RECT, ViewerMode.SQUARE):
+                self.annotation_created.emit(
+                    AnnotationSpec(
+                        page_number=self._current_page_number,
+                        kind=AnnotationKind.RECT,
+                        x=x0, y=y0, width=w, height=h,
+                        color=sc, fill_color=fc, bg_opacity=bg_op,
+                        line_width=lw, line_style=ls, opacity=op,
+                    )
+                )
+            elif mode in (ViewerMode.ELLIPSE, ViewerMode.CIRCLE):
+                self.annotation_created.emit(
+                    AnnotationSpec(
+                        page_number=self._current_page_number,
+                        kind=AnnotationKind.ELLIPSE,
+                        x=x0, y=y0, width=w, height=h,
+                        color=sc, fill_color=fc, bg_opacity=bg_op,
+                        line_width=lw, line_style=ls, opacity=op,
+                    )
+                )
+            elif mode is ViewerMode.REGULAR_POLYGON:
+                pts_rp = regular_polygon_points(
+                    x0 + w * 0.5, y0 + h * 0.5, w * 0.5, h * 0.5, self._polygon_sides
+                )
+                self.annotation_created.emit(
+                    AnnotationSpec(
+                        page_number=self._current_page_number,
+                        kind=AnnotationKind.POLYGON,
+                        x=x0, y=y0, width=w, height=h,
+                        points=pts_rp, sides=self._polygon_sides,
+                        color=sc, fill_color=fc, bg_opacity=bg_op,
+                        line_width=lw, line_style=ls, opacity=op,
+                    )
+                )
+            elif mode is ViewerMode.CLOUD:
+                self.annotation_created.emit(
+                    AnnotationSpec(
+                        page_number=self._current_page_number,
+                        kind=AnnotationKind.CLOUD,
+                        x=x0, y=y0, width=w, height=h,
+                        color=(0.85, 0.12, 0.12), fill_color=fc, bg_opacity=0.0,
+                        line_width=lw, line_style=ls, opacity=op,
+                    )
+                )
+            elif mode is ViewerMode.CUSTOM_SHAPE and self._active_custom_shape is not None:
+                cs = self._active_custom_shape
+                pts_cs = instantiate_custom_shape_points(cs.norm_points, x0, y0, w, h)
+                self.annotation_created.emit(
+                    AnnotationSpec(
+                        page_number=self._current_page_number,
+                        kind=AnnotationKind.POLYGON if cs.closed else AnnotationKind.POLYLINE,
+                        x=x0, y=y0, width=w, height=h,
+                        points=pts_cs, custom_shape_name=cs.name,
+                        color=sc, fill_color=fc, bg_opacity=bg_op,
+                        line_width=lw, line_style=ls, opacity=op,
+                    )
+                )
+            event.accept()
+            return
         if (
             event.button() == Qt.MouseButton.LeftButton
             and self._highlight_drawing
-            and self._mode is ViewerMode.HIGHLIGHT
+            and self._mode in (
+                ViewerMode.HIGHLIGHT,
+                ViewerMode.UNDERLINE,
+                ViewerMode.STRIKETHROUGH,
+            )
         ):
             scene_pt = self.mapToScene(event.position().toPoint())
             end_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
             pts = list(self._draft_points)
+            cur_mode = self._mode
             use_snap = self._highlight_snap_ctrl or bool(
                 event.modifiers() & Qt.KeyboardModifier.ControlModifier
             )
             self.cancel_draft()
             if pts:
                 p0 = pts[0]
+                if cur_mode in (ViewerMode.UNDERLINE, ViewerMode.STRIKETHROUGH):
+                    m_kind = (
+                        AnnotationKind.UNDERLINE
+                        if cur_mode is ViewerMode.UNDERLINE
+                        else AnnotationKind.STRIKETHROUGH
+                    )
+                    mc = self._style_color("markup", "color", (0.9, 0.12, 0.12))
+                    mlw = self._style_float("markup", "line_width", 1.8)
+                    mop = self._style_float("markup", "opacity", 0.95)
+                    if self._page_item is not None:
+                        rects = snap_highlight_rects_to_page_text(
+                            self._page_item._page, p0, end_pt
+                        )
+                        if rects:
+                            for rx, ry, rw, rh in rects:
+                                self.annotation_created.emit(
+                                    AnnotationSpec(
+                                        page_number=self._current_page_number,
+                                        kind=m_kind,
+                                        x=rx, y=ry, width=rw, height=rh,
+                                        color=mc, line_width=mlw, opacity=mop,
+                                    )
+                                )
+                            event.accept()
+                            return
+                    # Fallback on scans without embedded text: clean horizontal line segment
+                    self.annotation_created.emit(
+                        AnnotationSpec(
+                            page_number=self._current_page_number,
+                            kind=m_kind,
+                            points=(p0, Point2D(end_pt.x, p0.y)),
+                            color=mc, line_width=mlw, opacity=mop,
+                        )
+                    )
+                    event.accept()
+                    return
                 if use_snap and self._page_item is not None:
                     rects = snap_highlight_rects_to_page_text(self._page_item._page, p0, end_pt)
                     if rects:
@@ -1305,7 +1835,12 @@ class PdfCanvasView(QGraphicsView):
         """Finish an active polyline/area draft on double click; pass through otherwise."""
         if (
             event.button() == Qt.MouseButton.LeftButton
-            and self._mode in (ViewerMode.POLYLINE, ViewerMode.AREA)
+            and self._mode in (
+                ViewerMode.POLYLINE,
+                ViewerMode.AREA,
+                ViewerMode.POLYLINE_SHAPE,
+                ViewerMode.POLYGON_FREE,
+            )
             and self._draft_points
         ):
             self._finish_draft()
@@ -1355,6 +1890,9 @@ class PdfCanvasView(QGraphicsView):
                 Qt.Key.Key_T: ViewerMode.TEXT,
                 Qt.Key.Key_M: ViewerMode.HIGHLIGHT,
                 Qt.Key.Key_R: ViewerMode.REDACT,
+                Qt.Key.Key_L: ViewerMode.LINE,
+                Qt.Key.Key_O: ViewerMode.PENCIL,
+                Qt.Key.Key_U: ViewerMode.RECT,
             }
             target_mode = mode_shortcuts.get(event.key())
             if target_mode is not None:
@@ -1363,7 +1901,12 @@ class PdfCanvasView(QGraphicsView):
                 return
         if (
             event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
-            and self._mode in (ViewerMode.POLYLINE, ViewerMode.AREA)
+            and self._mode in (
+                ViewerMode.POLYLINE,
+                ViewerMode.AREA,
+                ViewerMode.POLYLINE_SHAPE,
+                ViewerMode.POLYGON_FREE,
+            )
             and self._draft_points
         ):
             self._finish_draft()
