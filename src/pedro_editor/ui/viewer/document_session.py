@@ -157,6 +157,7 @@ class SessionSnapshot:
     next_z_order: int
     next_group_id: int
     is_dirty: bool
+    paint_layers: tuple[tuple[int, bytes], ...] = ()
 
 
 class DocumentSession:
@@ -172,6 +173,7 @@ class DocumentSession:
         self._annotations: dict[int, SessionAnnotation] = {}
         self._redactions: dict[int, SessionRedaction] = {}
         self._bookmarks: list[BookmarkEntry] = []
+        self._paint_layers: dict[int, bytes] = {}
         self._next_uid: int = 1
         self._next_z_order: int = 1
         self._next_group_id: int = 1
@@ -311,6 +313,7 @@ class DocumentSession:
         self._annotations.clear()
         self._redactions.clear()
         self._bookmarks.clear()
+        self._paint_layers.clear()
         self._is_dirty = False
         self._default_calibration = ScaleCalibration.from_ratio(1.0)
         self._revision += 1
@@ -333,6 +336,20 @@ class DocumentSession:
         self._bookmarks = list(bookmarks)
         self._bump(dirty=True)
 
+    def get_paint_layer(self, page_uid: int) -> bytes | None:
+        """Return lossless PNG bytes of the erasable freehand paint layer for ``page_uid``."""
+        return self._paint_layers.get(page_uid)
+
+    def set_paint_layer(self, page_uid: int, png_bytes: bytes | None) -> None:
+        """Store or clear the erasable freehand paint layer PNG bytes for ``page_uid``."""
+        if not png_bytes:
+            if page_uid in self._paint_layers:
+                del self._paint_layers[page_uid]
+                self._bump(dirty=True)
+            return
+        self._paint_layers[page_uid] = bytes(png_bytes)
+        self._bump(dirty=True)
+
     # ------------------------------------------------------------------
     # Undo / Redo snapshots
     # ------------------------------------------------------------------
@@ -352,6 +369,7 @@ class DocumentSession:
             next_z_order=self._next_z_order,
             next_group_id=self._next_group_id,
             is_dirty=self._is_dirty,
+            paint_layers=tuple(self._paint_layers.items()),
         )
 
     def restore_snapshot(self, snapshot: SessionSnapshot) -> None:
@@ -362,6 +380,7 @@ class DocumentSession:
         self._annotations = {a.uid: replace(a) for a in snapshot.annotations}
         self._redactions = {r.uid: replace(r) for r in snapshot.redactions}
         self._bookmarks = list(snapshot.bookmarks)
+        self._paint_layers = {int(uid): bytes(data) for uid, data in snapshot.paint_layers}
         self._default_calibration = snapshot.default_calibration
         self._unit = snapshot.unit
         self._next_uid = snapshot.next_uid
@@ -437,6 +456,7 @@ class DocumentSession:
         self._redactions = {
             uid: item for uid, item in self._redactions.items() if item.page_uid != removed.uid
         }
+        self._paint_layers.pop(removed.uid, None)
         self._bump(dirty=True)
         return min(display_index, len(self._pages) - 1)
 
@@ -646,12 +666,14 @@ class DocumentSession:
             and not self._stamps
             and not self._annotations
             and not self._redactions
+            and not self._paint_layers
         ):
             return
         self._measurements.clear()
         self._stamps.clear()
         self._annotations.clear()
         self._redactions.clear()
+        self._paint_layers.clear()
         self._bump(dirty=True)
 
     # ------------------------------------------------------------------
@@ -842,6 +864,7 @@ class DocumentSession:
 
         try:
             base_tmp = _make_temp_pdf("base")
+            paint_layers_applied = 0
             with open_pdf(self._path, password=self._password) as src_doc:
                 src_page_count = src_doc.page_count
                 src_meta = dict(src_doc.metadata or {})
@@ -853,6 +876,14 @@ class DocumentSession:
                             to_page=entry.source_index,
                         )
                         out_doc[-1].set_rotation(entry.effective_rotation)
+                        paint_png = self._paint_layers.get(entry.uid)
+                        if paint_png:
+                            out_doc[-1].insert_image(
+                                out_doc[-1].rect,
+                                stream=paint_png,
+                                overlay=True,
+                            )
+                            paint_layers_applied += 1
 
                     src_meta["keywords"] = _merge_scale_into_keywords(
                         src_meta.get("keywords"),
@@ -946,6 +977,7 @@ class DocumentSession:
             "annotations_applied": len(mapped_annotations),
             "stamps_applied": len(mapped_stamps),
             "redactions_applied": len(mapped_redactions),
+            "paint_layers_applied": paint_layers_applied,
             "flattened": flatten,
         }
 

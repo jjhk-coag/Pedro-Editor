@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 
@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QTabBar,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -193,6 +194,17 @@ def _make_separator() -> QFrame:
     return sep
 
 
+@dataclass
+class _DocTabState:
+    """Isolated editing state for one open PDF document tab."""
+
+    session: DocumentSession
+    undo_stack: QUndoStack
+    current_page_index: int = 0
+    zoom_factor: float = 1.0
+    editing_target: tuple[str, int] | None = None
+
+
 class PdfViewerTab(QWidget):
     """Tab widget combining tiled PDF viewer, dockable panels, Undo/Redo, and M5 tools."""
 
@@ -221,10 +233,15 @@ class PdfViewerTab(QWidget):
         self._thread_pool = QThreadPool.globalInstance()
         self._active_worker: CoreTaskWorker | None = None
 
-        self._session = DocumentSession()
-        self._undo_stack = QUndoStack(self)
+        self._doc_tabs: list[_DocTabState] = [
+            _DocTabState(session=DocumentSession(), undo_stack=QUndoStack(self))
+        ]
+        self._active_doc_idx: int = 0
+        self._session = self._doc_tabs[0].session
+        self._undo_stack = self._doc_tabs[0].undo_stack
         self._current_page_index: int = 0
         self._tile_cache = PdfTileCache()
+        self._syncing_doc_tabs: bool = False
 
         self._editing_target: tuple[str, int] | None = None
         self._syncing_controls: bool = False
@@ -282,7 +299,8 @@ class PdfViewerTab(QWidget):
     def _make_mode_btn(self, mode: ViewerMode) -> QToolButton:
         btn = QToolButton()
         btn.setCheckable(True)
-        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        btn.setIconSize(QSize(18, 18))
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._mode_group.addButton(btn)
         self._mode_buttons[mode] = btn
         return btn
@@ -296,58 +314,73 @@ class PdfViewerTab(QWidget):
         self._mode_group.setExclusive(True)
         self._mode_buttons: dict[ViewerMode, QToolButton] = {}
 
-        # ---------------- Ribbon Page 0: Home (Start) ----------------
+        # ---------------- Ribbon Page 0: Home (Start, 2 icon rows) ----------------
         self._ribbon_home = QWidget()
-        home_bar = QHBoxLayout(self._ribbon_home)
-        home_bar.setContentsMargins(6, 3, 6, 3)
-        home_bar.setSpacing(4)
+        home_outer = QVBoxLayout(self._ribbon_home)
+        home_outer.setContentsMargins(4, 2, 4, 2)
+        home_outer.setSpacing(2)
+        home_r1 = QHBoxLayout()
+        home_r1.setSpacing(3)
+        home_r2 = QHBoxLayout()
+        home_r2.setSpacing(3)
 
-        self._open_btn = QPushButton()
+        self._open_btn = QToolButton()
+        self._open_btn.setIconSize(QSize(18, 18))
+        self._open_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._recent_btn = QToolButton()
+        self._recent_btn.setIconSize(QSize(18, 18))
         self._recent_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._recent_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._recent_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._recent_menu = QMenu(self._recent_btn)
         self._recent_btn.setMenu(self._recent_menu)
 
-        self._save_btn = QPushButton()
+        self._save_btn = QToolButton()
+        self._save_btn.setIconSize(QSize(18, 18))
+        self._save_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._flatten_save_cb = QCheckBox()
-        home_bar.addWidget(self._open_btn)
-        home_bar.addWidget(self._recent_btn)
-        home_bar.addWidget(self._save_btn)
-        home_bar.addWidget(self._flatten_save_cb)
+        home_r1.addWidget(self._open_btn)
+        home_r1.addWidget(self._recent_btn)
+        home_r1.addWidget(self._save_btn)
+        home_r1.addWidget(self._flatten_save_cb)
 
-        home_bar.addWidget(_make_separator())
+        home_r1.addWidget(_make_separator())
         self._undo_btn = QToolButton()
+        self._undo_btn.setIconSize(QSize(18, 18))
         self._undo_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._redo_btn = QToolButton()
+        self._redo_btn.setIconSize(QSize(18, 18))
         self._redo_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._paste_btn = QToolButton()
+        self._paste_btn.setIconSize(QSize(18, 18))
         self._paste_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._dup_btn = QToolButton()
+        self._dup_btn.setIconSize(QSize(18, 18))
         self._dup_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._undo_btn.setEnabled(False)
         self._redo_btn.setEnabled(False)
         self._dup_btn.setEnabled(False)
-        home_bar.addWidget(self._undo_btn)
-        home_bar.addWidget(self._redo_btn)
-        home_bar.addWidget(self._paste_btn)
-        home_bar.addWidget(self._dup_btn)
+        home_r1.addWidget(self._undo_btn)
+        home_r1.addWidget(self._redo_btn)
+        home_r1.addWidget(self._paste_btn)
+        home_r1.addWidget(self._dup_btn)
 
-        home_bar.addWidget(_make_separator())
-        home_bar.addWidget(self._make_mode_btn(ViewerMode.SELECT))
-        home_bar.addWidget(self._make_mode_btn(ViewerMode.PAN))
+        home_r1.addWidget(_make_separator())
+        home_r1.addWidget(self._make_mode_btn(ViewerMode.SELECT))
+        home_r1.addWidget(self._make_mode_btn(ViewerMode.PAN))
         self._mode_buttons[ViewerMode.SELECT].setChecked(True)
 
-        home_bar.addWidget(_make_separator())
+        home_r1.addWidget(_make_separator())
         self._send_to_btn = QToolButton()
+        self._send_to_btn.setIconSize(QSize(18, 18))
         self._send_to_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._send_to_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._send_to_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._send_to_menu = QMenu(self._send_to_btn)
         self._send_to_btn.setMenu(self._send_to_menu)
         self._send_to_btn.setEnabled(False)
-        home_bar.addWidget(self._send_to_btn)
+        home_r1.addWidget(self._send_to_btn)
+        home_r1.addStretch(1)
 
-        home_bar.addWidget(_make_separator())
+        # Row 2: Page nav | Zoom | Panels & Grid
         self._prev_btn = QPushButton("<")
         self._prev_btn.setFixedWidth(26)
         self._page_spin = QSpinBox()
@@ -357,109 +390,171 @@ class PdfViewerTab(QWidget):
         self._page_total_label = QLabel("/ 0")
         self._next_btn = QPushButton(">")
         self._next_btn.setFixedWidth(26)
-        home_bar.addWidget(self._prev_btn)
-        home_bar.addWidget(self._page_spin)
-        home_bar.addWidget(self._page_total_label)
-        home_bar.addWidget(self._next_btn)
+        home_r2.addWidget(self._prev_btn)
+        home_r2.addWidget(self._page_spin)
+        home_r2.addWidget(self._page_total_label)
+        home_r2.addWidget(self._next_btn)
 
-        home_bar.addStretch(1)
+        home_r2.addWidget(_make_separator())
         self._zoom_out_btn = QToolButton()
+        self._zoom_out_btn.setIconSize(QSize(18, 18))
         self._zoom_out_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._zoom_label = QLabel("100%")
         self._zoom_label.setMinimumWidth(40)
         self._zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._zoom_in_btn = QToolButton()
+        self._zoom_in_btn.setIconSize(QSize(18, 18))
         self._zoom_in_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._fit_width_btn = QToolButton()
+        self._fit_width_btn.setIconSize(QSize(18, 18))
         self._fit_width_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._fit_page_btn = QToolButton()
+        self._fit_page_btn.setIconSize(QSize(18, 18))
         self._fit_page_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        home_bar.addWidget(self._zoom_out_btn)
-        home_bar.addWidget(self._zoom_label)
-        home_bar.addWidget(self._zoom_in_btn)
-        home_bar.addWidget(self._fit_width_btn)
-        home_bar.addWidget(self._fit_page_btn)
+        home_r2.addWidget(self._zoom_out_btn)
+        home_r2.addWidget(self._zoom_label)
+        home_r2.addWidget(self._zoom_in_btn)
+        home_r2.addWidget(self._fit_width_btn)
+        home_r2.addWidget(self._fit_page_btn)
 
-        home_bar.addWidget(_make_separator())
+        home_r2.addWidget(_make_separator())
         self._toggle_thumbs_btn = QToolButton()
+        self._toggle_thumbs_btn.setIconSize(QSize(18, 18))
         self._toggle_thumbs_btn.setCheckable(True)
         self._toggle_thumbs_btn.setChecked(True)
-        self._toggle_thumbs_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._toggle_thumbs_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._toggle_props_btn = QToolButton()
+        self._toggle_props_btn.setIconSize(QSize(18, 18))
         self._toggle_props_btn.setCheckable(True)
         self._toggle_props_btn.setChecked(False)
-        self._toggle_props_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._toggle_props_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._reset_layout_btn = QToolButton()
+        self._reset_layout_btn.setIconSize(QSize(18, 18))
         self._reset_layout_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._grid_mode_btn = QToolButton()
+        self._grid_mode_btn.setIconSize(QSize(18, 18))
         self._grid_mode_btn.setCheckable(True)
         self._grid_mode_btn.setChecked(False)
-        self._grid_mode_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        home_bar.addWidget(self._toggle_thumbs_btn)
-        home_bar.addWidget(self._toggle_props_btn)
-        home_bar.addWidget(self._reset_layout_btn)
-        home_bar.addWidget(self._grid_mode_btn)
+        self._grid_mode_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        home_r2.addWidget(self._toggle_thumbs_btn)
+        home_r2.addWidget(self._toggle_props_btn)
+        home_r2.addWidget(self._reset_layout_btn)
+        home_r2.addWidget(self._grid_mode_btn)
+        home_r2.addStretch(1)
 
-        # ---------------- Ribbon Page 1: Comment (Komentarze) ----------------
+        home_outer.addLayout(home_r1)
+        home_outer.addLayout(home_r2)
+
+        # ---------------- Ribbon Page 1: Comment (Komentarze, 2 icon rows) ----------------
         self._ribbon_comment = QWidget()
-        comment_bar = QHBoxLayout(self._ribbon_comment)
-        comment_bar.setContentsMargins(6, 3, 6, 3)
-        comment_bar.setSpacing(4)
+        comment_outer = QVBoxLayout(self._ribbon_comment)
+        comment_outer.setContentsMargins(4, 2, 4, 2)
+        comment_outer.setSpacing(2)
+        comment_r1 = QHBoxLayout()
+        comment_r1.setSpacing(3)
+        comment_r2 = QHBoxLayout()
+        comment_r2.setSpacing(3)
 
+        # Row 1: Text | Markup | Vector Lines & Shapes | Stamps & Redact
         for mode in (
             ViewerMode.TEXT,
             ViewerMode.TYPEWRITER,
             ViewerMode.CALLOUT,
             ViewerMode.NOTE,
         ):
-            comment_bar.addWidget(self._make_mode_btn(mode))
-        comment_bar.addWidget(_make_separator())
+            comment_r1.addWidget(self._make_mode_btn(mode))
+        comment_r1.addWidget(_make_separator())
         for mode in (
             ViewerMode.HIGHLIGHT,
             ViewerMode.UNDERLINE,
             ViewerMode.STRIKETHROUGH,
         ):
-            comment_bar.addWidget(self._make_mode_btn(mode))
-        comment_bar.addWidget(_make_separator())
+            comment_r1.addWidget(self._make_mode_btn(mode))
+        comment_r1.addWidget(_make_separator())
         for mode in (
             ViewerMode.LINE,
             ViewerMode.ARROW,
-            ViewerMode.PENCIL,
             ViewerMode.POLYLINE_SHAPE,
             ViewerMode.POLYGON_FREE,
             ViewerMode.CLOUD,
         ):
-            comment_bar.addWidget(self._make_mode_btn(mode))
-        comment_bar.addWidget(_make_separator())
+            comment_r1.addWidget(self._make_mode_btn(mode))
+        comment_r1.addWidget(_make_separator())
 
         self._shapes_btn = QToolButton()
+        self._shapes_btn.setIconSize(QSize(18, 18))
         self._shapes_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._shapes_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._shapes_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._shapes_menu = QMenu(self._shapes_btn)
         self._shapes_btn.setMenu(self._shapes_menu)
-        comment_bar.addWidget(self._shapes_btn)
+        comment_r1.addWidget(self._shapes_btn)
 
         self._custom_shapes_btn = QToolButton()
+        self._custom_shapes_btn.setIconSize(QSize(18, 18))
         self._custom_shapes_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._custom_shapes_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._custom_shapes_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._custom_shapes_menu = QMenu(self._custom_shapes_btn)
         self._custom_shapes_btn.setMenu(self._custom_shapes_menu)
-        comment_bar.addWidget(self._custom_shapes_btn)
+        comment_r1.addWidget(self._custom_shapes_btn)
 
         self._shape_dim_btn = QToolButton()
-        self._shape_dim_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        comment_bar.addWidget(self._shape_dim_btn)
+        self._shape_dim_btn.setIconSize(QSize(18, 18))
+        self._shape_dim_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        comment_r1.addWidget(self._shape_dim_btn)
 
-        comment_bar.addWidget(_make_separator())
-        comment_bar.addWidget(self._make_mode_btn(ViewerMode.STAMP))
-        comment_bar.addWidget(self._make_mode_btn(ViewerMode.REDACT))
-        comment_bar.addStretch(1)
+        comment_r1.addWidget(_make_separator())
+        comment_r1.addWidget(self._make_mode_btn(ViewerMode.STAMP))
+        comment_r1.addWidget(self._make_mode_btn(ViewerMode.REDACT))
+        comment_r1.addStretch(1)
 
-        # ---------------- Ribbon Page 2: Measure (Pomiary) ----------------
+        # Row 2: Freehand erasable drawing brushes | Eraser | Brush controls
+        for mode in (
+            ViewerMode.PENCIL,
+            ViewerMode.PEN,
+            ViewerMode.FINELINER,
+            ViewerMode.BRUSH,
+            ViewerMode.MARKER,
+            ViewerMode.SPRAY,
+        ):
+            comment_r2.addWidget(self._make_mode_btn(mode))
+        comment_r2.addWidget(_make_separator())
+        comment_r2.addWidget(self._make_mode_btn(ViewerMode.ERASER))
+        comment_r2.addWidget(_make_separator())
+
+        self._brush_color_btn = QToolButton()
+        self._brush_color_btn.setFixedSize(26, 26)
+        self._brush_size_lbl = QLabel()
+        self._brush_size_spin = QDoubleSpinBox()
+        self._brush_size_spin.setRange(0.5, 100.0)
+        self._brush_size_spin.setSingleStep(1.0)
+        self._brush_size_spin.setValue(2.5)
+        self._brush_size_spin.setSuffix(" pt")
+        self._brush_size_spin.setFixedWidth(74)
+        self._brush_opacity_lbl = QLabel()
+        self._brush_opacity_spin = QSpinBox()
+        self._brush_opacity_spin.setRange(5, 100)
+        self._brush_opacity_spin.setValue(85)
+        self._brush_opacity_spin.setSuffix("%")
+        self._brush_opacity_spin.setFixedWidth(62)
+        comment_r2.addWidget(self._brush_color_btn)
+        comment_r2.addWidget(self._brush_size_lbl)
+        comment_r2.addWidget(self._brush_size_spin)
+        comment_r2.addWidget(self._brush_opacity_lbl)
+        comment_r2.addWidget(self._brush_opacity_spin)
+        comment_r2.addStretch(1)
+
+        comment_outer.addLayout(comment_r1)
+        comment_outer.addLayout(comment_r2)
+
+        # ---------------- Ribbon Page 2: Measure (Pomiary, 2 rows) ----------------
         self._ribbon_measure = QWidget()
-        measure_bar = QHBoxLayout(self._ribbon_measure)
-        measure_bar.setContentsMargins(6, 3, 6, 3)
-        measure_bar.setSpacing(5)
+        measure_outer = QVBoxLayout(self._ribbon_measure)
+        measure_outer.setContentsMargins(4, 2, 4, 2)
+        measure_outer.setSpacing(2)
+        measure_r1 = QHBoxLayout()
+        measure_r1.setSpacing(4)
+        measure_r2 = QHBoxLayout()
+        measure_r2.setSpacing(5)
 
         for mode in (
             ViewerMode.CALIBRATE,
@@ -468,39 +563,58 @@ class PdfViewerTab(QWidget):
             ViewerMode.AREA,
             ViewerMode.ANGLE,
         ):
-            measure_bar.addWidget(self._make_mode_btn(mode))
+            measure_r1.addWidget(self._make_mode_btn(mode))
+        measure_r1.addWidget(_make_separator())
+        self._meas_shape_dim_btn = QToolButton()
+        self._meas_shape_dim_btn.setIconSize(QSize(18, 18))
+        self._meas_shape_dim_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        measure_r1.addWidget(self._meas_shape_dim_btn)
+        measure_r1.addStretch(1)
 
-        measure_bar.addWidget(_make_separator())
         self._meas_ribbon_scale_lbl = QLabel()
         self._meas_ribbon_scale_combo = QComboBox()
         for ratio in _SCALE_PRESETS:
             self._meas_ribbon_scale_combo.addItem(f"1:{int(ratio)}", ratio)
         self._meas_ribbon_scale_combo.addItem("Custom", None)
-        measure_bar.addWidget(self._meas_ribbon_scale_lbl)
-        measure_bar.addWidget(self._meas_ribbon_scale_combo)
-
         self._meas_ribbon_unit_lbl = QLabel()
         self._meas_ribbon_unit_combo = QComboBox()
         self._meas_ribbon_unit_combo.addItem("m", MeasureUnit.M)
         self._meas_ribbon_unit_combo.addItem("cm", MeasureUnit.CM)
         self._meas_ribbon_unit_combo.addItem("mm", MeasureUnit.MM)
-        measure_bar.addWidget(self._meas_ribbon_unit_lbl)
-        measure_bar.addWidget(self._meas_ribbon_unit_combo)
+        measure_r2.addWidget(self._meas_ribbon_scale_lbl)
+        measure_r2.addWidget(self._meas_ribbon_scale_combo)
+        measure_r2.addWidget(self._meas_ribbon_unit_lbl)
+        measure_r2.addWidget(self._meas_ribbon_unit_combo)
+        measure_r2.addStretch(1)
 
-        measure_bar.addWidget(_make_separator())
-        self._meas_shape_dim_btn = QToolButton()
-        self._meas_shape_dim_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        measure_bar.addWidget(self._meas_shape_dim_btn)
-        measure_bar.addStretch(1)
+        measure_outer.addLayout(measure_r1)
+        measure_outer.addLayout(measure_r2)
 
         self._ribbon: QTabWidget | None = None
         if self._show_internal_ribbon:
             self._ribbon = QTabWidget()
-            self._ribbon.setMaximumHeight(74)
+            self._ribbon.setMaximumHeight(98)
             self._ribbon.addTab(self._ribbon_home, "")
             self._ribbon.addTab(self._ribbon_comment, "")
             self._ribbon.addTab(self._ribbon_measure, "")
             root.addWidget(self._ribbon)
+
+        # Multi-document tab bar (PDF-XChange style)
+        doc_tabs_row = QHBoxLayout()
+        doc_tabs_row.setContentsMargins(2, 0, 2, 0)
+        doc_tabs_row.setSpacing(2)
+        self._doc_tab_bar = QTabBar()
+        self._doc_tab_bar.setTabsClosable(True)
+        self._doc_tab_bar.setExpanding(False)
+        self._doc_tab_bar.setElideMode(Qt.TextElideMode.ElideMiddle)
+        self._new_doc_tab_btn = QToolButton()
+        self._new_doc_tab_btn.setIconSize(QSize(14, 14))
+        self._new_doc_tab_btn.setFixedSize(22, 22)
+        self._new_doc_tab_btn.setAutoRaise(True)
+        doc_tabs_row.addWidget(self._doc_tab_bar)
+        doc_tabs_row.addWidget(self._new_doc_tab_btn)
+        doc_tabs_row.addStretch(1)
+        root.addLayout(doc_tabs_row)
 
         # Compact document status strip above canvas workspace
         info_row = QHBoxLayout()
@@ -998,8 +1112,16 @@ class PdfViewerTab(QWidget):
     def _connect_signals(self) -> None:
         self._open_btn.clicked.connect(self._on_open_clicked)
         self._save_btn.clicked.connect(self._on_save_clicked)
-        self._undo_btn.clicked.connect(self._undo_stack.undo)
-        self._redo_btn.clicked.connect(self._undo_stack.redo)
+        self._doc_tab_bar.currentChanged.connect(self.switch_document_tab)
+        self._doc_tab_bar.tabCloseRequested.connect(self.close_tab)
+        self._new_doc_tab_btn.clicked.connect(self._on_open_clicked)
+        self._brush_color_btn.clicked.connect(self._on_pick_brush_color)
+        self._brush_size_spin.valueChanged.connect(self._on_brush_controls_changed)
+        self._brush_opacity_spin.valueChanged.connect(self._on_brush_controls_changed)
+        self._canvas.paint_layer_changed.connect(self._on_paint_layer_changed)
+
+        self._undo_btn.clicked.connect(lambda: self._undo_stack.undo())
+        self._redo_btn.clicked.connect(lambda: self._undo_stack.redo())
         self._paste_btn.clicked.connect(self.paste_from_clipboard)
         self._dup_btn.clicked.connect(self.duplicate_selected)
         self._recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
@@ -1024,8 +1146,8 @@ class PdfViewerTab(QWidget):
         QShortcut(QKeySequence("Ctrl+1"), self, self._canvas.fit_width)
         QShortcut(QKeySequence.StandardKey.ZoomIn, self, self._canvas.zoom_in)
         QShortcut(QKeySequence.StandardKey.ZoomOut, self, self._canvas.zoom_out)
-        QShortcut(QKeySequence.StandardKey.Undo, self, self._undo_stack.undo)
-        QShortcut(QKeySequence.StandardKey.Redo, self, self._undo_stack.redo)
+        QShortcut(QKeySequence.StandardKey.Undo, self, lambda: self._undo_stack.undo())
+        QShortcut(QKeySequence.StandardKey.Redo, self, lambda: self._undo_stack.redo())
         QShortcut(QKeySequence.StandardKey.Copy, self, self.copy_selected)
         QShortcut(QKeySequence("Ctrl+D"), self, self.duplicate_selected)
 
@@ -1161,8 +1283,12 @@ class PdfViewerTab(QWidget):
         self._lang = lang if lang in ("pl", "en") else "en"
         self._update_save_button_label()
         self._open_btn.setText(self._t("viewer_open_pdf"))
+        self._open_btn.setToolTip(f"{self._t('viewer_open_pdf')} (Ctrl+O)")
         self._recent_btn.setText(self._t("viewer_recent_files"))
+        self._recent_btn.setToolTip(self._t("viewer_recent_files"))
+        self._save_btn.setToolTip(f"{self._t('viewer_save_copy')} (Ctrl+S)")
         self._send_to_btn.setText(self._t("viewer_send_to"))
+        self._send_to_btn.setToolTip(self._t("viewer_send_to"))
         self._flatten_save_cb.setText(self._t("viewer_flatten_on_save"))
         self._undo_btn.setToolTip(f"{self._t('viewer_undo')} (Ctrl+Z)")
         self._redo_btn.setToolTip(f"{self._t('viewer_redo')} (Ctrl+Y)")
@@ -1173,8 +1299,14 @@ class PdfViewerTab(QWidget):
         self._fit_width_btn.setToolTip(f"{self._t('viewer_fit_width')} (Ctrl+1)")
         self._fit_page_btn.setToolTip(f"{self._t('viewer_fit_page')} (Ctrl+0)")
         self._toggle_thumbs_btn.setText(self._t("viewer_toggle_thumbs"))
+        self._toggle_thumbs_btn.setToolTip(self._t("viewer_toggle_thumbs"))
         self._toggle_props_btn.setText(self._t("viewer_toggle_props"))
+        self._toggle_props_btn.setToolTip(self._t("viewer_toggle_props"))
         self._reset_layout_btn.setToolTip(self._t("viewer_reset_layout"))
+        self._new_doc_tab_btn.setToolTip(self._t("viewer_new_doc_tab"))
+        self._brush_color_btn.setToolTip(self._t("viewer_brush_color"))
+        self._brush_size_lbl.setText(self._t("viewer_brush_size"))
+        self._brush_opacity_lbl.setText(self._t("viewer_brush_opacity"))
         self._props_close_btn.setToolTip(self._t("viewer_close_panel"))
         self._done_edit_btn.setText(self._t("viewer_props_done_edit"))
 
@@ -1196,6 +1328,12 @@ class PdfViewerTab(QWidget):
             ViewerMode.UNDERLINE: "viewer_mode_underline",
             ViewerMode.STRIKETHROUGH: "viewer_mode_strikethrough",
             ViewerMode.PENCIL: "viewer_mode_pencil",
+            ViewerMode.PEN: "viewer_mode_pen",
+            ViewerMode.FINELINER: "viewer_mode_fineliner",
+            ViewerMode.BRUSH: "viewer_mode_brush",
+            ViewerMode.MARKER: "viewer_mode_marker",
+            ViewerMode.SPRAY: "viewer_mode_spray",
+            ViewerMode.ERASER: "viewer_mode_eraser",
             ViewerMode.POLYLINE_SHAPE: "viewer_mode_polyline_shape",
             ViewerMode.POLYGON_FREE: "viewer_mode_polygon",
             ViewerMode.CLOUD: "viewer_mode_cloud",
@@ -1204,16 +1342,22 @@ class PdfViewerTab(QWidget):
         }
         for mode, btn in self._mode_buttons.items():
             if mode in mode_keys:
-                btn.setText(self._t(mode_keys[mode]))
+                label = self._t(mode_keys[mode])
+                btn.setText(label)
+                btn.setToolTip(label)
 
         if self._ribbon is not None:
             self._ribbon.setTabText(0, self._t("ribbon_home"))
             self._ribbon.setTabText(1, self._t("ribbon_comment"))
             self._ribbon.setTabText(2, self._t("ribbon_measure"))
         self._shapes_btn.setText(self._t("viewer_shapes_btn"))
+        self._shapes_btn.setToolTip(self._t("viewer_shapes_btn"))
         self._custom_shapes_btn.setText(self._t("viewer_custom_shapes_btn"))
+        self._custom_shapes_btn.setToolTip(self._t("viewer_custom_shapes_btn"))
         self._shape_dim_btn.setText(self._t("viewer_shape_by_dim"))
+        self._shape_dim_btn.setToolTip(self._t("viewer_shape_by_dim"))
         self._meas_shape_dim_btn.setText(self._t("viewer_shape_by_dim"))
+        self._meas_shape_dim_btn.setToolTip(self._t("viewer_shape_by_dim"))
         self._meas_ribbon_scale_lbl.setText(self._t("viewer_scale_preset"))
         self._meas_ribbon_unit_lbl.setText(self._t("viewer_unit"))
         rc_idx = self._meas_ribbon_scale_combo.count() - 1
@@ -1270,7 +1414,7 @@ class PdfViewerTab(QWidget):
         self._meas_ref_lbl.setText(self._t("viewer_meas_ref_length"))
         self._meas_apply_scale_btn.setText(self._t("viewer_meas_apply_scale"))
 
-        self._annot_edit_group.setTitle(self._t("viewer_annot_group"))
+        self._annot_edit_group.setTitle(self._t("viewer_props_params"))
         self._annot_text_lbl.setText(self._t("viewer_annot_text"))
         self._annot_font_family_lbl.setText(self._t("viewer_annot_font_family"))
         self._annot_font_lbl.setText(self._t("viewer_annot_font_size"))
@@ -1302,7 +1446,7 @@ class PdfViewerTab(QWidget):
         self._annot_w_lbl.setText(self._t("viewer_annot_width"))
         self._annot_h_lbl.setText(self._t("viewer_annot_height"))
         self._annot_save_custom_btn.setText(self._t("viewer_annot_save_custom"))
-        self._redact_edit_group.setTitle(self._t("viewer_redact_group"))
+        self._redact_edit_group.setTitle(self._t("viewer_props_params"))
         self._redact_overlay_lbl.setText(self._t("viewer_redact_overlay"))
         self._redact_fill_color_lbl.setText(self._t("viewer_redact_fill_color"))
         self._redact_fill_color_btn.setText(self._t("viewer_choose_color"))
@@ -1375,11 +1519,12 @@ class PdfViewerTab(QWidget):
         self._toggle_thumbs_btn.setIcon(get_icon("pages_panel", dark=dark, size=16))
         self._toggle_props_btn.setIcon(get_icon("props_panel", dark=dark, size=16))
         self._reset_layout_btn.setIcon(get_icon("reset_layout", dark=dark, size=16))
-        self._grid_mode_btn.setIcon(get_icon("grid", dark=dark, size=16))
-        self._shapes_btn.setIcon(get_icon("rect", dark=dark, size=16))
-        self._custom_shapes_btn.setIcon(get_icon("custom_shape", dark=dark, size=16))
-        self._shape_dim_btn.setIcon(get_icon("dim_shape", dark=dark, size=16))
-        self._meas_shape_dim_btn.setIcon(get_icon("dim_shape", dark=dark, size=16))
+        self._grid_mode_btn.setIcon(get_icon("grid", dark=dark, size=18))
+        self._new_doc_tab_btn.setIcon(get_icon("new_tab", dark=dark, size=14))
+        self._shapes_btn.setIcon(get_icon("rect", dark=dark, size=18))
+        self._custom_shapes_btn.setIcon(get_icon("custom_shape", dark=dark, size=18))
+        self._shape_dim_btn.setIcon(get_icon("dim_shape", dark=dark, size=18))
+        self._meas_shape_dim_btn.setIcon(get_icon("dim_shape", dark=dark, size=18))
         mode_icons = {
             ViewerMode.SELECT: "select",
             ViewerMode.PAN: "pan",
@@ -1398,6 +1543,12 @@ class PdfViewerTab(QWidget):
             ViewerMode.UNDERLINE: "underline",
             ViewerMode.STRIKETHROUGH: "strikethrough",
             ViewerMode.PENCIL: "pencil",
+            ViewerMode.PEN: "pen",
+            ViewerMode.FINELINER: "fineliner",
+            ViewerMode.BRUSH: "brush",
+            ViewerMode.MARKER: "marker",
+            ViewerMode.SPRAY: "spray",
+            ViewerMode.ERASER: "eraser",
             ViewerMode.POLYLINE_SHAPE: "polyline_shape",
             ViewerMode.POLYGON_FREE: "polygon",
             ViewerMode.CLOUD: "cloud",
@@ -1406,7 +1557,8 @@ class PdfViewerTab(QWidget):
         }
         for mode, btn in self._mode_buttons.items():
             if mode in mode_icons:
-                btn.setIcon(get_icon(mode_icons[mode], dark=dark, size=16))
+                btn.setIcon(get_icon(mode_icons[mode], dark=dark, size=18))
+        self._sync_brush_controls()
 
     def _rebuild_recent_menu(self) -> None:
         self._recent_menu.clear()
@@ -1767,8 +1919,125 @@ class PdfViewerTab(QWidget):
     def redactions(self) -> tuple[RedactionBox, ...]:
         return tuple(item.spec for item in self._session.all_redactions())
 
-    def open_document(self, path: Path | str, password: str | None = None) -> int:
+    @property
+    def open_document_count(self) -> int:
+        """Number of open PDF document tabs currently holding a loaded file."""
+        return sum(1 for st in self._doc_tabs if st.session.path is not None)
+
+    def _sync_doc_tab_bar_labels(self) -> None:
+        self._syncing_doc_tabs = True
+        try:
+            while self._doc_tab_bar.count() < len(self._doc_tabs):
+                self._doc_tab_bar.addTab("")
+            while self._doc_tab_bar.count() > len(self._doc_tabs):
+                self._doc_tab_bar.removeTab(self._doc_tab_bar.count() - 1)
+            for idx, st in enumerate(self._doc_tabs):
+                if st.session.path is not None:
+                    label = st.session.path.name + (" *" if st.session.is_dirty else "")
+                else:
+                    label = self._t("viewer_no_document")
+                self._doc_tab_bar.setTabText(idx, label)
+            if 0 <= self._active_doc_idx < self._doc_tab_bar.count():
+                self._doc_tab_bar.setCurrentIndex(self._active_doc_idx)
+        finally:
+            self._syncing_doc_tabs = False
+
+    def _save_active_tab_state(self) -> None:
+        if 0 <= self._active_doc_idx < len(self._doc_tabs):
+            st = self._doc_tabs[self._active_doc_idx]
+            st.current_page_index = self._current_page_index
+            st.zoom_factor = self._canvas.zoom_factor
+            st.editing_target = self._editing_target
+
+    def _bind_active_tab_state(self, index: int) -> None:
+        self._active_doc_idx = index
+        st = self._doc_tabs[index]
+        self._session = st.session
+        self._undo_stack = st.undo_stack
+        self._current_page_index = st.current_page_index
+        self._editing_target = st.editing_target
+        self._undo_btn.setEnabled(self._undo_stack.canUndo())
+        self._redo_btn.setEnabled(self._undo_stack.canRedo())
+
+    def switch_document_tab(self, index: int) -> None:
+        """Switch the active editor workspace to document tab ``index``."""
+        if self._syncing_doc_tabs:
+            return
+        if index < 0 or index >= len(self._doc_tabs) or index == self._active_doc_idx:
+            return
+        self._save_active_tab_state()
+        self._canvas.clear_page()
+        self._thumbnails.clear()
+        self._bookmarks_list.clear()
+        self._overlays_list.clear()
+        self._bind_active_tab_state(index)
+        st = self._doc_tabs[index]
+        if self._session.page_count > 0:
+            self._sync_scale_controls(self._session.default_calibration)
+            self._canvas.set_calibration(self._session.default_calibration)
+            self._canvas.set_unit(self._session.unit)
+            self._refresh_thumbnails()
+            self._refresh_bookmarks_list()
+            self._load_current_page()
+            self._canvas.set_zoom(st.zoom_factor)
+        self._update_doc_controls()
+        self._update_edit_mode_ui()
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+        self._sync_doc_tab_bar_labels()
+
+    def close_tab(self, index: int) -> None:
+        """Close document tab ``index`` cleanly, keeping a fresh empty tab if last."""
+        if index < 0 or index >= len(self._doc_tabs):
+            return
+        st = self._doc_tabs[index]
+        st.session.close()
+        st.undo_stack.clear()
+        if len(self._doc_tabs) == 1:
+            st.current_page_index = 0
+            st.zoom_factor = 1.0
+            st.editing_target = None
+            self._canvas.clear_page()
+            self._thumbnails.clear()
+            self._bookmarks_list.clear()
+            self._overlays_list.clear()
+            self._current_page_index = 0
+            self._editing_target = None
+            self._update_doc_controls()
+            self._update_edit_mode_ui()
+            self._refresh_doc_info()
+            self._sync_doc_tab_bar_labels()
+            return
+        self._doc_tabs.pop(index)
+        new_idx = min(self._active_doc_idx, len(self._doc_tabs) - 1)
+        if index < self._active_doc_idx:
+            new_idx = max(0, self._active_doc_idx - 1)
+        self._active_doc_idx = -1
+        self._sync_doc_tab_bar_labels()
+        self.switch_document_tab(new_idx)
+
+    def open_document(
+        self,
+        path: Path | str,
+        password: str | None = None,
+        *,
+        new_tab: bool = True,
+    ) -> int:
         target = Path(path)
+        resolved = target.resolve()
+        # Focus existing tab if this exact PDF is already open
+        for idx, st in enumerate(self._doc_tabs):
+            if st.session.path is not None and st.session.path == resolved:
+                self.switch_document_tab(idx)
+                return st.session.page_count
+
+        if new_tab and self._session.path is not None:
+            self._save_active_tab_state()
+            fresh = _DocTabState(session=DocumentSession(), undo_stack=QUndoStack(self))
+            self._doc_tabs.append(fresh)
+            self._bind_active_tab_state(len(self._doc_tabs) - 1)
+
         self._canvas.clear_page()
         self._thumbnails.clear()
         self._bookmarks_list.clear()
@@ -1790,6 +2059,7 @@ class PdfViewerTab(QWidget):
         self._update_edit_mode_ui()
         self._refresh_doc_info()
         self._refresh_overlays_list()
+        self._sync_doc_tab_bar_labels()
         if self._prefs is not None:
             self._prefs.add_recent_file(target)
         self.document_opened.emit(target)
@@ -1807,6 +2077,67 @@ class PdfViewerTab(QWidget):
         self._editing_target = None
         self._update_doc_controls()
         self._update_edit_mode_ui()
+        self._refresh_doc_info()
+        self._sync_doc_tab_bar_labels()
+
+    def close_all_documents(self) -> None:
+        """Close every open document tab session cleanly to release all PDF handles."""
+        for st in self._doc_tabs:
+            st.session.close()
+            st.undo_stack.clear()
+        self._doc_tabs = [_DocTabState(session=DocumentSession(), undo_stack=QUndoStack(self))]
+        self._bind_active_tab_state(0)
+        self._canvas.clear_page()
+        self._thumbnails.clear()
+        self._bookmarks_list.clear()
+        self._overlays_list.clear()
+        self._tile_cache.clear()
+        self._update_doc_controls()
+        self._update_edit_mode_ui()
+        self._refresh_doc_info()
+        self._sync_doc_tab_bar_labels()
+
+    def _sync_brush_controls(self) -> None:
+        if not hasattr(self, "_brush_size_spin"):
+            return
+        st = self._canvas.get_paint_style()
+        r, g, b = (round(float(c) * 255) for c in st["color"])  # type: ignore[index]
+        self._brush_color_btn.setStyleSheet(
+            f"background-color: rgb({r},{g},{b}); border: 1px solid #64748B; border-radius: 4px;"
+        )
+        self._brush_size_spin.blockSignals(True)
+        self._brush_size_spin.setValue(float(st["width"]))  # type: ignore[arg-type]
+        self._brush_size_spin.blockSignals(False)
+        self._brush_opacity_spin.blockSignals(True)
+        self._brush_opacity_spin.setValue(round(float(st["opacity"]) * 100))  # type: ignore[arg-type]
+        self._brush_opacity_spin.blockSignals(False)
+
+    def _on_pick_brush_color(self) -> None:
+        st = self._canvas.get_paint_style()
+        r, g, b = (round(float(c) * 255) for c in st["color"])  # type: ignore[index]
+        chosen = QColorDialog.getColor(QColor(r, g, b), self)
+        if chosen.isValid():
+            self._canvas.set_paint_style(
+                color=(chosen.redF(), chosen.greenF(), chosen.blueF())
+            )
+            self._sync_brush_controls()
+
+    def _on_brush_controls_changed(self, *_args: object) -> None:
+        self._canvas.set_paint_style(
+            width=float(self._brush_size_spin.value()),
+            opacity=self._brush_opacity_spin.value() / 100.0,
+        )
+
+    def _on_paint_layer_changed(self, png_bytes: object) -> None:
+        if self._session.page_count == 0:
+            return
+        data = png_bytes if isinstance(png_bytes, bytes) else None
+        before = self._session.capture_snapshot()
+        page_uid = self._session.page_uid_at(self._current_page_index)
+        self._session.set_paint_layer(page_uid, data)
+        self._push_snapshot(before, "Freehand paint")
+        self._update_save_button_label()
+        self._sync_doc_tab_bar_labels()
         self._refresh_doc_info()
 
     def _on_thumbs_dock_location_changed(self, area: Qt.DockWidgetArea) -> None:
@@ -1974,6 +2305,8 @@ class PdfViewerTab(QWidget):
         btn = self._mode_buttons.get(mode)
         if btn is not None and not btn.isChecked():
             btn.setChecked(True)
+        if self._canvas._is_paint_mode(mode):
+            self._sync_brush_controls()
 
     def set_calibration(self, calibration: ScaleCalibration) -> None:
         self._session.set_default_calibration(calibration, update_existing=False)
@@ -2601,7 +2934,9 @@ class PdfViewerTab(QWidget):
         if self._session.page_count == 0:
             return
         page = self._session.get_pymupdf_page(self._current_page_index)
+        page_uid = self._session.page_uid_at(self._current_page_index)
         self._canvas.set_page(page, self._doc_key(), self._current_page_index, self._tile_cache)
+        self._canvas.load_paint_layer(self._session.get_paint_layer(page_uid))
         self._reload_current_page_overlays()
 
     def _reload_current_page_overlays(self) -> None:
@@ -2665,6 +3000,8 @@ class PdfViewerTab(QWidget):
         base = self._t("viewer_save_copy")
         suffix = " *" if self._session.is_dirty else ""
         self._save_btn.setText(f"{base}{suffix}")
+        self._save_btn.setToolTip(f"{base}{suffix} (Ctrl+S)")
+        self._sync_doc_tab_bar_labels()
 
     def _update_doc_controls(self) -> None:
         count = self._session.page_count
@@ -2760,26 +3097,35 @@ class PdfViewerTab(QWidget):
             self._overlays_group.setVisible(True)
             return
 
-        kind, _uid = self._editing_target
+        kind, uid = self._editing_target
         self._edit_banner.setVisible(True)
         # Focused properties view: hide unrelated panels while editing a specific element.
         self._scale_group.setVisible(False)
         self._stamp_group.setVisible(kind == "stamp")
         self._overlays_group.setVisible(False)
+        badge = f"#{uid}"
         if kind == "stamp":
             title = self._t("viewer_props_edit_stamp")
+            badge = f"#{uid} • {self._t('viewer_mode_stamp')}"
         elif kind == "measurement":
             title = self._t("viewer_props_edit_measurement")
             self._meas_edit_group.setVisible(True)
+            m_entry = self._session.get_measurement(uid)
+            m_lbl = m_entry.spec.kind.value if m_entry is not None else "measure"
+            badge = f"#{uid} • {m_lbl}"
         elif kind == "annotation":
             title = self._t("viewer_annot_group")
             self._annot_edit_group.setVisible(True)
+            a_entry = self._session.get_annotation(uid)
+            a_lbl = a_entry.spec.kind.value if a_entry is not None else "annot"
+            badge = f"#{uid} • {a_lbl}"
         else:
             title = self._t("viewer_redact_group")
             self._redact_edit_group.setVisible(True)
+            badge = f"#{uid} • {self._t('viewer_mode_redact')}"
         self._props_title_label.setText(title)
         self._props_dock.setWindowTitle(title)
-        self._edit_banner_lbl.setText(title)
+        self._edit_banner_lbl.setText(badge)
 
     def _exit_edit_mode(self) -> None:
         self._editing_target = None
@@ -3911,5 +4257,5 @@ class PdfViewerTab(QWidget):
             QMessageBox.warning(self, self._t("error_title"), message)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        self.close_document()
+        self.close_all_documents()
         super().closeEvent(event)

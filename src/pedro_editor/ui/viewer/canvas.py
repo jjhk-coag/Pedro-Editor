@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import math
+import random
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 
 import pymupdf
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -16,12 +17,15 @@ from PySide6.QtGui import (
     QDragMoveEvent,
     QDropEvent,
     QFont,
+    QImage,
     QKeyEvent,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
+    QRadialGradient,
     QTransform,
     QWheelEvent,
 )
@@ -30,6 +34,7 @@ from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsLineItem,
     QGraphicsPathItem,
+    QGraphicsPixmapItem,
     QGraphicsPolygonItem,
     QGraphicsRectItem,
     QGraphicsScene,
@@ -93,6 +98,12 @@ class ViewerMode(StrEnum):
     UNDERLINE = "underline"
     STRIKETHROUGH = "strikethrough"
     PENCIL = "pencil"
+    PEN = "pen"
+    FINELINER = "fineliner"
+    BRUSH = "brush"
+    MARKER = "marker"
+    SPRAY = "spray"
+    ERASER = "eraser"
     POLYLINE_SHAPE = "polyline_shape"
     POLYGON_FREE = "polygon_free"
     RECT = "rect"
@@ -275,6 +286,7 @@ class PdfCanvasView(QGraphicsView):
     ungroup_requested = Signal()
     lock_toggle_requested = Signal()
     mode_shortcut_requested = Signal(object)
+    paint_layer_changed = Signal(object)
     pdf_file_dropped = Signal(Path)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -316,6 +328,7 @@ class PdfCanvasView(QGraphicsView):
         self._hud_text_item: QGraphicsSimpleTextItem | None = None
         self._grid_mode: GridSnapMode = GridSnapMode.OBJECT
         self._middle_panning = False
+        self._middle_pan_last_pos: QPointF | None = None
         self._highlight_drawing = False
         self._highlight_snap_ctrl = False
         self._highlight_color: tuple[float, float, float] = (1.0, 0.92, 0.2)
@@ -325,6 +338,22 @@ class PdfCanvasView(QGraphicsView):
         self._active_custom_shape: CustomShapeDefinition | None = None
         self._shape_dragging: bool = False
         self._pencil_drawing: bool = False
+        # Non-movable erasable raster paint layer (Pencil, Pen, Fineliner, Brush, Marker, Spray)
+        self._paint_image: QImage | None = None
+        self._paint_item: QGraphicsPixmapItem | None = None
+        self._paint_scale: float = 2.0
+        self._paint_pre_stroke_image: QImage | None = None
+        self._paint_last_pt: Point2D | None = None
+        self._painting_active: bool = False
+        self._paint_styles: dict[str, dict[str, object]] = {
+            "pencil": {"color": (0.18, 0.18, 0.20), "width": 2.5, "opacity": 0.78},
+            "pen": {"color": (0.08, 0.22, 0.72), "width": 2.0, "opacity": 1.0},
+            "fineliner": {"color": (0.08, 0.08, 0.10), "width": 0.8, "opacity": 1.0},
+            "brush": {"color": (0.85, 0.15, 0.15), "width": 12.0, "opacity": 0.80},
+            "marker": {"color": (1.0, 0.88, 0.15), "width": 18.0, "opacity": 0.38},
+            "spray": {"color": (0.85, 0.15, 0.55), "width": 22.0, "opacity": 0.70},
+            "eraser": {"color": (1.0, 1.0, 1.0), "width": 18.0, "opacity": 1.0},
+        }
         self._tool_styles: dict[str, dict[str, object]] = {
             "line": {
                 "color": [0.85, 0.12, 0.12],
@@ -504,17 +533,200 @@ class PdfCanvasView(QGraphicsView):
         rect = self._page_item.boundingRect()
         margin = 24.0
         self._scene.setSceneRect(rect.adjusted(-margin, -margin, margin, margin))
+        self._init_paint_layer(rect.width(), rect.height())
         self.viewport().update()
 
     def clear_page(self) -> None:
         """Remove current page and all overlays from the scene."""
         self.cancel_draft()
         self.clear_overlays()
+        if self._paint_item is not None:
+            self._scene.removeItem(self._paint_item)
+            self._paint_item = None
+        self._paint_image = None
+        self._paint_pre_stroke_image = None
         if self._page_item is not None:
             self._scene.removeItem(self._page_item)
             self._page_item = None
         self._scene.setSceneRect(QRectF())
         self.viewport().update()
+
+    # ------------------------------------------------------------------
+    # Erasable non-movable freehand paint layer (6 brushes + Eraser)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_paint_mode(mode: ViewerMode) -> bool:
+        return mode in (
+            ViewerMode.PENCIL,
+            ViewerMode.PEN,
+            ViewerMode.FINELINER,
+            ViewerMode.BRUSH,
+            ViewerMode.MARKER,
+            ViewerMode.SPRAY,
+            ViewerMode.ERASER,
+        )
+
+    def _init_paint_layer(self, page_w: float, page_h: float) -> None:
+        if self._paint_item is not None:
+            self._scene.removeItem(self._paint_item)
+            self._paint_item = None
+        max_dim = max(1.0, float(page_w), float(page_h))
+        self._paint_scale = min(2.0, 2400.0 / max_dim)
+        img_w = max(1, round(page_w * self._paint_scale))
+        img_h = max(1, round(page_h * self._paint_scale))
+        self._paint_image = QImage(img_w, img_h, QImage.Format.Format_ARGB32_Premultiplied)
+        self._paint_image.fill(Qt.GlobalColor.transparent)
+        self._paint_item = QGraphicsPixmapItem(QPixmap.fromImage(self._paint_image))
+        self._paint_item.setScale(1.0 / self._paint_scale)
+        self._paint_item.setZValue(12.0)
+        self._paint_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, False)
+        self._paint_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, False)
+        self._paint_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._scene.addItem(self._paint_item)
+
+    def _refresh_paint_pixmap(self) -> None:
+        if self._paint_item is not None and self._paint_image is not None:
+            self._paint_item.setPixmap(QPixmap.fromImage(self._paint_image))
+
+    def load_paint_layer(self, png_bytes: bytes | None) -> None:
+        """Load persisted PNG bytes into the current page's erasable paint layer."""
+        if self._paint_image is None:
+            return
+        if not png_bytes:
+            self._paint_image.fill(Qt.GlobalColor.transparent)
+            self._refresh_paint_pixmap()
+            return
+        loaded = QImage()
+        if loaded.loadFromData(png_bytes, "PNG"):
+            scaled = loaded.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied).scaled(
+                self._paint_image.size(),
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._paint_image = scaled
+            self._refresh_paint_pixmap()
+
+    def export_paint_layer_png(self) -> bytes | None:
+        """Export current paint layer as PNG bytes, or ``None`` if fully transparent."""
+        if self._paint_image is None:
+            return None
+        alpha_img = self._paint_image.convertToFormat(QImage.Format.Format_Alpha8)
+        raw = bytes(alpha_img.constBits())
+        if not any(raw):
+            return None
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        self._paint_image.save(buf, "PNG")
+        return bytes(buf.data())
+
+    def get_paint_style(self, mode: ViewerMode | None = None) -> dict[str, object]:
+        key = (mode or self._mode).value
+        if key not in self._paint_styles:
+            key = "pen"
+        return dict(self._paint_styles[key])
+
+    def set_paint_style(
+        self,
+        *,
+        mode: ViewerMode | None = None,
+        color: tuple[float, float, float] | None = None,
+        width: float | None = None,
+        opacity: float | None = None,
+    ) -> None:
+        key = (mode or self._mode).value
+        if key not in self._paint_styles:
+            key = "pen"
+        st = self._paint_styles[key]
+        if color is not None:
+            st["color"] = (float(color[0]), float(color[1]), float(color[2]))
+        if width is not None:
+            st["width"] = max(0.5, min(120.0, float(width)))
+        if opacity is not None:
+            st["opacity"] = max(0.05, min(1.0, float(opacity)))
+
+    def _paint_segment(self, p0: Point2D, p1: Point2D, mode: ViewerMode) -> None:
+        if self._paint_image is None:
+            return
+        st = self.get_paint_style(mode)
+        r, g, b = (round(float(c) * 255) for c in st["color"])  # type: ignore[index]
+        width_pt = float(st["width"])  # type: ignore[arg-type]
+        opacity = float(st["opacity"])  # type: ignore[arg-type]
+        s = self._paint_scale
+        x0, y0 = p0.x * s, p0.y * s
+        x1, y1 = p1.x * s, p1.y * s
+        w_px = max(1.0, width_pt * s)
+
+        painter = QPainter(self._paint_image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        try:
+            if mode is ViewerMode.ERASER:
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+                pen = QPen(Qt.GlobalColor.transparent, w_px, Qt.PenStyle.SolidLine)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+            elif mode is ViewerMode.BRUSH:
+                dist = math.hypot(x1 - x0, y1 - y0)
+                radius = w_px * 0.5
+                step = max(1.5, radius * 0.28)
+                steps = max(1, int(dist / step))
+                painter.setPen(Qt.PenStyle.NoPen)
+                for i in range(steps + 1):
+                    t = i / steps
+                    cx, cy = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+                    grad = QRadialGradient(QPointF(cx, cy), radius)
+                    grad.setColorAt(0.0, QColor(r, g, b, round(opacity * 110)))
+                    grad.setColorAt(0.65, QColor(r, g, b, round(opacity * 55)))
+                    grad.setColorAt(1.0, QColor(r, g, b, 0))
+                    painter.setBrush(QBrush(grad))
+                    painter.drawEllipse(QPointF(cx, cy), radius, radius)
+            elif mode is ViewerMode.SPRAY:
+                dist = math.hypot(x1 - x0, y1 - y0)
+                radius = w_px * 0.5
+                steps = max(1, int(dist / max(2.0, radius * 0.35)))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(r, g, b, round(opacity * 140))))
+                dots_per_step = max(6, int(w_px * 0.6))
+                for i in range(steps + 1):
+                    t = i / steps
+                    cx, cy = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+                    for _ in range(dots_per_step):
+                        ang = random.uniform(0.0, 2.0 * math.pi)
+                        rad = radius * math.sqrt(random.random())
+                        painter.drawEllipse(
+                            QPointF(cx + math.cos(ang) * rad, cy + math.sin(ang) * rad),
+                            1.1,
+                            1.1,
+                        )
+            elif mode is ViewerMode.PENCIL:
+                dist = math.hypot(x1 - x0, y1 - y0)
+                steps = max(1, int(dist / 1.5))
+                painter.setPen(Qt.PenStyle.NoPen)
+                for i in range(steps + 1):
+                    t = i / steps
+                    cx = x0 + (x1 - x0) * t + random.uniform(-0.6, 0.6)
+                    cy = y0 + (y1 - y0) * t + random.uniform(-0.6, 0.6)
+                    alpha = round(opacity * random.uniform(135, 225))
+                    painter.setBrush(QBrush(QColor(r, g, b, alpha)))
+                    rad = max(0.8, w_px * 0.45)
+                    painter.drawEllipse(QPointF(cx, cy), rad, rad)
+            elif mode is ViewerMode.MARKER:
+                pen = QPen(QColor(r, g, b, round(opacity * 180)), w_px, Qt.PenStyle.SolidLine)
+                pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.BevelJoin)
+                painter.setPen(pen)
+                painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+            else:  # PEN, FINELINER
+                pen = QPen(QColor(r, g, b, round(opacity * 255)), w_px, Qt.PenStyle.SolidLine)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+        finally:
+            painter.end()
+        self._refresh_paint_pixmap()
 
     def set_mode(self, mode: ViewerMode) -> None:
         """Switch active tool mode and update cursor/drag behavior."""
@@ -975,8 +1187,18 @@ class PdfCanvasView(QGraphicsView):
             self.cancel_draft()
             cancelled = True
 
+        if self._painting_active:
+            self._painting_active = False
+            self._paint_last_pt = None
+            if self._paint_pre_stroke_image is not None:
+                self._paint_image = self._paint_pre_stroke_image.copy()
+                self._paint_pre_stroke_image = None
+                self._refresh_paint_pixmap()
+            cancelled = True
+
         if self._middle_panning:
             self._middle_panning = False
+            self._middle_pan_last_pos = None
             self._apply_mode_cursor()
             cancelled = True
 
@@ -1281,16 +1503,9 @@ class PdfCanvasView(QGraphicsView):
         """Handle selection, panning, calibration picking, drafting, and stamp placement."""
         if event.button() == Qt.MouseButton.MiddleButton:
             self._middle_panning = True
-            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-            fake_event = QMouseEvent(
-                event.type(),
-                event.position(),
-                event.globalPosition(),
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.LeftButton,
-                event.modifiers(),
-            )
-            super().mousePressEvent(fake_event)
+            self._middle_pan_last_pos = event.position()
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
             return
 
         if self._mode in (ViewerMode.SELECT, ViewerMode.PAN):
@@ -1396,6 +1611,14 @@ class PdfCanvasView(QGraphicsView):
                 self.annotation_created.emit(spec_ln)
             else:
                 self._update_draft_preview()
+            event.accept()
+            return
+
+        if self._is_paint_mode(self._mode) and self._paint_image is not None:
+            self._painting_active = True
+            self._paint_pre_stroke_image = self._paint_image.copy()
+            self._paint_last_pt = pt
+            self._paint_segment(pt, pt, self._mode)
             event.accept()
             return
 
@@ -1561,6 +1784,22 @@ class PdfCanvasView(QGraphicsView):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Update live drafting rubber-band geometry under the cursor (Ctrl snaps 30°)."""
+        if self._middle_panning and self._middle_pan_last_pos is not None:
+            delta = event.position() - self._middle_pan_last_pos
+            self._middle_pan_last_pos = event.position()
+            hsb = self.horizontalScrollBar()
+            vsb = self.verticalScrollBar()
+            hsb.setValue(hsb.value() - round(delta.x()))
+            vsb.setValue(vsb.value() - round(delta.y()))
+            event.accept()
+            return
+        if self._painting_active and self._paint_last_pt is not None:
+            scene_pt = self.mapToScene(event.position().toPoint())
+            cur_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
+            self._paint_segment(self._paint_last_pt, cur_pt, self._mode)
+            self._paint_last_pt = cur_pt
+            event.accept()
+            return
         if self._pencil_drawing and self._mode is ViewerMode.PENCIL:
             scene_pt = self.mapToScene(event.position().toPoint())
             cursor_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
@@ -1628,6 +1867,13 @@ class PdfCanvasView(QGraphicsView):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Restore drag mode after middle-mouse panning or finalize freehand highlight."""
+        if event.button() == Qt.MouseButton.LeftButton and self._painting_active:
+            self._painting_active = False
+            self._paint_last_pt = None
+            self._paint_pre_stroke_image = None
+            self.paint_layer_changed.emit(self.export_paint_layer_png())
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._pencil_drawing:
             scene_pt = self.mapToScene(event.position().toPoint())
             end_pt = Point2D(float(scene_pt.x()), float(scene_pt.y()))
@@ -1818,16 +2064,9 @@ class PdfCanvasView(QGraphicsView):
             return
         if event.button() == Qt.MouseButton.MiddleButton and self._middle_panning:
             self._middle_panning = False
-            fake_event = QMouseEvent(
-                event.type(),
-                event.position(),
-                event.globalPosition(),
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.NoButton,
-                event.modifiers(),
-            )
-            super().mouseReleaseEvent(fake_event)
+            self._middle_pan_last_pos = None
             self._apply_mode_cursor()
+            event.accept()
             return
         super().mouseReleaseEvent(event)
 

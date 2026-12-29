@@ -115,6 +115,24 @@ _ICON_PATHS: dict[str, str] = {
     "processing_tab": '<path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.9 4.9l2.8 2.8"/>'
     '<path d="M16.3 16.3l2.8 2.8"/><path d="M2 12h4"/><path d="M18 12h4"/>'
     '<circle cx="12" cy="12" r="4"/>',
+    "pen": '<path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18"/>'
+    '<path d="M2 2l7.586 7.586"/>',
+    "fineliner": '<path d="M4 20l4-1 11-11-3-3L5 16l-1 4z"/><path d="M14 7l3 3"/>'
+    '<path d="M3 21h1"/>',
+    "brush": '<path d="M18 3l3 3-8 8-3-3 8-8z"/>'
+    '<path d="M10 14c-2 0-3 1.5-3 3 0 1.5-1.5 2-3 2 1.5 1.5 4 2 6 1s3-3 2-5l-2-1z"/>',
+    "marker": '<path d="M4 20h4l11-11-4-4L4 16v4z"/><path d="M13 7l4 4"/>'
+    '<path d="M4 20l-1 1h10"/>',
+    "spray": '<rect x="8" y="8" width="8" height="13" rx="2"/><path d="M10 8V5h4v3"/>'
+    '<circle cx="18" cy="4" r="0.8"/><circle cx="21" cy="6" r="0.8"/>'
+    '<circle cx="19.5" cy="9" r="0.8"/><circle cx="22" cy="3" r="0.8"/>',
+    "eraser": '<path d="M20 20H7L3 16a2 2 0 0 1 0-2.8L13.2 3a2 2 0 0 1 2.8 0L21 8'
+    'a2 2 0 0 1 0 2.8L12.8 19"/>',
+    "new_tab": '<path d="M12 5v14"/><path d="M5 12h14"/>',
+    "select_all": '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 12l3 3 5-6"/>',
+    "select_none": '<rect x="4" y="4" width="16" height="16" rx="2"/>',
+    "invert_sel": '<rect x="4" y="4" width="16" height="16" rx="2"/>'
+    '<path d="M4 20L20 4"/>',
 }
 
 

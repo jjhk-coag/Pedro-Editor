@@ -6,11 +6,29 @@ from typing import Literal
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleOption, QWidget
 
 from pedro_editor.ui.preferences import ThemeMode
 
 EffectiveTheme = Literal["light", "dark"]
+TOOLTIP_WAKEUP_DELAY_MS = 250
+
+
+class FastTooltipProxyStyle(QProxyStyle):
+    """QProxyStyle showing toolbar tooltips after a crisp 0.25 s hover delay."""
+
+    def styleHint(  # noqa: N802
+        self,
+        hint: QStyle.StyleHint,
+        option: QStyleOption | None = None,
+        widget: QWidget | None = None,
+        return_data: object = None,
+    ) -> int:
+        if hint is QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
+            return TOOLTIP_WAKEUP_DELAY_MS
+        if hint is QStyle.StyleHint.SH_ToolTip_FallAsleepDelay:
+            return 150
+        return super().styleHint(hint, option, widget, return_data)
 
 _LIGHT_PALETTE = {
     "bg": "#F4F6F9",
@@ -328,7 +346,9 @@ QHeaderView::section {{
 
 
 def apply_theme(app: QApplication, mode: ThemeMode) -> EffectiveTheme:
-    """Resolve and apply the selected theme stylesheet to ``app``."""
+    """Resolve and apply the selected theme stylesheet and fast tooltip style to ``app``."""
+    if not isinstance(app.style(), FastTooltipProxyStyle):
+        app.setStyle(FastTooltipProxyStyle(app.style()))
     effective = resolve_effective_theme(mode, app)
     app.setStyleSheet(build_stylesheet(effective))
     return effective
