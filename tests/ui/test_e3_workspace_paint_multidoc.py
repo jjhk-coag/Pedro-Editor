@@ -48,10 +48,10 @@ def test_fast_tooltip_250ms_and_header_removed_with_ribbon_corner(qapp: QApplica
         assert not hasattr(win, "_header_subtitle")
         assert win._ribbon.cornerWidget(Qt.Corner.TopRightCorner) is not None
         assert win.minimumSizeHint().height() <= 600
-        # Icon-only tool buttons in Ribbon
+        # Large labeled tool buttons in Główne Ribbon group (PDF-XChange style)
         assert (
             win._viewer_tab._mode_buttons[ViewerMode.SELECT].toolButtonStyle()
-            == Qt.ToolButtonStyle.ToolButtonIconOnly
+            == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
         )
         assert win._viewer_tab._mode_buttons[ViewerMode.SELECT].toolTip() != ""
         # Processing preview pane hidden while viewing
@@ -200,7 +200,7 @@ def test_format_page_selection_and_processing_preview_pane(
     win = MainWindow(lang="pl")
     try:
         pane: PdfProcessingPreviewPane = win._proc_preview_pane
-        win._ribbon.setCurrentIndex(3)
+        win.open_processing_standalone(1)
         assert pane.isHidden() is False
 
         assert pane.load_pdf(pdf) is True
@@ -213,7 +213,7 @@ def test_format_page_selection_and_processing_preview_pane(
         assert win._rot_pages.text() == "1,3-4"
 
         # Switching back to Viewer hides processing preview pane
-        win._ribbon.setCurrentIndex(0)
+        win._tabs.setCurrentIndex(0)
         assert pane.isHidden() is True
     finally:
         win._proc_preview_pane.close_document()

@@ -20,8 +20,11 @@ from pedro_editor.core.bookmarks import (
 )
 from pedro_editor.core.compress import (
     CompressionConfig,
+    CompressionEstimate,
     CompressionPreset,
     compress_pdf,
+    estimate_compressed_size,
+    quality_percent_to_params,
 )
 from pedro_editor.core.convert import (
     SUPPORTED_IMAGE_EXTENSIONS,
@@ -82,6 +85,13 @@ from pedro_editor.core.measure import (
     resize_measurement_to_length,
 )
 from pedro_editor.core.models import OperationResult, OperationStatus
+from pedro_editor.core.native_objects import (
+    NativeObjectEdit,
+    NativeObjectKind,
+    NativePdfObject,
+    apply_native_object_edits,
+    detect_native_page_objects,
+)
 from pedro_editor.core.organize import (
     VALID_ROTATION_ANGLES,
     reorder_pages,
@@ -90,6 +100,7 @@ from pedro_editor.core.organize import (
 from pedro_editor.core.pages import (
     BlankDetectionConfig,
     BlankPageInfo,
+    create_blank_pdf,
     delete_pages,
     detect_blank_pages,
     extract_pages,
@@ -139,6 +150,7 @@ __all__ = [
     "BlankPageInfo",
     "BookmarkEntry",
     "CompressionConfig",
+    "CompressionEstimate",
     "CompressionPreset",
     "ConverterRegistry",
     "CorruptedPdfError",
@@ -156,6 +168,9 @@ __all__ = [
     "MeasurementKind",
     "MeasurementSpec",
     "MeasurementValue",
+    "NativeObjectEdit",
+    "NativeObjectKind",
+    "NativePdfObject",
     "OperationResult",
     "OperationStatus",
     "OutputExistsError",
@@ -181,6 +196,7 @@ __all__ = [
     "WatermarkConfig",
     "apply_annotations",
     "apply_measurements",
+    "apply_native_object_edits",
     "apply_page_numbers",
     "apply_redactions",
     "apply_stamps",
@@ -192,12 +208,15 @@ __all__ = [
     "compute_distance",
     "compute_polygon_area",
     "compute_polyline_length",
+    "create_blank_pdf",
     "create_default_registry",
     "delete_pages",
     "detect_blank_pages",
+    "detect_native_page_objects",
     "ellipse_polygon_points",
     "ensure_safe_output_dir",
     "ensure_safe_output_path",
+    "estimate_compressed_size",
     "evaluate_measurement",
     "extract_pages",
     "flatten_pdf",
@@ -211,6 +230,7 @@ __all__ = [
     "open_pdf",
     "parse_page_range",
     "pdf_to_images",
+    "quality_percent_to_params",
     "read_bookmarks",
     "rect_box_corners",
     "regular_polygon_points",

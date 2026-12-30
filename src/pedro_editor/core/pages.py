@@ -188,6 +188,48 @@ def delete_pages(
     )
 
 
+def create_blank_pdf(
+    output_path: Path,
+    *,
+    width_pt: float = 595.28,
+    height_pt: float = 841.89,
+    page_count: int = 1,
+    allow_overwrite: bool = False,
+) -> OperationResult:
+    """Create a new blank PDF document with the given page dimensions and count."""
+    if isinstance(width_pt, bool) or width_pt <= 0:
+        raise InvalidInputError(f"width_pt must be positive, got {width_pt!r}.")
+    if isinstance(height_pt, bool) or height_pt <= 0:
+        raise InvalidInputError(f"height_pt must be positive, got {height_pt!r}.")
+    if isinstance(page_count, bool) or not isinstance(page_count, int) or page_count < 1:
+        raise InvalidInputError(f"page_count must be an integer >= 1, got {page_count!r}.")
+
+    resolved_output = ensure_safe_output_path(
+        output_path,
+        [],
+        allow_overwrite=allow_overwrite,
+    )
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+
+    with atomic_output_path(resolved_output) as tmp_path, pymupdf.open() as doc:
+        for _ in range(page_count):
+            doc.new_page(width=float(width_pt), height=float(height_pt))
+        doc.save(tmp_path, garbage=4, deflate=True)
+
+    return OperationResult(
+        operation="create_blank_pdf",
+        input_paths=(),
+        output_paths=(resolved_output,),
+        status=OperationStatus.SUCCESS,
+        metrics={
+            "pages": page_count,
+            "width_pt": round(float(width_pt), 2),
+            "height_pt": round(float(height_pt), 2),
+            "output_bytes": resolved_output.stat().st_size,
+        },
+    )
+
+
 def remove_blank_pages(
     input_pdf: Path,
     output_pdf: Path,
