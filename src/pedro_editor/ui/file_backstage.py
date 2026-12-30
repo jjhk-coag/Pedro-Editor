@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.icons import get_icon
 from pedro_editor.ui.preferences import ThemeMode
+from pedro_editor.ui.theme import PROCESSING_TOOLTIP_DELAY_MS
 
 # Standard page sizes in PDF points (width, height) portrait
 _PAGE_FORMATS: tuple[tuple[str, float, float], ...] = (
@@ -50,6 +51,7 @@ class FileBackstageView(QWidget):
     open_recent_requested = Signal(Path)
     save_copy_requested = Signal()
     save_as_requested = Signal()
+    print_requested = Signal()
     process_current_requested = Signal()
     process_standalone_requested = Signal(int)
     new_blank_doc_requested = Signal(float, float, int)
@@ -118,10 +120,13 @@ class FileBackstageView(QWidget):
         self._save_btn.clicked.connect(self.save_copy_requested.emit)
         self._save_as_btn = self._make_rail_btn()
         self._save_as_btn.clicked.connect(self.save_as_requested.emit)
+        self._print_btn = self._make_rail_btn()
+        self._print_btn.clicked.connect(self.print_requested.emit)
         self._process_cur_btn = self._make_rail_btn()
         self._process_cur_btn.clicked.connect(self.process_current_requested.emit)
         rail_layout.addWidget(self._save_btn)
         rail_layout.addWidget(self._save_as_btn)
+        rail_layout.addWidget(self._print_btn)
         rail_layout.addWidget(self._process_cur_btn)
 
         sep1 = QFrame()
@@ -301,6 +306,7 @@ class FileBackstageView(QWidget):
             btn = QPushButton()
             btn.setIconSize(QSize(24, 24))
             btn.setMinimumHeight(52)
+            btn.setProperty("tooltipDelayMs", PROCESSING_TOOLTIP_DELAY_MS)
             btn.clicked.connect(
                 lambda _chk=False, idx=tool_idx: self.process_standalone_requested.emit(idx)
             )
@@ -416,6 +422,7 @@ class FileBackstageView(QWidget):
         """Enable or disable document-dependent Backstage actions."""
         self._save_btn.setEnabled(available)
         self._save_as_btn.setEnabled(available)
+        self._print_btn.setEnabled(available)
         self._process_cur_btn.setEnabled(available)
         self._proc_cur_action_btn.setEnabled(available)
         self._close_doc_btn.setEnabled(available)
@@ -460,6 +467,7 @@ class FileBackstageView(QWidget):
         self._nav_open_btn.setIcon(get_icon("open", dark=True, size=18))
         self._save_btn.setIcon(get_icon("save", dark=True, size=18))
         self._save_as_btn.setIcon(get_icon("save_as", dark=True, size=18))
+        self._print_btn.setIcon(get_icon("print", dark=True, size=18))
         self._process_cur_btn.setIcon(get_icon("process_save_as", dark=True, size=18))
         self._nav_new_btn.setIcon(get_icon("new_doc", dark=True, size=18))
         self._nav_proc_btn.setIcon(get_icon("processing_tab", dark=True, size=18))
@@ -479,6 +487,7 @@ class FileBackstageView(QWidget):
         self._nav_open_btn.setText(self._t("bs_open"))
         self._save_btn.setText(self._t("bs_save_copy"))
         self._save_as_btn.setText(self._t("bs_save_as"))
+        self._print_btn.setText(self._t("bs_print"))
         self._process_cur_btn.setText(self._t("bs_process_current"))
         self._nav_new_btn.setText(self._t("bs_new_doc"))
         self._nav_proc_btn.setText(self._t("bs_processing"))
@@ -512,8 +521,20 @@ class FileBackstageView(QWidget):
         self._proc_desc.setText(self._t("bs_processing_desc"))
         self._proc_cur_action_btn.setText(self._t("bs_process_current"))
         self._proc_new_action_btn.setText(self._t("bs_process_standalone"))
+        tip_map = {
+            "tab_compress": "proc_tip_compress",
+            "tab_convert": "proc_tip_convert",
+            "tab_pages": "proc_tip_pages",
+            "tab_split_merge": "proc_tip_split_merge",
+            "tab_rotate": "proc_tip_rotate",
+            "tab_reorder": "proc_tip_reorder",
+            "tab_flatten": "proc_tip_flatten",
+            "tab_watermark": "proc_tip_watermark",
+        }
         for btn, key, _icon in self._proc_cards:
             btn.setText(self._t(key))
+            if key in tip_map:
+                btn.setToolTip(self._t(tip_map[key]))
 
         self._props_title.setText(self._t("bs_doc_props"))
         self._props_grp.setTitle(self._t("bs_doc_props_group"))

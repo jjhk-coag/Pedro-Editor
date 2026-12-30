@@ -79,13 +79,14 @@ from pedro_editor.ui.file_backstage import FileBackstageView
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.icons import get_icon
 from pedro_editor.ui.preferences import AppPreferences, ThemeMode
+from pedro_editor.ui.print_dialog import PdfPrintDialog
 from pedro_editor.ui.processing_preview import (
     DropFileListWidget,
     DropLineEdit,
     PdfProcessingPreviewPane,
 )
 from pedro_editor.ui.shortcuts_dialog import ShortcutsDialog
-from pedro_editor.ui.theme import apply_theme
+from pedro_editor.ui.theme import PROCESSING_TOOLTIP_DELAY_MS, apply_theme
 from pedro_editor.ui.viewer import PdfViewerTab
 from pedro_editor.ui.viewer.canvas import extract_dropped_pdf
 from pedro_editor.ui.viewer.transform_handles import GridSnapMode
@@ -154,6 +155,7 @@ class MainWindow(QMainWindow):
         self._set_status_ready()
         QShortcut(QKeySequence("F1"), self, self.show_shortcuts_dialog)
         QShortcut(QKeySequence("F11"), self, self.toggle_fullscreen)
+        QShortcut(QKeySequence("Ctrl+P"), self, self.show_print_dialog)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._on_escape_backstage)
 
     # ------------------------------------------------------------------
@@ -269,13 +271,14 @@ class MainWindow(QMainWindow):
                 self._tabs.setTabIcon(idx, get_icon(name, dark=dark, size=16))
         if hasattr(self, "_ribbon"):
             for r_idx, r_name in enumerate(
-                ("home", "view_tab", "comment_tab", "measure_tab")
+                ("home", "comment_tab", "measure_tab", "view_tab")
             ):
                 if r_idx < self._ribbon.count():
                     self._ribbon.setTabIcon(r_idx, get_icon(r_name, dark=dark, size=16))
         if hasattr(self, "_qat_open_btn"):
             self._qat_open_btn.setIcon(get_icon("open", dark=dark, size=16))
             self._qat_save_btn.setIcon(get_icon("save", dark=dark, size=16))
+            self._qat_print_btn.setIcon(get_icon("print", dark=dark, size=16))
             self._qat_undo_btn.setIcon(get_icon("undo", dark=dark, size=16))
             self._qat_redo_btn.setIcon(get_icon("redo", dark=dark, size=16))
         if hasattr(self, "_proc_back_btn"):
@@ -305,6 +308,26 @@ class MainWindow(QMainWindow):
             self._shortcuts_btn.setIcon(get_icon("shortcuts", dark=dark, size=16))
         if hasattr(self, "_open_folder_btn"):
             self._open_folder_btn.setIcon(get_icon("folder", dark=dark, size=16))
+
+    def show_print_dialog(self) -> None:
+        """Open the PDF Print dialog with live visual preview for the active document."""
+        if self._viewer_tab.document_path is None:
+            return
+        self.close_backstage()
+        prepared = self._viewer_tab.prepare_processing_source()
+        if prepared is None:
+            return
+        pdf_path, temp_snap = prepared
+        if temp_snap is not None:
+            self._proc_temp_snapshots.append(temp_snap)
+        dlg = PdfPrintDialog(
+            pdf_path,
+            current_page_index=self._viewer_tab._current_page_index,
+            lang=self._lang,
+            parent=self,
+        )
+        dlg.exec()
+        dlg.close_document()
 
     def show_shortcuts_dialog(self) -> None:
         """Open the localized keyboard shortcuts reference dialog."""
@@ -547,35 +570,50 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "_ribbon"):
             self._ribbon.setTabText(0, self._t("ribbon_home"))
-            self._ribbon.setTabText(1, self._t("ribbon_view"))
-            self._ribbon.setTabText(2, self._t("ribbon_comment"))
-            self._ribbon.setTabText(3, self._t("ribbon_measure"))
+            self._ribbon.setTabText(1, self._t("ribbon_comment"))
+            self._ribbon.setTabText(2, self._t("ribbon_measure"))
+            self._ribbon.setTabText(3, self._t("ribbon_view"))
         if hasattr(self, "_file_btn"):
             self._file_btn.setText(self._t("ribbon_file"))
         if hasattr(self, "_qat_open_btn"):
             self._qat_open_btn.setToolTip(f"{self._t('viewer_open_pdf')} (Ctrl+O)")
             self._qat_save_btn.setToolTip(f"{self._t('viewer_save_copy')} (Ctrl+S)")
+            self._qat_print_btn.setToolTip(f"{self._t('bs_print')} (Ctrl+P)")
             self._qat_undo_btn.setToolTip(f"{self._t('viewer_undo')} (Ctrl+Z)")
             self._qat_redo_btn.setToolTip(f"{self._t('viewer_redo')} (Ctrl+Y)")
         if hasattr(self, "_proc_back_btn"):
             self._proc_back_btn.setText(self._t("proc_back_to_editor"))
+            self._proc_back_btn.setToolTip(self._t("proc_tip_back"))
             self._proc_open_btn.setText(self._t("proc_open_file_btn"))
+            self._proc_open_btn.setToolTip(self._t("proc_tip_open"))
             self._proc_new_btn.setText(self._t("proc_new_blank_btn"))
+            self._proc_new_btn.setToolTip(self._t("proc_tip_new_blank"))
         if hasattr(self, "_backstage"):
             self._backstage.retranslate_ui(self._lang)
         if hasattr(self, "_comp_estimate_lbl"):
             self._update_compression_estimate()
         if hasattr(self, "_proc_tool_buttons"):
+            proc_tip_keys = (
+                "proc_tip_compress",
+                "proc_tip_convert",
+                "proc_tip_pages",
+                "proc_tip_split_merge",
+                "proc_tip_rotate",
+                "proc_tip_reorder",
+                "proc_tip_flatten",
+                "proc_tip_watermark",
+            )
             for idx, key in enumerate(tab_keys[1:], start=1):
                 btn = self._proc_tool_buttons.get(idx)
                 if btn is not None:
                     label = self._t(key)
                     btn.setText(label)
-                    btn.setToolTip(label)
+                    tip = self._t(proc_tip_keys[idx - 1])
+                    btn.setToolTip(f"{label} — {tip}")
         if hasattr(self, "_use_open_pdf_btn"):
             lbl_u = self._t("ribbon_use_open_pdf")
             self._use_open_pdf_btn.setText(lbl_u)
-            self._use_open_pdf_btn.setToolTip(lbl_u)
+            self._use_open_pdf_btn.setToolTip(f"{lbl_u} — {self._t('proc_tip_use_open')}")
         if hasattr(self, "_proc_preview_pane"):
             self._proc_preview_pane.retranslate_ui(self._lang)
 
@@ -666,31 +704,41 @@ class MainWindow(QMainWindow):
         self._file_btn.clicked.connect(lambda: self.open_backstage(0))
 
         left_corner = QWidget()
+        left_corner.setObjectName("qatBar")
         left_c_l = QHBoxLayout(left_corner)
         left_c_l.setContentsMargins(2, 0, 6, 0)
         left_c_l.setSpacing(2)
         left_c_l.addWidget(self._file_btn)
+        qat_sep = QFrame()
+        qat_sep.setFrameShape(QFrame.Shape.VLine)
+        qat_sep.setProperty("separator", True)
+        left_c_l.addWidget(qat_sep)
         self._qat_open_btn = QToolButton()
-        self._qat_open_btn.setAutoRaise(True)
         self._qat_open_btn.setIconSize(QSize(16, 16))
+        self._qat_open_btn.setProperty("qatButton", True)
         self._qat_open_btn.clicked.connect(self._viewer_tab._on_open_clicked)
         self._qat_save_btn = QToolButton()
-        self._qat_save_btn.setAutoRaise(True)
         self._qat_save_btn.setIconSize(QSize(16, 16))
+        self._qat_save_btn.setProperty("qatButton", True)
         self._qat_save_btn.clicked.connect(self._viewer_tab._on_save_clicked)
+        self._qat_print_btn = QToolButton()
+        self._qat_print_btn.setIconSize(QSize(16, 16))
+        self._qat_print_btn.setProperty("qatButton", True)
+        self._qat_print_btn.clicked.connect(self.show_print_dialog)
         self._qat_undo_btn = QToolButton()
-        self._qat_undo_btn.setAutoRaise(True)
         self._qat_undo_btn.setIconSize(QSize(16, 16))
+        self._qat_undo_btn.setProperty("qatButton", True)
         self._qat_undo_btn.setEnabled(False)
         self._qat_undo_btn.clicked.connect(lambda: self._viewer_tab.undo_stack.undo())
         self._qat_redo_btn = QToolButton()
-        self._qat_redo_btn.setAutoRaise(True)
         self._qat_redo_btn.setIconSize(QSize(16, 16))
+        self._qat_redo_btn.setProperty("qatButton", True)
         self._qat_redo_btn.setEnabled(False)
         self._qat_redo_btn.clicked.connect(lambda: self._viewer_tab.undo_stack.redo())
         for qb in (
             self._qat_open_btn,
             self._qat_save_btn,
+            self._qat_print_btn,
             self._qat_undo_btn,
             self._qat_redo_btn,
         ):
@@ -703,9 +751,9 @@ class MainWindow(QMainWindow):
         self._ribbon.setCornerWidget(left_corner, Qt.Corner.TopLeftCorner)
         self._ribbon.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._ribbon.addTab(self._viewer_tab.ribbon_home_widget, "")
-        self._ribbon.addTab(self._viewer_tab.ribbon_view_widget, "")
         self._ribbon.addTab(self._viewer_tab.ribbon_comment_widget, "")
         self._ribbon.addTab(self._viewer_tab.ribbon_measure_widget, "")
+        self._ribbon.addTab(self._viewer_tab.ribbon_view_widget, "")
         self._ribbon.currentChanged.connect(self._on_ribbon_tab_changed)
 
         # Contextual Processing Studio header bar (hidden on Viewer, shown on Processing tabs)
@@ -717,18 +765,21 @@ class MainWindow(QMainWindow):
         self._proc_back_btn = QToolButton()
         self._proc_back_btn.setIconSize(QSize(16, 16))
         self._proc_back_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._proc_back_btn.setProperty("tooltipDelayMs", PROCESSING_TOOLTIP_DELAY_MS)
         self._proc_back_btn.clicked.connect(lambda: self._tabs.setCurrentIndex(0))
         proc_bar.addWidget(self._proc_back_btn)
 
         self._proc_open_btn = QToolButton()
         self._proc_open_btn.setIconSize(QSize(16, 16))
         self._proc_open_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._proc_open_btn.setProperty("tooltipDelayMs", PROCESSING_TOOLTIP_DELAY_MS)
         self._proc_open_btn.clicked.connect(self._on_proc_open_file_clicked)
         proc_bar.addWidget(self._proc_open_btn)
 
         self._proc_new_btn = QToolButton()
         self._proc_new_btn.setIconSize(QSize(16, 16))
         self._proc_new_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._proc_new_btn.setProperty("tooltipDelayMs", PROCESSING_TOOLTIP_DELAY_MS)
         self._proc_new_btn.clicked.connect(self._on_proc_new_blank_clicked)
         proc_bar.addWidget(self._proc_new_btn)
 
@@ -741,6 +792,7 @@ class MainWindow(QMainWindow):
             pbtn.setCheckable(True)
             pbtn.setIconSize(QSize(16, 16))
             pbtn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            pbtn.setProperty("tooltipDelayMs", PROCESSING_TOOLTIP_DELAY_MS)
             self._proc_group.addButton(pbtn, tab_idx)
             self._proc_tool_buttons[tab_idx] = pbtn
             proc_bar.addWidget(pbtn)
@@ -751,6 +803,7 @@ class MainWindow(QMainWindow):
         self._use_open_pdf_btn = QToolButton()
         self._use_open_pdf_btn.setIconSize(QSize(16, 16))
         self._use_open_pdf_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._use_open_pdf_btn.setProperty("tooltipDelayMs", PROCESSING_TOOLTIP_DELAY_MS)
         self._use_open_pdf_btn.clicked.connect(self._prefill_active_tool_with_open_pdf)
         proc_bar.addWidget(self._use_open_pdf_btn)
         proc_bar.addStretch(1)
@@ -787,6 +840,7 @@ class MainWindow(QMainWindow):
         self._backstage.open_recent_requested.connect(self._on_backstage_open_recent)
         self._backstage.save_copy_requested.connect(self._on_backstage_save_copy)
         self._backstage.save_as_requested.connect(self._on_backstage_save_copy)
+        self._backstage.print_requested.connect(self.show_print_dialog)
         self._backstage.process_current_requested.connect(
             lambda: self.open_processing_for_current_doc(self._active_proc_index)
         )

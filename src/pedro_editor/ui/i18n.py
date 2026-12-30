@@ -436,21 +436,86 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "view_fullscreen": "Full Screen",
         "viewer_flatten_item": "Flatten Element",
         "viewer_flatten_item_tip": "Bake only the selected element permanently into the page",
-        "native_edit_text": "Edit Text",
+        "native_edit_text": "Detect Text",
         "native_edit_text_tip": (
-            "Experimental: detect and edit existing PDF text blocks on this page"
+            "Experimental: detect existing PDF text blocks on this page to copy them"
         ),
-        "native_edit_objects": "Edit Objects",
+        "native_edit_objects": "Detect Objects",
         "native_edit_objects_tip": (
-            "Experimental: detect existing annotations, images, and vectors"
+            "Experimental: detect existing annotations, images, and vectors to copy them"
         ),
-        "native_edit_group": "Native PDF Object (Beta)",
+        "native_edit_group": "Detected PDF Object (Beta)",
         "native_field_kind": "Type:",
         "native_field_text": "Text:",
         "native_field_font": "Font size:",
-        "native_apply_btn": "Apply",
-        "native_delete_btn": "Delete",
-        "native_restore_btn": "Restore",
+        "native_apply_btn": "Copy to Clipboard",
+        "native_delete_btn": "Copy as Overlay",
+        "native_restore_btn": "Close",
+        "native_copied_hud": "Copied to clipboard",
+        "native_cloned_hud": "Copied as editable overlay",
+        "bs_print": "Print",
+        "print_title": "Print PDF",
+        "print_printer": "Printer:",
+        "print_copies": "Copies:",
+        "print_collate": "Collate",
+        "print_pages_group": "Page Range",
+        "print_pages_all": "All pages",
+        "print_pages_current": "Current page",
+        "print_pages_range": "Custom range:",
+        "print_orientation": "Orientation:",
+        "print_orient_auto": "Auto",
+        "print_orient_portrait": "Portrait",
+        "print_orient_landscape": "Landscape",
+        "print_scaling": "Scaling:",
+        "print_scale_fit": "Fit to page",
+        "print_scale_actual": "Actual size (100%)",
+        "print_scale_shrink": "Shrink oversized pages",
+        "print_color_mode": "Color:",
+        "print_color": "Color",
+        "print_grayscale": "Grayscale",
+        "print_preview_title": "Print Preview",
+        "print_run_btn": "Print",
+        "print_sys_dialog_btn": "System Dialog...",
+        "print_no_printers": "No printers found. Connect a printer or use PDF print.",
+        "print_success": "Sent {pages} page(s) to printer.",
+        "print_failed": "Printing failed: {error}",
+        "proc_tip_compress": (
+            "Reduce PDF file size using DPI downsampling, quality slider, "
+            "live size estimate, or automatic max-size target."
+        ),
+        "proc_tip_convert": (
+            "Export PDF pages to PNG/JPG/TIFF/WebP images or assemble images "
+            "(including multi-page TIFFs) into a new PDF."
+        ),
+        "proc_tip_pages": (
+            "Extract selected pages, delete unwanted pages, or automatically "
+            "detect and remove blank scanned sheets."
+        ),
+        "proc_tip_split_merge": (
+            "Split a PDF into single pages, chunks, or custom ranges, "
+            "or merge multiple PDF documents into one file."
+        ),
+        "proc_tip_rotate": (
+            "Permanently rotate all or selected pages by 90°, 180°, or 270° "
+            "into a new non-destructive PDF copy."
+        ),
+        "proc_tip_reorder": (
+            "Rearrange document pages into any custom sequence "
+            "(e.g. 3,1,2) without modifying the original file."
+        ),
+        "proc_tip_flatten": (
+            "Permanently bake annotations, forms, stamps, and layers into static "
+            "vector or raster page content."
+        ),
+        "proc_tip_watermark": (
+            "Add semi-transparent text/image watermarks and formatted page numbers "
+            "in headers or footers."
+        ),
+        "proc_tip_open": "Open a separate PDF file for batch processing.",
+        "proc_tip_new_blank": "Create a brand-new blank PDF document and load it here.",
+        "proc_tip_use_open": "Load the PDF currently open in the editor into this tool.",
+        "proc_tip_back": "Return to the interactive PDF editor.",
+        "viewer_delete_short": "Delete",
         "bs_back": "← Back",
         "bs_open": "Open",
         "bs_save_copy": "Save Copy",
@@ -494,10 +559,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "bs_pref_grid": "Snap grid:",
         "grid_mode_object": "Object-aligned grid",
         "grid_mode_global": "Global page grid",
-        "bs_exp_native_enable": "Enable experimental native PDF editing (Beta)",
+        "bs_exp_native_enable": "Enable PDF object detection & copy (Beta)",
         "bs_exp_native_note": (
-            "Detects pre-existing text, annotations, images, and vectors per page. "
-            "Complex PDFs may shift layout slightly."
+            "Detects pre-existing text, annotations, images, and vectors per page "
+            "so you can copy them to clipboard or clone as editable overlays."
         ),
         "proc_back_to_editor": "← Editor",
         "proc_open_file_btn": "Open PDF...",
@@ -515,7 +580,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "pl": {
         # App header & common
-        "app_title": "Pedro-Editor v0.3.0-m7",
+        "app_title": "Pedro-Editor v0.3.0-m7.5",
         "header_subtitle": "Narzędzie PDF offline — przetwarzanie niedestrukcyjne",
         "language_label": "Język:",
         "theme_label": "Motyw:",
@@ -724,7 +789,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "viewer_thumb_down": "W dół",
         "viewer_thumb_delete": "Usuń",
         "viewer_mode_select": "Zaznaczanie",
-        "ribbon_home": "Start",
+        "ribbon_home": "Główne",
         "ribbon_comment": "Komentarze",
         "ribbon_measure": "Pomiary",
         "ribbon_processing": "Przetwarzanie PDF",
@@ -955,17 +1020,86 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "view_fullscreen": "Pełny ekran",
         "viewer_flatten_item": "Spłaszcz element",
         "viewer_flatten_item_tip": "Trwale wtop tylko zaznaczony element w treść strony",
-        "native_edit_text": "Edytuj tekst",
-        "native_edit_text_tip": "Eksperymentalne: wykryj i edytuj istniejący tekst na stronie PDF",
-        "native_edit_objects": "Edytuj obiekty",
-        "native_edit_objects_tip": "Eksperymentalne: wykryj istniejące adnotacje, obrazy i wektory",
-        "native_edit_group": "Obiekt natywny PDF (Beta)",
+        "native_edit_text": "Wykryj tekst",
+        "native_edit_text_tip": (
+            "Eksperymentalne: wykryj istniejący tekst na stronie PDF, aby go skopiować"
+        ),
+        "native_edit_objects": "Wykryj obiekty",
+        "native_edit_objects_tip": (
+            "Eksperymentalne: wykryj adnotacje, obrazy i wektory, aby je skopiować"
+        ),
+        "native_edit_group": "Wykryty obiekt PDF (Beta)",
         "native_field_kind": "Typ:",
         "native_field_text": "Tekst:",
         "native_field_font": "Czcionka:",
-        "native_apply_btn": "Zastosuj",
-        "native_delete_btn": "Usuń obiekt",
-        "native_restore_btn": "Przywróć",
+        "native_apply_btn": "Kopiuj do schowka",
+        "native_delete_btn": "Skopiuj jako element",
+        "native_restore_btn": "Zamknij",
+        "native_copied_hud": "Skopiowano do schowka",
+        "native_cloned_hud": "Skopiowano jako element edytowalny",
+        "bs_print": "Drukuj",
+        "print_title": "Drukowanie PDF",
+        "print_printer": "Drukarka:",
+        "print_copies": "Liczba kopii:",
+        "print_collate": "Sortuj kopie",
+        "print_pages_group": "Zakres stron",
+        "print_pages_all": "Wszystkie strony",
+        "print_pages_current": "Bieżąca strona",
+        "print_pages_range": "Zakres własny:",
+        "print_orientation": "Orientacja:",
+        "print_orient_auto": "Automatyczna",
+        "print_orient_portrait": "Pionowa",
+        "print_orient_landscape": "Pozioma",
+        "print_scaling": "Skalowanie:",
+        "print_scale_fit": "Dopasuj do strony",
+        "print_scale_actual": "Rzeczywisty rozmiar (100%)",
+        "print_scale_shrink": "Zmniejsz za duże strony",
+        "print_color_mode": "Kolor:",
+        "print_color": "Kolorowy",
+        "print_grayscale": "Skala szarości",
+        "print_preview_title": "Podgląd wydruku",
+        "print_run_btn": "Drukuj",
+        "print_sys_dialog_btn": "Okno systemowe...",
+        "print_no_printers": "Nie znaleziono drukarek. Podłącz drukarkę lub użyj druku do PDF.",
+        "print_success": "Wysłano stron do drukarki: {pages}.",
+        "print_failed": "Błąd drukowania: {error}",
+        "proc_tip_compress": (
+            "Zmniejsza rozmiar pliku PDF za pomocą suwaka jakości, szacowania "
+            "rozmiaru na żywo lub automatycznego limitu maksymalnego rozmiaru."
+        ),
+        "proc_tip_convert": (
+            "Eksportuje strony PDF do obrazów PNG/JPG/TIFF/WebP lub łączy obrazy "
+            "(w tym wielostronicowe pliki TIFF) w nowy dokument PDF."
+        ),
+        "proc_tip_pages": (
+            "Wyodrębnia wybrane strony, usuwa zbędne lub automatycznie wykrywa "
+            "i usuwa puste zeskanowane strony."
+        ),
+        "proc_tip_split_merge": (
+            "Dzieli PDF na pojedyncze strony, paczki lub zakresy albo łączy "
+            "wiele plików PDF w jeden dokument."
+        ),
+        "proc_tip_rotate": (
+            "Trwale obraca wszystkie lub zaznaczone strony o 90°, 180° lub 270° "
+            "do nowej kopii PDF (bez nadpisywania oryginału)."
+        ),
+        "proc_tip_reorder": (
+            "Zmienia kolejność stron według podanej listy (np. 3,1,2) "
+            "bez modyfikacji pliku źródłowego."
+        ),
+        "proc_tip_flatten": (
+            "Trwale wtapia komentarze, formularze, pieczątki i warstwy w statyczną "
+            "treść wektorową lub rastrową strony."
+        ),
+        "proc_tip_watermark": (
+            "Dodaje półprzezroczyste znaki wodne (tekst lub obraz) oraz numerację "
+            "stron w nagłówku lub stopce."
+        ),
+        "proc_tip_open": "Otwórz osobny plik PDF do przetwarzania wsadowego.",
+        "proc_tip_new_blank": "Utwórz nowy pusty plik PDF i załaduj go do przetwarzania.",
+        "proc_tip_use_open": "Załaduj do narzędzia dokument aktualnie otwarty w edytorze.",
+        "proc_tip_back": "Wróć do interaktywnego edytora PDF.",
+        "viewer_delete_short": "Usuń",
         "bs_back": "← Wróć",
         "bs_open": "Otwórz",
         "bs_save_copy": "Zapisz kopię",
@@ -1009,10 +1143,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "bs_pref_grid": "Siatka przyciągania:",
         "grid_mode_object": "Siatka obróconego obiektu",
         "grid_mode_global": "Globalna siatka strony",
-        "bs_exp_native_enable": "Włącz eksperymentalną edycję natywnego PDF (Beta)",
+        "bs_exp_native_enable": "Włącz wykrywanie i kopiowanie obiektów PDF (Beta)",
         "bs_exp_native_note": (
-            "Wykrywa istniejący tekst, adnotacje, obrazy i wektory na aktywnej stronie. "
-            "W złożonych PDF-ach układ może się nieznacznie przesunąć."
+            "Wykrywa istniejący tekst, adnotacje, obrazy i wektory na aktywnej stronie, "
+            "aby łatwo kopiować je do schowka lub jako edytowalne elementy."
         ),
         "proc_back_to_editor": "← Edytor",
         "proc_open_file_btn": "Otwórz PDF...",

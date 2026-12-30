@@ -32,6 +32,8 @@ _ICON_CATEGORY: dict[str, str] = {
     "recent": "file",
     "save": "view",
     "save_as": "view",
+    "print": "view",
+    "trash": "danger",
     "new_doc": "file",
     "folder": "file",
     "file_menu": "danger",
@@ -322,10 +324,25 @@ _ICON_PATHS: dict[str, str] = {
         '<path d="M5 3l14 9-6 2-2 6L5 3z" fill="{tint}" stroke="{accent}" stroke-width="1.9"/>'
     ),
     "pan": (
-        '<path d="M18 11V6a2 2 0 0 0-4 0v4M14 10V4a2 2 0 0 0-4 0v6M10 10.5V6a2 2 0 0 0-4 0v8'
-        'c0 4.4 3.1 8 7.5 8 3.9 0 6.5-2.6 6.5-7v-4a2 2 0 0 0-2-2z" '
-        'fill="{tint}" stroke="{ink}"/>'
-        '<path d="M6 12l-1.5-1.5a2 2 0 0 0-2.8 2.8L6 18" stroke="{accent}"/>'
+        '<path d="M8.5 11.5V5.5a1.25 1.25 0 0 1 2.5 0v5.5'
+        'M11 11V3.8a1.25 1.25 0 0 1 2.5 0V11'
+        'M13.5 11V4.8a1.25 1.25 0 0 1 2.5 0V11.5'
+        'M16 11.5V7.2a1.25 1.25 0 0 1 2.5 0v7.3'
+        'c0 3.6-2.5 6.5-6.2 6.5-2.6 0-4.4-1.2-5.8-3.4l-2.3-3.6'
+        'a1.35 1.35 0 0 1 2.15-1.6l2.15 2.4V11.5z" '
+        'fill="{tint}" stroke="{ink}" stroke-width="1.6"/>'
+    ),
+    "print": (
+        '<path d="M7 9V3h10v6" fill="{tint}"/>'
+        '<rect x="3" y="9" width="18" height="8" rx="2" fill="{tint}" stroke="{accent}"/>'
+        '<rect x="7" y="14" width="10" height="7" rx="1" fill="#FFFFFF" stroke="{ink}"/>'
+        '<circle cx="17.5" cy="12" r="0.9" fill="{accent}" stroke="{accent}"/>'
+    ),
+    "trash": (
+        '<path d="M3 6h18" stroke="{accent}" stroke-width="1.9"/>'
+        '<path d="M8 6V4h8v2"/>'
+        '<path d="M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14" fill="{tint}"/>'
+        '<path d="M10 11v6M14 11v6" stroke="{accent}"/>'
     ),
     "calibrate": (
         '<rect x="2" y="7" width="20" height="10" rx="1.5" fill="{tint}" stroke="{accent}"/>'
