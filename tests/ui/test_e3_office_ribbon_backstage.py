@@ -46,9 +46,9 @@ def test_file_backstage_ribbon_view_and_processing_entrypoints(
     try:
         assert win._ribbon.count() == 4
         assert win._ribbon.tabText(0) == tr("ribbon_home", "pl")
-        assert win._ribbon.tabText(1) == tr("ribbon_view", "pl")
-        assert win._ribbon.tabText(2) == tr("ribbon_comment", "pl")
-        assert win._ribbon.tabText(3) == tr("ribbon_measure", "pl")
+        assert win._ribbon.tabText(1) == tr("ribbon_comment", "pl")
+        assert win._ribbon.tabText(2) == tr("ribbon_measure", "pl")
+        assert win._ribbon.tabText(3) == tr("ribbon_view", "pl")
         assert win._file_btn.objectName() == "fileTabButton"
         assert win.minimumSizeHint().height() <= 600
 
@@ -169,9 +169,9 @@ def test_compress_slider_live_estimate_and_experimental_native_toggle(
         tab.set_experimental_native_enabled(False)
         assert len(tab._canvas._native_items) == 0
 
-        # ToolButtonTextUnderIcon used on large Główne buttons
+        # Compact 3-row ToolButtonTextBesideIcon used in Narzędzia across all tabs
         assert (
-            tab._pan_btn.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
+            tab._pan_btn.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextBesideIcon
         )
     finally:
         win._proc_preview_pane.close_document()

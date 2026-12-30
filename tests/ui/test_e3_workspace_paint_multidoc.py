@@ -48,10 +48,10 @@ def test_fast_tooltip_250ms_and_header_removed_with_ribbon_corner(qapp: QApplica
         assert not hasattr(win, "_header_subtitle")
         assert win._ribbon.cornerWidget(Qt.Corner.TopRightCorner) is not None
         assert win.minimumSizeHint().height() <= 600
-        # Large labeled tool buttons in Główne Ribbon group (PDF-XChange style)
+        # Compact 3-row labeled tool buttons in unified Narzędzia group
         assert (
             win._viewer_tab._mode_buttons[ViewerMode.SELECT].toolButtonStyle()
-            == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
+            == Qt.ToolButtonStyle.ToolButtonTextBesideIcon
         )
         assert win._viewer_tab._mode_buttons[ViewerMode.SELECT].toolTip() != ""
         # Processing preview pane hidden while viewing
