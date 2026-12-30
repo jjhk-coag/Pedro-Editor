@@ -26,6 +26,8 @@ from pedro_editor.core.measure import (
     apply_measurements,
 )
 from pedro_editor.core.models import MetricValue, OperationResult, OperationStatus
+from pedro_editor.core.native_objects import NativeObjectEdit, apply_native_object_edits
+from pedro_editor.core.pages import create_blank_pdf
 from pedro_editor.core.redaction import RedactionBox, RedactionConfig, apply_redactions
 from pedro_editor.core.stamps import StampSpec, apply_stamps
 
@@ -142,6 +144,16 @@ class SessionRedaction:
 
 
 @dataclass(frozen=True)
+class FlattenedOverlay:
+    """Single overlay baked into the PDF content stream on save (non-interactive on canvas)."""
+
+    uid: int
+    page_uid: int
+    kind: str  # "measurement" | "stamp" | "annotation"
+    spec: MeasurementSpec | StampSpec | AnnotationSpec
+
+
+@dataclass(frozen=True)
 class SessionSnapshot:
     """Immutable copy of mutable session state used by ``QUndoStack``."""
 
@@ -158,6 +170,8 @@ class SessionSnapshot:
     next_group_id: int
     is_dirty: bool
     paint_layers: tuple[tuple[int, bytes], ...] = ()
+    flattened_overlays: tuple[FlattenedOverlay, ...] = ()
+    native_edits: tuple[tuple[str, NativeObjectEdit], ...] = ()
 
 
 class DocumentSession:
@@ -174,6 +188,9 @@ class DocumentSession:
         self._redactions: dict[int, SessionRedaction] = {}
         self._bookmarks: list[BookmarkEntry] = []
         self._paint_layers: dict[int, bytes] = {}
+        self._flattened_overlays: list[FlattenedOverlay] = []
+        self._native_edits: dict[str, NativeObjectEdit] = {}
+        self._is_untitled_blank: bool = False
         self._next_uid: int = 1
         self._next_z_order: int = 1
         self._next_group_id: int = 1
@@ -241,6 +258,11 @@ class DocumentSession:
     def unit(self) -> MeasureUnit:
         """Active display unit for measurements."""
         return self._unit
+
+    @property
+    def is_untitled_blank(self) -> bool:
+        """Whether this session started from a newly created temporary blank PDF."""
+        return self._is_untitled_blank
 
     @property
     def pages(self) -> tuple[PageEntry, ...]:
@@ -314,9 +336,41 @@ class DocumentSession:
         self._redactions.clear()
         self._bookmarks.clear()
         self._paint_layers.clear()
+        self._flattened_overlays.clear()
+        self._native_edits.clear()
+        self._is_untitled_blank = False
         self._is_dirty = False
         self._default_calibration = ScaleCalibration.from_ratio(1.0)
         self._revision += 1
+
+    def open_new_blank(
+        self,
+        *,
+        width_pt: float = 595.28,
+        height_pt: float = 841.89,
+        page_count: int = 1,
+        title: str = "New document",
+    ) -> Path:
+        """Create a temporary blank PDF and open it in a fresh non-destructive session."""
+        self.close()
+        self._temp_dir = tempfile.TemporaryDirectory(prefix="pedro_blank_")
+        blank_path = Path(self._temp_dir.name) / f"{title.replace(' ', '_')}_{uuid4().hex[:6]}.pdf"
+        create_blank_pdf(
+            blank_path,
+            width_pt=width_pt,
+            height_pt=height_pt,
+            page_count=page_count,
+            allow_overwrite=True,
+        )
+        # Keep the temp dir across open() by preserving reference manually.
+        saved_temp = self._temp_dir
+        self._temp_dir = None
+        self.open(blank_path)
+        self._temp_dir = saved_temp
+        self._is_untitled_blank = True
+        self._is_dirty = False
+        self._revision += 1
+        return blank_path
 
     def store_clipboard_image(self, png_bytes: bytes) -> Path:
         """Persist pasted clipboard image bytes in a session-scoped temporary directory."""
@@ -370,6 +424,8 @@ class DocumentSession:
             next_group_id=self._next_group_id,
             is_dirty=self._is_dirty,
             paint_layers=tuple(self._paint_layers.items()),
+            flattened_overlays=tuple(self._flattened_overlays),
+            native_edits=tuple(self._native_edits.items()),
         )
 
     def restore_snapshot(self, snapshot: SessionSnapshot) -> None:
@@ -381,6 +437,8 @@ class DocumentSession:
         self._redactions = {r.uid: replace(r) for r in snapshot.redactions}
         self._bookmarks = list(snapshot.bookmarks)
         self._paint_layers = {int(uid): bytes(data) for uid, data in snapshot.paint_layers}
+        self._flattened_overlays = list(snapshot.flattened_overlays)
+        self._native_edits = dict(snapshot.native_edits)
         self._default_calibration = snapshot.default_calibration
         self._unit = snapshot.unit
         self._next_uid = snapshot.next_uid
@@ -457,6 +515,13 @@ class DocumentSession:
             uid: item for uid, item in self._redactions.items() if item.page_uid != removed.uid
         }
         self._paint_layers.pop(removed.uid, None)
+        self._flattened_overlays = [
+            item for item in self._flattened_overlays if item.page_uid != removed.uid
+        ]
+        prefix = f"{removed.uid}:"
+        self._native_edits = {
+            k: v for k, v in self._native_edits.items() if not k.startswith(prefix)
+        }
         self._bump(dirty=True)
         return min(display_index, len(self._pages) - 1)
 
@@ -667,6 +732,8 @@ class DocumentSession:
             and not self._annotations
             and not self._redactions
             and not self._paint_layers
+            and not self._flattened_overlays
+            and not self._native_edits
         ):
             return
         self._measurements.clear()
@@ -674,7 +741,72 @@ class DocumentSession:
         self._annotations.clear()
         self._redactions.clear()
         self._paint_layers.clear()
+        self._flattened_overlays.clear()
+        self._native_edits.clear()
         self._bump(dirty=True)
+
+    # ------------------------------------------------------------------
+    # Single-element flattening & experimental native PDF edits
+    # ------------------------------------------------------------------
+
+    def flatten_element(self, kind: str, uid: int) -> bool:
+        """Bake one editable overlay into the static flattened layer (Undo-safe)."""
+        entry: SessionMeasurement | SessionStamp | SessionAnnotation | None = None
+        if kind == "measurement":
+            entry = self._measurements.pop(uid, None)
+        elif kind == "stamp":
+            entry = self._stamps.pop(uid, None)
+        elif kind == "annotation":
+            entry = self._annotations.pop(uid, None)
+        if entry is None:
+            return False
+        self._flattened_overlays.append(
+            FlattenedOverlay(uid=entry.uid, page_uid=entry.page_uid, kind=kind, spec=entry.spec)
+        )
+        self._bump(dirty=True)
+        return True
+
+    def flattened_overlays_for_page(self, page_uid: int) -> list[FlattenedOverlay]:
+        """Return all single-flattened overlays bound to ``page_uid``."""
+        return [item for item in self._flattened_overlays if item.page_uid == page_uid]
+
+    def all_flattened_overlays(self) -> list[FlattenedOverlay]:
+        """Return all single-flattened overlays in the session."""
+        return list(self._flattened_overlays)
+
+    def set_native_edit(self, page_uid: int, edit: NativeObjectEdit) -> None:
+        """Record or update an experimental edit for a native PDF object."""
+        self._native_edits[f"{page_uid}:{edit.obj_id}"] = edit
+        self._bump(dirty=True)
+
+    def remove_native_edit(self, page_uid: int, obj_id: str) -> bool:
+        """Remove a queued native edit so the original PDF object is restored."""
+        key = f"{page_uid}:{obj_id}"
+        if key not in self._native_edits:
+            return False
+        del self._native_edits[key]
+        self._bump(dirty=True)
+        return True
+
+    def native_edits_for_page(self, page_uid: int) -> dict[str, NativeObjectEdit]:
+        """Return queued native edits keyed by ``obj_id`` for ``page_uid``."""
+        prefix = f"{page_uid}:"
+        return {
+            edit.obj_id: edit
+            for key, edit in self._native_edits.items()
+            if key.startswith(prefix)
+        }
+
+    def all_native_edits(self) -> list[tuple[int, NativeObjectEdit]]:
+        """Return all queued ``(page_uid, NativeObjectEdit)`` pairs."""
+        result: list[tuple[int, NativeObjectEdit]] = []
+        for key, edit in self._native_edits.items():
+            page_uid_str, _, _obj = key.partition(":")
+            try:
+                result.append((int(page_uid_str), edit))
+            except ValueError:
+                continue
+        return result
 
     # ------------------------------------------------------------------
     # Unified overlay metadata: Grouping, Locking, Z-Order
@@ -930,6 +1062,59 @@ class DocumentSession:
                     mapped_redactions.append(replace(r.spec, page_number=disp_idx + 1))
 
             current_tmp = base_tmp
+
+            # Apply experimental edits to pre-existing native PDF objects first.
+            mapped_native_edits: list[NativeObjectEdit] = []
+            for page_uid, edit in self.all_native_edits():
+                disp_idx = self.display_index_for_uid(page_uid)
+                if disp_idx is not None:
+                    mapped_native_edits.append(replace(edit, page_number=disp_idx + 1))
+            if mapped_native_edits:
+                native_tmp = _make_temp_pdf("native")
+                apply_native_object_edits(
+                    current_tmp,
+                    native_tmp,
+                    mapped_native_edits,
+                    allow_overwrite=True,
+                )
+                current_tmp = native_tmp
+
+            # Apply & selectively flatten single-element flattened overlays before editable ones.
+            flat_meas: list[MeasurementSpec] = []
+            flat_annots: list[AnnotationSpec] = []
+            flat_stamps: list[StampSpec] = []
+            for fo in self._flattened_overlays:
+                disp_idx = self.display_index_for_uid(fo.page_uid)
+                if disp_idx is None:
+                    continue
+                if fo.kind == "measurement" and isinstance(fo.spec, MeasurementSpec):
+                    flat_meas.append(replace(fo.spec, page_number=disp_idx + 1))
+                elif fo.kind == "annotation" and isinstance(fo.spec, AnnotationSpec):
+                    flat_annots.append(replace(fo.spec, page_number=disp_idx + 1))
+                elif fo.kind == "stamp" and isinstance(fo.spec, StampSpec):
+                    new_placement = replace(fo.spec.placement, page_number=disp_idx + 1)
+                    flat_stamps.append(replace(fo.spec, placement=new_placement))
+            if flat_meas or flat_annots or flat_stamps:
+                if flat_meas:
+                    fm_tmp = _make_temp_pdf("fmeas")
+                    apply_measurements(current_tmp, fm_tmp, flat_meas, allow_overwrite=True)
+                    current_tmp = fm_tmp
+                if flat_annots:
+                    fa_tmp = _make_temp_pdf("fannot")
+                    apply_annotations(current_tmp, fa_tmp, flat_annots, allow_overwrite=True)
+                    current_tmp = fa_tmp
+                if flat_stamps:
+                    fs_tmp = _make_temp_pdf("fstamp")
+                    apply_stamps(current_tmp, fs_tmp, flat_stamps, allow_overwrite=True)
+                    current_tmp = fs_tmp
+                sf_tmp = _make_temp_pdf("sflat")
+                flatten_pdf(
+                    current_tmp,
+                    sf_tmp,
+                    FlattenConfig(mode=FlattenMode.VECTOR, allow_overwrite=True),
+                )
+                current_tmp = sf_tmp
+
             if mapped_measurements:
                 meas_tmp = _make_temp_pdf("meas")
                 apply_measurements(current_tmp, meas_tmp, mapped_measurements, allow_overwrite=True)
@@ -977,6 +1162,8 @@ class DocumentSession:
             "annotations_applied": len(mapped_annotations),
             "stamps_applied": len(mapped_stamps),
             "redactions_applied": len(mapped_redactions),
+            "single_items_flattened": len(flat_meas) + len(flat_annots) + len(flat_stamps),
+            "native_edits_applied": len(mapped_native_edits),
             "paint_layers_applied": paint_layers_applied,
             "flattened": flatten,
         }

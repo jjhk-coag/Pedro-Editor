@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QSize, Qt, QThreadPool, QUrl
+from PySide6.QtCore import QSettings, QSize, Qt, QThreadPool, QTimer, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
@@ -35,8 +35,10 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -62,6 +64,7 @@ from pedro_editor.core import (
     apply_watermark,
     compress_pdf,
     delete_pages,
+    estimate_compressed_size,
     extract_pages,
     flatten_pdf,
     images_to_pdf,
@@ -72,6 +75,7 @@ from pedro_editor.core import (
     rotate_pages,
     split_pdf,
 )
+from pedro_editor.ui.file_backstage import FileBackstageView
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.icons import get_icon
 from pedro_editor.ui.preferences import AppPreferences, ThemeMode
@@ -125,6 +129,11 @@ class MainWindow(QMainWindow):
         self._thread_pool = QThreadPool.globalInstance()
         self._active_worker: CoreTaskWorker | None = None
         self._last_output_dir: Path | None = None
+        self._proc_temp_snapshots: list[Path] = []
+        self._comp_est_timer = QTimer(self)
+        self._comp_est_timer.setSingleShot(True)
+        self._comp_est_timer.setInterval(120)
+        self._comp_est_timer.timeout.connect(self._update_compression_estimate)
 
         self._label_bindings: list[tuple[QLabel, str]] = []
         self._button_bindings: list[tuple[QPushButton, str]] = []
@@ -144,6 +153,8 @@ class MainWindow(QMainWindow):
         self._retranslate_ui()
         self._set_status_ready()
         QShortcut(QKeySequence("F1"), self, self.show_shortcuts_dialog)
+        QShortcut(QKeySequence("F11"), self, self.toggle_fullscreen)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._on_escape_backstage)
 
     # ------------------------------------------------------------------
     # i18n helpers
@@ -258,10 +269,21 @@ class MainWindow(QMainWindow):
                 self._tabs.setTabIcon(idx, get_icon(name, dark=dark, size=16))
         if hasattr(self, "_ribbon"):
             for r_idx, r_name in enumerate(
-                ("home", "comment_tab", "measure_tab", "processing_tab")
+                ("home", "view_tab", "comment_tab", "measure_tab")
             ):
                 if r_idx < self._ribbon.count():
                     self._ribbon.setTabIcon(r_idx, get_icon(r_name, dark=dark, size=16))
+        if hasattr(self, "_qat_open_btn"):
+            self._qat_open_btn.setIcon(get_icon("open", dark=dark, size=16))
+            self._qat_save_btn.setIcon(get_icon("save", dark=dark, size=16))
+            self._qat_undo_btn.setIcon(get_icon("undo", dark=dark, size=16))
+            self._qat_redo_btn.setIcon(get_icon("redo", dark=dark, size=16))
+        if hasattr(self, "_proc_back_btn"):
+            self._proc_back_btn.setIcon(get_icon("back_arrow", dark=dark, size=16))
+            self._proc_open_btn.setIcon(get_icon("open", dark=dark, size=16))
+            self._proc_new_btn.setIcon(get_icon("new_doc", dark=dark, size=16))
+        if hasattr(self, "_backstage"):
+            self._backstage.apply_theme(dark)
         if hasattr(self, "_proc_tool_buttons"):
             proc_icons = (
                 "compress",
@@ -330,15 +352,110 @@ class MainWindow(QMainWindow):
             self._proc_tool_buttons[tab_idx].setChecked(True)
         if hasattr(self, "_ribbon"):
             self._ribbon.blockSignals(True)
-            self._ribbon.setCurrentIndex(3)
+            self._ribbon.setCurrentIndex(0)
             self._ribbon.blockSignals(False)
+        self._main_stack.setCurrentIndex(0)
         self._tabs.setCurrentIndex(tab_idx)
 
-    def _on_ribbon_tab_changed(self, ribbon_index: int) -> None:
-        if ribbon_index in (0, 1, 2):
+    def _on_ribbon_tab_changed(self, _ribbon_index: int) -> None:
+        if self._tabs.currentIndex() != 0:
             self._tabs.setCurrentIndex(0)
-        elif ribbon_index == 3:
-            self._select_processing_tool(self._active_proc_index)
+
+    def toggle_fullscreen(self) -> None:
+        """Toggle main window fullscreen display mode (F11)."""
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def _on_escape_backstage(self) -> None:
+        if hasattr(self, "_main_stack") and self._main_stack.currentIndex() == 1:
+            self.close_backstage()
+
+    def open_backstage(self, section: int = 0) -> None:
+        """Show the PDF-XChange 'File' Backstage view synced with current session state."""
+        recents = [Path(p) for p in self._prefs.get_recent_files()]
+        self._backstage.set_recent_files(recents)
+        self._backstage.set_document_available(self._viewer_tab.document_path is not None)
+        self._backstage.set_document_properties(self._viewer_tab.document_properties_dict())
+        self._backstage.sync_preferences(
+            theme_mode=self._theme_mode,
+            lang=self._lang,
+            grid_mode=self._viewer_tab.grid_mode.value,
+            experimental_native=self._viewer_tab._experimental_native_enabled,
+        )
+        self._backstage.show_section(section)
+        self._main_stack.setCurrentIndex(1)
+
+    def close_backstage(self) -> None:
+        """Return from the 'File' Backstage view to the active editor/processing workspace."""
+        self._main_stack.setCurrentIndex(0)
+
+    def open_processing_for_current_doc(self, tool_idx: int = 1) -> None:
+        """Open PDF Processing Studio pre-loaded with the currently open viewer document."""
+        self.close_backstage()
+        prepared = self._viewer_tab.prepare_processing_source()
+        if prepared is None:
+            self.open_processing_standalone(tool_idx)
+            return
+        src_path, temp_snap = prepared
+        if temp_snap is not None:
+            self._proc_temp_snapshots.append(temp_snap)
+        self._proc_preview_pane.load_pdf(src_path)
+        self._select_processing_tool(tool_idx)
+        key_map = {
+            1: "compress",
+            2: "convert",
+            3: "pages",
+            4: "split",
+            5: "rotate",
+            6: "reorder",
+            7: "flatten",
+            8: "watermark",
+        }
+        self.send_pdf_to_tool(key_map.get(tool_idx, "compress"), src_path)
+
+    def open_processing_standalone(self, tool_idx: int = 1) -> None:
+        """Open PDF Processing Studio in standalone mode (clear active preview & inputs)."""
+        self.close_backstage()
+        self._proc_preview_pane.clear()
+        for edit in (
+            self._comp_in,
+            self._comp_out,
+            self._p2i_in,
+            self._pages_in,
+            self._pages_out,
+            self._split_in,
+            self._rot_in,
+            self._rot_out,
+            self._reord_in,
+            self._reord_out,
+            self._flat_in,
+            self._flat_out,
+            self._wm_in,
+            self._wm_out,
+            self._num_in,
+        ):
+            edit.clear()
+        self._active_proc_index = max(1, min(8, int(tool_idx)))
+        if self._active_proc_index in self._proc_tool_buttons:
+            self._proc_tool_buttons[self._active_proc_index].setChecked(True)
+        self._tabs.setCurrentIndex(self._active_proc_index)
+
+    def _on_proc_open_file_clicked(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, self._t("dialog_open_pdf"), "", self._t("filter_pdf")
+        )
+        if not path:
+            return
+        pdf_path = Path(path)
+        self._proc_preview_pane.load_pdf(pdf_path)
+        self._on_proc_pdf_dropped(pdf_path)
+
+    def _on_proc_new_blank_clicked(self) -> None:
+        blank_path = self._viewer_tab.new_blank_document()
+        self._proc_preview_pane.load_pdf(blank_path)
+        self._on_proc_pdf_dropped(blank_path)
 
     def _select_processing_tool(self, tab_idx: int) -> None:
         self._active_proc_index = max(1, min(8, int(tab_idx)))
@@ -430,9 +547,24 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "_ribbon"):
             self._ribbon.setTabText(0, self._t("ribbon_home"))
-            self._ribbon.setTabText(1, self._t("ribbon_comment"))
-            self._ribbon.setTabText(2, self._t("ribbon_measure"))
-            self._ribbon.setTabText(3, self._t("ribbon_processing"))
+            self._ribbon.setTabText(1, self._t("ribbon_view"))
+            self._ribbon.setTabText(2, self._t("ribbon_comment"))
+            self._ribbon.setTabText(3, self._t("ribbon_measure"))
+        if hasattr(self, "_file_btn"):
+            self._file_btn.setText(self._t("ribbon_file"))
+        if hasattr(self, "_qat_open_btn"):
+            self._qat_open_btn.setToolTip(f"{self._t('viewer_open_pdf')} (Ctrl+O)")
+            self._qat_save_btn.setToolTip(f"{self._t('viewer_save_copy')} (Ctrl+S)")
+            self._qat_undo_btn.setToolTip(f"{self._t('viewer_undo')} (Ctrl+Z)")
+            self._qat_redo_btn.setToolTip(f"{self._t('viewer_redo')} (Ctrl+Y)")
+        if hasattr(self, "_proc_back_btn"):
+            self._proc_back_btn.setText(self._t("proc_back_to_editor"))
+            self._proc_open_btn.setText(self._t("proc_open_file_btn"))
+            self._proc_new_btn.setText(self._t("proc_new_blank_btn"))
+        if hasattr(self, "_backstage"):
+            self._backstage.retranslate_ui(self._lang)
+        if hasattr(self, "_comp_estimate_lbl"):
+            self._update_compression_estimate()
         if hasattr(self, "_proc_tool_buttons"):
             for idx, key in enumerate(tab_keys[1:], start=1):
                 btn = self._proc_tool_buttons.get(idx)
@@ -524,15 +656,82 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(_wrap_in_scroll_area(self._build_watermark_tab()), "")
         self._tabs.tabBar().setVisible(False)
 
-        # Unified 4-tab PDF-XChange Ribbon (2-row icon-only layout, 0.25s tooltips)
+        # Unified Office / PDF-XChange Ribbon + Left File button + QAT
+        self._viewer_tab.fullscreen_requested.connect(self.toggle_fullscreen)
+        self._viewer_tab.shortcuts_requested.connect(self.show_shortcuts_dialog)
+
+        self._file_btn = QPushButton()
+        self._file_btn.setObjectName("fileTabButton")
+        self._file_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._file_btn.clicked.connect(lambda: self.open_backstage(0))
+
+        left_corner = QWidget()
+        left_c_l = QHBoxLayout(left_corner)
+        left_c_l.setContentsMargins(2, 0, 6, 0)
+        left_c_l.setSpacing(2)
+        left_c_l.addWidget(self._file_btn)
+        self._qat_open_btn = QToolButton()
+        self._qat_open_btn.setAutoRaise(True)
+        self._qat_open_btn.setIconSize(QSize(16, 16))
+        self._qat_open_btn.clicked.connect(self._viewer_tab._on_open_clicked)
+        self._qat_save_btn = QToolButton()
+        self._qat_save_btn.setAutoRaise(True)
+        self._qat_save_btn.setIconSize(QSize(16, 16))
+        self._qat_save_btn.clicked.connect(self._viewer_tab._on_save_clicked)
+        self._qat_undo_btn = QToolButton()
+        self._qat_undo_btn.setAutoRaise(True)
+        self._qat_undo_btn.setIconSize(QSize(16, 16))
+        self._qat_undo_btn.setEnabled(False)
+        self._qat_undo_btn.clicked.connect(lambda: self._viewer_tab.undo_stack.undo())
+        self._qat_redo_btn = QToolButton()
+        self._qat_redo_btn.setAutoRaise(True)
+        self._qat_redo_btn.setIconSize(QSize(16, 16))
+        self._qat_redo_btn.setEnabled(False)
+        self._qat_redo_btn.clicked.connect(lambda: self._viewer_tab.undo_stack.redo())
+        for qb in (
+            self._qat_open_btn,
+            self._qat_save_btn,
+            self._qat_undo_btn,
+            self._qat_redo_btn,
+        ):
+            left_c_l.addWidget(qb)
+        self._viewer_tab.undo_stack.canUndoChanged.connect(self._qat_undo_btn.setEnabled)
+        self._viewer_tab.undo_stack.canRedoChanged.connect(self._qat_redo_btn.setEnabled)
+
+        self._ribbon = QTabWidget()
+        self._ribbon.setMaximumHeight(118)
+        self._ribbon.setCornerWidget(left_corner, Qt.Corner.TopLeftCorner)
+        self._ribbon.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+        self._ribbon.addTab(self._viewer_tab.ribbon_home_widget, "")
+        self._ribbon.addTab(self._viewer_tab.ribbon_view_widget, "")
+        self._ribbon.addTab(self._viewer_tab.ribbon_comment_widget, "")
+        self._ribbon.addTab(self._viewer_tab.ribbon_measure_widget, "")
+        self._ribbon.currentChanged.connect(self._on_ribbon_tab_changed)
+
+        # Contextual Processing Studio header bar (hidden on Viewer, shown on Processing tabs)
         self._ribbon_processing = QWidget()
-        proc_outer = QVBoxLayout(self._ribbon_processing)
-        proc_outer.setContentsMargins(4, 2, 4, 2)
-        proc_outer.setSpacing(2)
-        proc_r1 = QHBoxLayout()
-        proc_r1.setSpacing(3)
-        proc_r2 = QHBoxLayout()
-        proc_r2.setSpacing(3)
+        self._ribbon_processing.setObjectName("processingHeaderBar")
+        proc_bar = QHBoxLayout(self._ribbon_processing)
+        proc_bar.setContentsMargins(6, 4, 6, 4)
+        proc_bar.setSpacing(4)
+        self._proc_back_btn = QToolButton()
+        self._proc_back_btn.setIconSize(QSize(16, 16))
+        self._proc_back_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._proc_back_btn.clicked.connect(lambda: self._tabs.setCurrentIndex(0))
+        proc_bar.addWidget(self._proc_back_btn)
+
+        self._proc_open_btn = QToolButton()
+        self._proc_open_btn.setIconSize(QSize(16, 16))
+        self._proc_open_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._proc_open_btn.clicked.connect(self._on_proc_open_file_clicked)
+        proc_bar.addWidget(self._proc_open_btn)
+
+        self._proc_new_btn = QToolButton()
+        self._proc_new_btn.setIconSize(QSize(16, 16))
+        self._proc_new_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._proc_new_btn.clicked.connect(self._on_proc_new_blank_clicked)
+        proc_bar.addWidget(self._proc_new_btn)
+
         self._proc_group = QButtonGroup(self)
         self._proc_group.setExclusive(True)
         self._proc_tool_buttons: dict[int, QToolButton] = {}
@@ -540,33 +739,22 @@ class MainWindow(QMainWindow):
         for tab_idx in range(1, 9):
             pbtn = QToolButton()
             pbtn.setCheckable(True)
-            pbtn.setIconSize(QSize(18, 18))
+            pbtn.setIconSize(QSize(16, 16))
             pbtn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
             self._proc_group.addButton(pbtn, tab_idx)
             self._proc_tool_buttons[tab_idx] = pbtn
-            (proc_r1 if tab_idx <= 4 else proc_r2).addWidget(pbtn)
+            proc_bar.addWidget(pbtn)
             pbtn.clicked.connect(
                 lambda _checked=False, idx=tab_idx: self._select_processing_tool(idx)
             )
         self._proc_tool_buttons[1].setChecked(True)
-        proc_r1.addStretch(1)
         self._use_open_pdf_btn = QToolButton()
-        self._use_open_pdf_btn.setIconSize(QSize(18, 18))
+        self._use_open_pdf_btn.setIconSize(QSize(16, 16))
         self._use_open_pdf_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._use_open_pdf_btn.clicked.connect(self._prefill_active_tool_with_open_pdf)
-        proc_r2.addWidget(self._use_open_pdf_btn)
-        proc_r2.addStretch(1)
-        proc_outer.addLayout(proc_r1)
-        proc_outer.addLayout(proc_r2)
-
-        self._ribbon = QTabWidget()
-        self._ribbon.setMaximumHeight(98)
-        self._ribbon.setCornerWidget(corner, Qt.Corner.TopRightCorner)
-        self._ribbon.addTab(self._viewer_tab.ribbon_home_widget, "")
-        self._ribbon.addTab(self._viewer_tab.ribbon_comment_widget, "")
-        self._ribbon.addTab(self._viewer_tab.ribbon_measure_widget, "")
-        self._ribbon.addTab(self._ribbon_processing, "")
-        self._ribbon.currentChanged.connect(self._on_ribbon_tab_changed)
+        proc_bar.addWidget(self._use_open_pdf_btn)
+        proc_bar.addStretch(1)
+        self._ribbon_processing.setVisible(False)
 
         # Shared single-window preview & page-selection pane for PDF Processing tools
         self._proc_preview_pane = PdfProcessingPreviewPane(self._lang)
@@ -580,14 +768,44 @@ class MainWindow(QMainWindow):
         self._body_splitter.setStretchFactor(0, 1)
         self._body_splitter.setStretchFactor(1, 1)
         self._body_splitter.setSizes([560, 680])
-        self._tabs.currentChanged.connect(
-            lambda idx: self._proc_preview_pane.setVisible(idx >= 1)
-        )
+        self._tabs.currentChanged.connect(self._on_main_tab_changed)
 
         self._wire_processing_input_previews()
 
-        root_layout.addWidget(self._ribbon)
-        root_layout.addWidget(self._body_splitter, stretch=1)
+        # Stacked main area: Page 0 = Workspace, Page 1 = 'File' Backstage
+        self._workspace_page = QWidget()
+        ws_l = QVBoxLayout(self._workspace_page)
+        ws_l.setContentsMargins(0, 0, 0, 0)
+        ws_l.setSpacing(2)
+        ws_l.addWidget(self._ribbon)
+        ws_l.addWidget(self._ribbon_processing)
+        ws_l.addWidget(self._body_splitter, stretch=1)
+
+        self._backstage = FileBackstageView(self._lang)
+        self._backstage.close_backstage_requested.connect(self.close_backstage)
+        self._backstage.open_file_requested.connect(self._on_backstage_open_file)
+        self._backstage.open_recent_requested.connect(self._on_backstage_open_recent)
+        self._backstage.save_copy_requested.connect(self._on_backstage_save_copy)
+        self._backstage.save_as_requested.connect(self._on_backstage_save_copy)
+        self._backstage.process_current_requested.connect(
+            lambda: self.open_processing_for_current_doc(self._active_proc_index)
+        )
+        self._backstage.process_standalone_requested.connect(self.open_processing_standalone)
+        self._backstage.new_blank_doc_requested.connect(self._on_backstage_new_blank)
+        self._backstage.close_current_tab_requested.connect(self._on_backstage_close_current)
+        self._backstage.close_all_tabs_requested.connect(self._on_backstage_close_all)
+        self._backstage.theme_changed.connect(self.set_theme_mode)
+        self._backstage.language_changed.connect(self.set_language)
+        self._backstage.grid_mode_changed.connect(self._on_backstage_grid_changed)
+        self._backstage.experimental_native_toggled.connect(
+            self._viewer_tab.set_experimental_native_enabled
+        )
+        self._backstage.shortcuts_requested.connect(self.show_shortcuts_dialog)
+
+        self._main_stack = QStackedWidget()
+        self._main_stack.addWidget(self._workspace_page)
+        self._main_stack.addWidget(self._backstage)
+        root_layout.addWidget(self._main_stack, stretch=1)
 
         # Compact collapsible bottom status bar
         status_container = QWidget()
@@ -712,7 +930,53 @@ class MainWindow(QMainWindow):
                 ("compress_preset_scan_grayscale", CompressionPreset.SCAN_GRAYSCALE),
             ],
         )
+        self._comp_preset.currentIndexChanged.connect(self._on_comp_preset_changed)
         form.addRow(self._make_label("compress_preset"), self._comp_preset)
+
+        # Intuitive Quality % slider (1..100%)
+        qslider_row = QWidget()
+        qslider_l = QHBoxLayout(qslider_row)
+        qslider_l.setContentsMargins(0, 0, 0, 0)
+        self._comp_quality_slider = QSlider(Qt.Orientation.Horizontal)
+        self._comp_quality_slider.setRange(1, 100)
+        self._comp_quality_slider.setValue(65)
+        self._comp_quality_pct_lbl = QLabel("65%")
+        self._comp_quality_pct_lbl.setMinimumWidth(40)
+        self._comp_quality_slider.valueChanged.connect(self._on_comp_slider_changed)
+        qslider_l.addWidget(self._comp_quality_slider, stretch=1)
+        qslider_l.addWidget(self._comp_quality_pct_lbl)
+        form.addRow(self._make_label("compress_quality_pct"), qslider_row)
+
+        # Target maximum output size (auto binary-search quality)
+        max_row = QWidget()
+        max_l = QHBoxLayout(max_row)
+        max_l.setContentsMargins(0, 0, 0, 0)
+        self._comp_use_max_size = self._make_checkbox("compress_max_size_enable")
+        self._comp_max_size_spin = QDoubleSpinBox()
+        self._comp_max_size_spin.setRange(1.0, 2000.0)
+        self._comp_max_size_spin.setDecimals(1)
+        self._comp_max_size_spin.setValue(500.0)
+        self._comp_max_size_spin.setEnabled(False)
+        self._comp_max_size_unit = QComboBox()
+        self._comp_max_size_unit.addItem("KB", 1024)
+        self._comp_max_size_unit.addItem("MB", 1024 * 1024)
+        self._comp_max_size_unit.setEnabled(False)
+        self._comp_use_max_size.toggled.connect(self._comp_max_size_spin.setEnabled)
+        self._comp_use_max_size.toggled.connect(self._comp_max_size_unit.setEnabled)
+        self._comp_use_max_size.toggled.connect(lambda _c: self._schedule_comp_estimate())
+        max_l.addWidget(self._comp_use_max_size)
+        max_l.addWidget(self._comp_max_size_spin)
+        max_l.addWidget(self._comp_max_size_unit)
+        max_l.addStretch(1)
+        form.addRow(self._make_label("compress_max_size_label"), max_row)
+
+        # Live estimated compressed size card
+        self._comp_estimate_lbl = QLabel()
+        self._comp_estimate_lbl.setProperty("muted", True)
+        self._comp_estimate_lbl.setWordWrap(True)
+        form.addRow(self._make_label("compress_estimate_prefix"), self._comp_estimate_lbl)
+
+        self._comp_in.textChanged.connect(lambda _t: self._schedule_comp_estimate())
 
         dpi_row = QWidget()
         dpi_layout = QHBoxLayout(dpi_row)
@@ -743,7 +1007,9 @@ class MainWindow(QMainWindow):
         form.addRow(self._make_label("jpeg_quality"), qual_row)
 
         self._comp_grayscale = self._make_checkbox("compress_grayscale")
+        self._comp_grayscale.toggled.connect(lambda _c: self._schedule_comp_estimate())
         self._comp_strip_meta = self._make_checkbox("compress_strip_metadata")
+        self._comp_strip_meta.toggled.connect(lambda _c: self._schedule_comp_estimate())
         self._comp_overwrite = self._make_checkbox("allow_overwrite")
         form.addRow("", self._comp_grayscale)
         form.addRow("", self._comp_strip_meta)
@@ -774,6 +1040,12 @@ class MainWindow(QMainWindow):
             return self._show_validation_error("err_missing_output_pdf")
 
         preset = self._comp_preset.currentData()
+        target_max_bytes: int | None = None
+        if self._comp_use_max_size.isChecked():
+            unit_mult = self._comp_max_size_unit.currentData()
+            mult = int(unit_mult) if isinstance(unit_mult, (int, float)) else 1024
+            target_max_bytes = max(1024, int(round(self._comp_max_size_spin.value() * mult)))
+
         config = CompressionConfig(
             preset=preset if isinstance(preset, CompressionPreset) else CompressionPreset.BALANCED,
             target_dpi=self._comp_dpi.value() if self._comp_override_dpi.isChecked() else None,
@@ -784,10 +1056,122 @@ class MainWindow(QMainWindow):
             strip_metadata=self._comp_strip_meta.isChecked(),
             allow_overwrite=self._comp_overwrite.isChecked(),
             password=self._comp_password.text() or None,
+            quality_percent=(
+                None
+                if (self._comp_override_dpi.isChecked() or self._comp_override_quality.isChecked())
+                else self._comp_quality_slider.value()
+            ),
+            target_max_bytes=target_max_bytes,
         )
         input_path = Path(in_text)
         output_path = Path(out_text)
         self._start_worker(lambda: compress_pdf(input_path, output_path, config))
+
+    def _on_main_tab_changed(self, idx: int) -> None:
+        is_proc = idx >= 1
+        self._proc_preview_pane.setVisible(is_proc)
+        self._ribbon_processing.setVisible(is_proc)
+
+    def _on_backstage_open_file(self) -> None:
+        self.close_backstage()
+        self._viewer_tab._on_open_clicked()
+
+    def _on_backstage_open_recent(self, path: Path) -> None:
+        self.close_backstage()
+        self._viewer_tab._open_recent_path(path)
+
+    def _on_backstage_save_copy(self) -> None:
+        self.close_backstage()
+        self._viewer_tab._on_save_clicked()
+
+    def _on_backstage_new_blank(self, width_pt: float, height_pt: float, pages: int) -> None:
+        self.close_backstage()
+        self._viewer_tab.new_blank_document(
+            width_pt=width_pt, height_pt=height_pt, page_count=pages
+        )
+        self._tabs.setCurrentIndex(0)
+
+    def _on_backstage_close_current(self) -> None:
+        self._viewer_tab.close_tab(self._viewer_tab._active_doc_idx)
+        self.open_backstage(0)
+
+    def _on_backstage_close_all(self) -> None:
+        self._viewer_tab.close_all_documents()
+        self.open_backstage(0)
+
+    def _on_backstage_grid_changed(self, mode_str: str) -> None:
+        self._viewer_tab.set_grid_mode(
+            GridSnapMode.GLOBAL if mode_str == "global" else GridSnapMode.OBJECT
+        )
+
+    def _on_comp_preset_changed(self, _idx: int) -> None:
+        preset = self._comp_preset.currentData()
+        preset_slider = {
+            CompressionPreset.LIGHT: 82,
+            CompressionPreset.BALANCED: 65,
+            CompressionPreset.STRONG: 40,
+            CompressionPreset.SCAN_GRAYSCALE: 55,
+        }
+        val = preset_slider.get(preset, 65) if isinstance(preset, CompressionPreset) else 65
+        self._comp_quality_slider.blockSignals(True)
+        self._comp_quality_slider.setValue(val)
+        self._comp_quality_pct_lbl.setText(f"{val}%")
+        self._comp_quality_slider.blockSignals(False)
+        self._schedule_comp_estimate()
+
+    def _on_comp_slider_changed(self, value: int) -> None:
+        self._comp_quality_pct_lbl.setText(f"{value}%")
+        self._schedule_comp_estimate()
+
+    def _schedule_comp_estimate(self) -> None:
+        if hasattr(self, "_comp_est_timer"):
+            self._comp_est_timer.start()
+
+    def _update_compression_estimate(self) -> None:
+        if not hasattr(self, "_comp_estimate_lbl"):
+            return
+        raw = self._comp_in.text().strip()
+        if not raw or not Path(raw).is_file():
+            self._comp_estimate_lbl.setText(self._t("compress_estimate_no_file"))
+            return
+        if self._comp_use_max_size.isChecked():
+            self._comp_estimate_lbl.setText(self._t("compress_target_hint"))
+            return
+        try:
+            preset = self._comp_preset.currentData()
+            cfg = CompressionConfig(
+                preset=(
+                    preset if isinstance(preset, CompressionPreset) else CompressionPreset.BALANCED
+                ),
+                target_dpi=self._comp_dpi.value() if self._comp_override_dpi.isChecked() else None,
+                jpeg_quality=(
+                    self._comp_quality.value() if self._comp_override_quality.isChecked() else None
+                ),
+                grayscale=True if self._comp_grayscale.isChecked() else None,
+                strip_metadata=self._comp_strip_meta.isChecked(),
+                password=self._comp_password.text() or None,
+                quality_percent=(
+                    None
+                    if (
+                        self._comp_override_dpi.isChecked()
+                        or self._comp_override_quality.isChecked()
+                    )
+                    else self._comp_quality_slider.value()
+                ),
+            )
+            est = estimate_compressed_size(Path(raw), cfg)
+            orig_s = _format_bytes(est.original_bytes)
+            est_s = _format_bytes(est.estimated_bytes)
+            note = (
+                f" — {self._t('compress_estimate_text_only')}"
+                if est.text_only_pdf
+                else f" ({est.effective_dpi} DPI, Q={est.effective_jpeg_quality})"
+            )
+            self._comp_estimate_lbl.setText(
+                f"{orig_s} → ~{est_s} (-{est.estimated_reduction_percent:.1f}%){note}"
+            )
+        except Exception:
+            self._comp_estimate_lbl.setText(self._t("compress_estimate_err"))
 
     # ------------------------------------------------------------------
     # Tab 2: Convert (PDF <-> Images)
@@ -1785,10 +2169,11 @@ class MainWindow(QMainWindow):
         pdf_path = extract_dropped_pdf(event.mimeData().urls())
         if pdf_path is not None:
             event.acceptProposedAction()
-            if self._ribbon.currentIndex() == 3 or self._tabs.currentIndex() >= 1:
+            if self._tabs.currentIndex() >= 1:
                 self._proc_preview_pane.load_pdf(pdf_path)
                 self._on_proc_pdf_dropped(pdf_path)
             else:
+                self.close_backstage()
                 self._tabs.setCurrentIndex(0)
                 try:
                     self._viewer_tab.open_document(pdf_path)
@@ -1803,6 +2188,10 @@ class MainWindow(QMainWindow):
         self._prefs.set_workspace_state(self._viewer_tab.save_workspace_state())
         self._proc_preview_pane.close_document()
         self._viewer_tab.close_all_documents()
+        for snap in self._proc_temp_snapshots:
+            if snap.exists():
+                snap.unlink(missing_ok=True)
+        self._proc_temp_snapshots.clear()
         super().closeEvent(event)
 
 

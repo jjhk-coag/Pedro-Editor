@@ -60,6 +60,11 @@ from pedro_editor.core.measure import (
     Point2D,
     ScaleCalibration,
 )
+from pedro_editor.core.native_objects import (
+    NativeObjectEdit,
+    NativeObjectKind,
+    NativePdfObject,
+)
 from pedro_editor.core.redaction import RedactionBox
 from pedro_editor.core.stamps import StampSpec
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
@@ -288,6 +293,9 @@ class PdfCanvasView(QGraphicsView):
     mode_shortcut_requested = Signal(object)
     paint_layer_changed = Signal(object)
     pdf_file_dropped = Signal(Path)
+    cursor_coords_changed = Signal(float, float)
+    native_object_selected = Signal(object)
+    native_object_changed = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -319,6 +327,9 @@ class PdfCanvasView(QGraphicsView):
         self._stamp_items: dict[int, TransformableStampItem] = {}
         self._annotation_items: dict[int, TransformableAnnotationItem] = {}
         self._redaction_items: dict[int, TransformableRedactionItem] = {}
+        self._flattened_items: list[QGraphicsItem] = []
+        self._native_items: dict[str, NativeObjectOverlayItem] = {}
+        self._native_objects_visible = False
         self._syncing_selection = False
 
         self._draft_points: list[Point2D] = []
@@ -1782,8 +1793,74 @@ class PdfCanvasView(QGraphicsView):
 
         super().mousePressEvent(event)
 
+    def set_flattened_overlays(self, overlays: Sequence[object]) -> None:
+        """Render single-element flattened overlays as locked, non-interactive visuals."""
+        for item in self._flattened_items:
+            self._scene.removeItem(item)
+        self._flattened_items.clear()
+
+        for entry in overlays:
+            kind = getattr(entry, "kind", "")
+            spec = getattr(entry, "spec", None)
+            uid = int(getattr(entry, "uid", 0))
+            if spec is None:
+                continue
+            item: QGraphicsItem | None = None
+            if kind == "measurement" and isinstance(spec, MeasurementSpec):
+                item = SelectableMeasurementItem(uid=uid, spec=spec)
+            elif kind == "stamp" and isinstance(spec, StampSpec):
+                item = TransformableStampItem(uid=uid, spec=spec)
+            elif kind == "annotation" and isinstance(spec, AnnotationSpec):
+                item = TransformableAnnotationItem(uid=uid, spec=spec)
+            if item is None:
+                continue
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, False)
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, False)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            item.setZValue(1.5)
+            item.setOpacity(0.96)
+            self._scene.addItem(item)
+            self._flattened_items.append(item)
+
+    def clear_native_objects(self) -> None:
+        """Remove all experimental native PDF object overlays from the scene."""
+        for item in self._native_items.values():
+            self._scene.removeItem(item)
+        self._native_items.clear()
+        self._native_objects_visible = False
+
+    def set_native_objects(
+        self,
+        objects: Sequence[NativePdfObject],
+        edits: dict[str, NativeObjectEdit] | None = None,
+    ) -> None:
+        """Display interactive dashed overlays for detected native PDF objects."""
+        self.clear_native_objects()
+        if not objects:
+            return
+        self._native_objects_visible = True
+        edit_map = edits or {}
+        for obj in objects:
+            edit = edit_map.get(obj.obj_id)
+            item = NativeObjectOverlayItem(
+                obj,
+                edit=edit,
+                on_selected=self._on_native_item_selected,
+                on_changed=self._on_native_item_changed,
+            )
+            self._scene.addItem(item)
+            self._native_items[obj.obj_id] = item
+
+    def _on_native_item_selected(self, obj: NativePdfObject) -> None:
+        self.native_object_selected.emit(obj)
+
+    def _on_native_item_changed(self, edit: NativeObjectEdit) -> None:
+        self.native_object_changed.emit(edit)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Update live drafting rubber-band geometry under the cursor (Ctrl snaps 30°)."""
+        cursor_scene_pt = self.mapToScene(event.position().toPoint())
+        self.cursor_coords_changed.emit(float(cursor_scene_pt.x()), float(cursor_scene_pt.y()))
         if self._middle_panning and self._middle_pan_last_pos is not None:
             delta = event.position() - self._middle_pan_last_pos
             self._middle_pan_last_pos = event.position()
@@ -2156,3 +2233,116 @@ class PdfCanvasView(QGraphicsView):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class NativeObjectOverlayItem(QGraphicsRectItem):
+    """Lightweight interactive overlay for an experimentally detected native PDF object."""
+
+    def __init__(
+        self,
+        obj: NativePdfObject,
+        *,
+        edit: NativeObjectEdit | None = None,
+        on_selected: object = None,
+        on_changed: object = None,
+    ) -> None:
+        r = edit.new_rect if edit is not None else obj.rect
+        super().__init__(QRectF(r[0], r[1], max(4.0, r[2] - r[0]), max(4.0, r[3] - r[1])))
+        self.native_obj = obj
+        self.native_edit = edit
+        self._on_selected = on_selected
+        self._on_changed = on_changed
+        self._drag_start_rect = self.rect()
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
+        self.setAcceptHoverEvents(True)
+        self.setZValue(3.0)
+        self._update_style()
+
+    def _update_style(self) -> None:
+        if self.native_obj.kind is NativeObjectKind.TEXT:
+            accent = QColor(8, 145, 178)  # teal
+        elif self.native_obj.kind is NativeObjectKind.ANNOTATION:
+            accent = QColor(217, 119, 6)  # amber
+        elif self.native_obj.kind is NativeObjectKind.IMAGE:
+            accent = QColor(124, 58, 237)  # violet
+        else:
+            accent = QColor(5, 150, 105)  # emerald
+
+        if self.native_edit is not None and self.native_edit.deleted:
+            accent = QColor(220, 38, 38)
+            self.setBrush(QBrush(QColor(220, 38, 38, 55)))
+        elif self.isSelected():
+            self.setBrush(QBrush(QColor(accent.red(), accent.green(), accent.blue(), 38)))
+        else:
+            self.setBrush(QBrush(QColor(accent.red(), accent.green(), accent.blue(), 16)))
+
+        pen = QPen(accent, 1.4 if self.isSelected() else 1.0, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        self.setPen(pen)
+
+    def paint(  # noqa: N802
+        self,
+        painter: QPainter,
+        option: QStyleOptionGraphicsItem,
+        widget: QWidget | None = None,
+    ) -> None:
+        self._update_style()
+        super().paint(painter, option, widget)
+        if self.native_edit is None:
+            return
+        r = self.rect()
+        if self.native_edit.deleted:
+            painter.setPen(QPen(QColor(220, 38, 38), 1.6))
+            painter.drawLine(r.topLeft(), r.bottomRight())
+            painter.drawLine(r.topRight(), r.bottomLeft())
+        elif (
+            self.native_obj.kind is NativeObjectKind.TEXT
+            and self.native_edit.new_text is not None
+        ):
+            painter.fillRect(r, QColor(255, 255, 255, 240))
+            rc, gc, bc = self.native_edit.color
+            painter.setPen(QColor.fromRgbF(rc, gc, bc))
+            font = QFont("Segoe UI", max(6, round(self.native_edit.font_size)))
+            painter.setFont(font)
+            painter.drawText(
+                r,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                self.native_edit.new_text,
+            )
+
+    def mousePressEvent(self, event: object) -> None:  # noqa: N802
+        self._drag_start_rect = self.sceneBoundingRect()
+        super().mousePressEvent(event)  # type: ignore[arg-type]
+        if callable(self._on_selected):
+            self._on_selected(self.native_obj)
+
+    def mouseReleaseEvent(self, event: object) -> None:  # noqa: N802
+        super().mouseReleaseEvent(event)  # type: ignore[arg-type]
+        end_r = self.sceneBoundingRect()
+        if (
+            abs(end_r.x() - self._drag_start_rect.x()) > 1.0
+            or abs(end_r.y() - self._drag_start_rect.y()) > 1.0
+        ) and callable(self._on_changed):
+            base = self.native_edit
+            edit = NativeObjectEdit(
+                obj_id=self.native_obj.obj_id,
+                page_number=self.native_obj.page_number,
+                kind=self.native_obj.kind,
+                original_rect=self.native_obj.rect,
+                new_rect=(
+                    float(end_r.left()),
+                    float(end_r.top()),
+                    float(end_r.right()),
+                    float(end_r.bottom()),
+                ),
+                new_text=base.new_text if base is not None else self.native_obj.text,
+                font_size=base.font_size if base is not None else self.native_obj.font_size,
+                color=base.color if base is not None else self.native_obj.color,
+                deleted=base.deleted if base is not None else False,
+                annot_xref=self.native_obj.annot_xref,
+                image_xref=self.native_obj.image_xref,
+            )
+            self.native_edit = edit
+            self._on_changed(edit)

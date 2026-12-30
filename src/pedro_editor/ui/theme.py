@@ -342,6 +342,102 @@ QHeaderView::section {{
     padding: 4px 6px;
     font-weight: 600;
 }}
+
+QPushButton#fileTabButton {{
+    background-color: #A63A3A;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 4px;
+    padding: 5px 14px;
+    font-weight: 700;
+}}
+
+QPushButton#fileTabButton:hover {{
+    background-color: #8F2D2D;
+}}
+
+QPushButton#fileTabButton:pressed, QPushButton#fileTabButton:checked {{
+    background-color: #7A2424;
+}}
+
+QWidget#backstageRail {{
+    background-color: #9E3535;
+}}
+
+QPushButton[backstageNav="true"] {{
+    background-color: transparent;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 4px;
+    padding: 8px 14px;
+    text-align: left;
+    font-weight: 500;
+}}
+
+QPushButton[backstageNav="true"]:hover {{
+    background-color: rgba(255, 255, 255, 0.14);
+}}
+
+QPushButton[backstageNav="true"]:checked {{
+    background-color: #7A2424;
+    font-weight: 700;
+}}
+
+QLabel[ribbonGroupTitle="true"] {{
+    color: {p["text_muted"]};
+    font-size: 7.5pt;
+    padding-top: 1px;
+}}
+
+QToolButton[ribbonLarge="true"] {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 3px 6px;
+    font-size: 8pt;
+}}
+
+QToolButton[ribbonLarge="true"]:hover {{
+    background-color: {p["selection_bg"]};
+    border-color: {p["border"]};
+}}
+
+QToolButton[ribbonLarge="true"]:checked {{
+    background-color: {p["accent_soft"]};
+    border-color: {p["accent"]};
+    color: {p["accent"]};
+    font-weight: 600;
+}}
+
+QToolButton[ribbonCompact="true"] {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 2px 5px;
+    font-size: 8pt;
+}}
+
+QToolButton[ribbonCompact="true"]:hover {{
+    background-color: {p["selection_bg"]};
+    border-color: {p["border"]};
+}}
+
+QToolButton[ribbonCompact="true"]:checked {{
+    background-color: {p["accent_soft"]};
+    border-color: {p["accent"]};
+    color: {p["accent"]};
+    font-weight: 600;
+}}
+
+QWidget#docStatusBar {{
+    background-color: {p["surface_alt"]};
+    border-top: 1px solid {p["border"]};
+}}
+
+QWidget#processingHeaderBar {{
+    background-color: {p["surface"]};
+    border-bottom: 1px solid {p["border"]};
+}}
 """
 
 
