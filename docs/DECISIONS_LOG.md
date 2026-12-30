@@ -65,3 +65,12 @@
     - interactive `TransformableStampItem` and `SelectableMeasurementItem` canvas objects with 8-way resize handles, a separate rotate handle (`Shift` snaps rotation in 30° steps and preserves aspect ratio during resize), and double-click editing,
     - PDF-XChange-style smooth cursor-anchored `Ctrl+Wheel` zoom, freely resizable/collapsible left Properties & Thumbnails panels, collapsible bottom status bar, `QScrollArea`-wrapped batch tabs for unrestricted vertical window resizing, and drag-and-drop PDF loading.
 - **Consequences:** Cleaner public GitHub repository and a solid, ergonomic editing foundation for Milestone 5 (annotations, clipboard paste, grouping, Undo/Redo, bookmarks, redaction).
+
+## ADR-008: Dedicated Stage 3 for Iterative UI/UX Refinement & Feature Optimization
+- **Date:** 2026-12-30
+- **Status:** Accepted
+- **Context:** Hands-on testing demonstrated that adapting the desktop UI ergonomics and optimizing individual features (zoom smoothness, brush fidelity, rich-text controls, panel docking, Undo latency, compression quality, and print/processing workflows) to production desktop expectations is the largest and most iterative part of building Pedro-Editor.
+- **Decision:** Expand the 3-stage roadmap into a **4-stage roadmap**:
+  - **Stage 3 (`v0.3.x`, commits `C001+`):** Dedicated *Iterative UI/UX Refinement & Feature Optimization* stage covering both the modern UI/Ribbon foundation (Task 14) and ongoing iterative UI customization and per-feature performance/ergonomics tuning (Task 15) until Tech Lead sign-off.
+  - **Stage 4 (`v1.0.x`, commits `D001+`):** *Security, Optional Offline OCR & Production Release* covering PDF encryption/passwords and optional offline Tesseract OCR (Task 16), followed by Windows 11 packaging (Nuitka + Inno Setup/MSIX), CI/CD, and portfolio `README.md` (Task 17).
+- **Consequences:** Gives iterative UI polish and feature optimization explicit roadmap ownership and prevents rushing installer packaging before daily-driver usability meets target standards.
