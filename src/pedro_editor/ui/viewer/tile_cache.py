@@ -101,6 +101,36 @@ class PdfTileCache:
             self._current_bytes -= evicted_size
             self._evictions += 1
 
+    def get_cached_tile(
+        self,
+        doc_key: str,
+        page_index: int,
+        zoom: float,
+        tile_col: int,
+        tile_row: int,
+    ) -> QImage | None:
+        """Return a cached tile WITHOUT triggering PDF rasterization (for smooth zoom)."""
+        if tile_col < 0 or tile_row < 0 or zoom <= 0.0:
+            return None
+        zoom_milli = max(1, round(zoom * 1000.0))
+        key: TileKey = (doc_key, page_index, zoom_milli, tile_col, tile_row)
+        cached = self._tiles.get(key)
+        if cached is not None:
+            self._tiles.move_to_end(key)
+            self._hits += 1
+            return cached[0]
+        return None
+
+    def get_overview_image(
+        self,
+        page: pymupdf.Page,
+        doc_key: str,
+        page_index: int,
+        max_dim: int = 1600,
+    ) -> QImage:
+        """Return a cached medium-resolution full-page overview for lag-free interactive zoom."""
+        return self.get_thumbnail(page, doc_key, page_index, max_dim=max_dim)
+
     def get_tile(
         self,
         page: pymupdf.Page,

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 import random
+from collections import OrderedDict
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 
 import pymupdf
-from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -81,6 +82,29 @@ from pedro_editor.ui.viewer.transform_handles import (
 MIN_ZOOM = 0.1
 MAX_ZOOM = 8.0
 ZOOM_STEP = 1.25
+TILE_ZOOM_TIERS: tuple[float, ...] = (
+    0.25,
+    0.35,
+    0.5,
+    0.7,
+    1.0,
+    1.4,
+    2.0,
+    2.8,
+    4.0,
+    5.6,
+    8.0,
+)
+_MAX_TILE_PIXMAPS = 96
+
+
+def select_tile_zoom_tier(zoom: float) -> float:
+    """Return the smallest geometric mipmap zoom tier ``>= zoom`` for crisp low-churn caching."""
+    clamped = max(MIN_ZOOM, min(MAX_ZOOM, float(zoom)))
+    for tier in TILE_ZOOM_TIERS:
+        if clamped <= tier * 1.02:
+            return tier
+    return TILE_ZOOM_TIERS[-1]
 
 
 class ViewerMode(StrEnum):
@@ -193,8 +217,35 @@ class TiledPageItem(QGraphicsItem):
         self._page_index = page_index
         self._cache = cache
         self._page_rect = pymupdf.Rect(page.rect)
+        overview_img = cache.get_overview_image(page, doc_key, page_index, max_dim=1600)
+        self._base_pixmap: QPixmap = QPixmap.fromImage(overview_img)
+        self._tile_pixmaps: OrderedDict[tuple[int, int, int], QPixmap] = OrderedDict()
+        self._interactive_zooming = False
+        self._last_crisp_tier: float | None = None
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
         self.setZValue(0.0)
+
+    def set_interactive_zooming(self, active: bool) -> None:
+        """Toggle lag-free interactive mode (never invokes PyMuPDF rasterization while True)."""
+        self._interactive_zooming = bool(active)
+
+    def _get_or_cache_pixmap(
+        self,
+        zoom_milli: int,
+        col: int,
+        row: int,
+        tile_img: object,
+    ) -> QPixmap:
+        key = (zoom_milli, col, row)
+        pm = self._tile_pixmaps.get(key)
+        if pm is not None:
+            self._tile_pixmaps.move_to_end(key)
+            return pm
+        pm = QPixmap.fromImage(tile_img)  # type: ignore[arg-type]
+        self._tile_pixmaps[key] = pm
+        while len(self._tile_pixmaps) > _MAX_TILE_PIXMAPS:
+            self._tile_pixmaps.popitem(last=False)
+        return pm
 
     @property
     def page_rect(self) -> pymupdf.Rect:
@@ -211,10 +262,13 @@ class TiledPageItem(QGraphicsItem):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        """Render only tiles intersecting ``option.exposedRect`` at the quantized view zoom."""
+        """Render cached overview immediately, then crisp mipmap tiles when zoom settles."""
         _ = widget
         bounds = self.boundingRect()
         painter.fillRect(bounds, QColor(255, 255, 255))
+
+        if not self._base_pixmap.isNull():
+            painter.drawPixmap(bounds, self._base_pixmap, QRectF(self._base_pixmap.rect()))
 
         exposed = option.exposedRect.intersected(bounds)
         if exposed.isEmpty():
@@ -222,39 +276,72 @@ class TiledPageItem(QGraphicsItem):
 
         transform = painter.worldTransform()
         raw_zoom = math.hypot(transform.m11(), transform.m12())
-        qzoom = quantize_zoom(raw_zoom if raw_zoom > 1e-6 else 1.0)
-        zoom_milli = max(1, round(qzoom * 1000.0))
-        actual_zoom = zoom_milli / 1000.0
-        tile_pt = self._cache.tile_size / actual_zoom
-
-        col_start, col_end, row_start, row_end = self._cache.visible_tile_indices(
-            self._page_rect,
-            exposed.left(),
-            exposed.top(),
-            exposed.right(),
-            exposed.bottom(),
-            actual_zoom,
-        )
-
-        for row in range(row_start, row_end + 1):
-            for col in range(col_start, col_end + 1):
-                tile_img = self._cache.get_tile(
-                    self._page,
-                    self._doc_key,
-                    self._page_index,
+        if self._interactive_zooming:
+            # Zero-lag 60+ FPS path: reuse only already-cached tiles, NEVER call PyMuPDF!
+            if self._last_crisp_tier is not None:
+                tier = self._last_crisp_tier
+                zoom_milli = max(1, round(tier * 1000.0))
+                actual_zoom = zoom_milli / 1000.0
+                tile_pt = self._cache.tile_size / actual_zoom
+                col_start, col_end, row_start, row_end = self._cache.visible_tile_indices(
+                    self._page_rect,
+                    exposed.left(),
+                    exposed.top(),
+                    exposed.right(),
+                    exposed.bottom(),
                     actual_zoom,
-                    col,
-                    row,
                 )
-                if tile_img is None or tile_img.isNull():
-                    continue
-                target = QRectF(
-                    col * tile_pt,
-                    row * tile_pt,
-                    tile_img.width() / actual_zoom,
-                    tile_img.height() / actual_zoom,
-                )
-                painter.drawImage(target, tile_img)
+                for row in range(row_start, row_end + 1):
+                    for col in range(col_start, col_end + 1):
+                        pm = self._tile_pixmaps.get((zoom_milli, col, row))
+                        if pm is None:
+                            cached_img = self._cache.get_cached_tile(
+                                self._doc_key, self._page_index, actual_zoom, col, row
+                            )
+                            if cached_img is None or cached_img.isNull():
+                                continue
+                            pm = self._get_or_cache_pixmap(zoom_milli, col, row, cached_img)
+                        target = QRectF(
+                            col * tile_pt,
+                            row * tile_pt,
+                            pm.width() / actual_zoom,
+                            pm.height() / actual_zoom,
+                        )
+                        painter.drawPixmap(target, pm, QRectF(pm.rect()))
+        else:
+            tier = select_tile_zoom_tier(raw_zoom if raw_zoom > 1e-6 else 1.0)
+            zoom_milli = max(1, round(tier * 1000.0))
+            actual_zoom = zoom_milli / 1000.0
+            tile_pt = self._cache.tile_size / actual_zoom
+            col_start, col_end, row_start, row_end = self._cache.visible_tile_indices(
+                self._page_rect,
+                exposed.left(),
+                exposed.top(),
+                exposed.right(),
+                exposed.bottom(),
+                actual_zoom,
+            )
+            for row in range(row_start, row_end + 1):
+                for col in range(col_start, col_end + 1):
+                    tile_img = self._cache.get_tile(
+                        self._page,
+                        self._doc_key,
+                        self._page_index,
+                        actual_zoom,
+                        col,
+                        row,
+                    )
+                    if tile_img is None or tile_img.isNull():
+                        continue
+                    pm = self._get_or_cache_pixmap(zoom_milli, col, row, tile_img)
+                    target = QRectF(
+                        col * tile_pt,
+                        row * tile_pt,
+                        pm.width() / actual_zoom,
+                        pm.height() / actual_zoom,
+                    )
+                    painter.drawPixmap(target, pm, QRectF(pm.rect()))
+            self._last_crisp_tier = tier
 
         border_pen = QPen(QColor(150, 160, 175))
         border_pen.setCosmetic(True)
@@ -296,6 +383,7 @@ class PdfCanvasView(QGraphicsView):
     cursor_coords_changed = Signal(float, float)
     native_object_selected = Signal(object)
     native_object_changed = Signal(object)
+    native_object_copy_requested = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -331,6 +419,15 @@ class PdfCanvasView(QGraphicsView):
         self._native_items: dict[str, NativeObjectOverlayItem] = {}
         self._native_objects_visible = False
         self._syncing_selection = False
+        self._smooth_target_zoom: float | None = None
+        self._smooth_anchor_vp: QPointF | None = None
+        self._smooth_zoom_timer = QTimer(self)
+        self._smooth_zoom_timer.setInterval(16)
+        self._smooth_zoom_timer.timeout.connect(self._on_smooth_zoom_tick)
+        self._hd_refine_timer = QTimer(self)
+        self._hd_refine_timer.setSingleShot(True)
+        self._hd_refine_timer.setInterval(130)
+        self._hd_refine_timer.timeout.connect(self._finish_interactive_zoom)
 
         self._draft_points: list[Point2D] = []
         self._draft_preview_items: list[QGraphicsItem] = []
@@ -858,9 +955,63 @@ class PdfCanvasView(QGraphicsView):
     # Zoom & fit controls (anchored, no jump)
     # ------------------------------------------------------------------
 
-    def zoom_at(self, factor: float, viewport_pos: QPointF | None = None) -> None:
+    def begin_interactive_zoom(self) -> None:
+        """Enter lag-free interactive scaling mode (e.g. while dragging a zoom slider)."""
+        if self._page_item is not None:
+            self._page_item.set_interactive_zooming(True)
+        self._hd_refine_timer.stop()
+
+    def end_interactive_zoom(self) -> None:
+        """Leave interactive zoom mode and render crisp mipmap tiles for the final scale."""
+        self._hd_refine_timer.stop()
+        self._smooth_zoom_timer.stop()
+        self._smooth_target_zoom = None
+        if self._page_item is not None:
+            self._page_item.set_interactive_zooming(False)
+            self._page_item.update()
+        self.viewport().update()
+
+    def _finish_interactive_zoom(self) -> None:
+        if self._page_item is not None:
+            self._page_item.set_interactive_zooming(False)
+            self._page_item.update()
+        self.viewport().update()
+
+    def _on_smooth_zoom_tick(self) -> None:
+        target = self._smooth_target_zoom
+        if target is None:
+            self._smooth_zoom_timer.stop()
+            return
+        cur = self._zoom_factor
+        diff_ratio = abs(target - cur) / max(cur, 0.01)
+        if diff_ratio < 0.004:
+            self._smooth_zoom_timer.stop()
+            self._smooth_target_zoom = None
+            self.zoom_at(target, self._smooth_anchor_vp, interactive=True)
+            return
+        next_zoom = cur + (target - cur) * 0.42
+        self.zoom_at(next_zoom, self._smooth_anchor_vp, interactive=True)
+
+    def zoom_at(
+        self,
+        factor: float,
+        viewport_pos: QPointF | None = None,
+        *,
+        interactive: bool = False,
+    ) -> None:
         """Zoom to ``factor`` keeping the scene point under ``viewport_pos`` pinned."""
         clamped = max(MIN_ZOOM, min(MAX_ZOOM, float(factor)))
+        if not interactive:
+            self._smooth_zoom_timer.stop()
+            self._smooth_target_zoom = None
+            self._hd_refine_timer.stop()
+            if self._page_item is not None:
+                self._page_item.set_interactive_zooming(False)
+        else:
+            if self._page_item is not None:
+                self._page_item.set_interactive_zooming(True)
+            self._hd_refine_timer.start()
+
         if viewport_pos is not None:
             anchor_pt = viewport_pos.toPoint()
         else:
@@ -1121,6 +1272,15 @@ class PdfCanvasView(QGraphicsView):
                     item.setSelected(True)
         finally:
             self._syncing_selection = False
+        self._smooth_target_zoom: float | None = None
+        self._smooth_anchor_vp: QPointF | None = None
+        self._smooth_zoom_timer = QTimer(self)
+        self._smooth_zoom_timer.setInterval(16)
+        self._smooth_zoom_timer.timeout.connect(self._on_smooth_zoom_tick)
+        self._hd_refine_timer = QTimer(self)
+        self._hd_refine_timer.setSingleShot(True)
+        self._hd_refine_timer.setInterval(130)
+        self._hd_refine_timer.timeout.connect(self._finish_interactive_zoom)
         selected = self.selected_overlay_keys()
         self.selection_changed_keys.emit(selected)
         if selected:
@@ -1152,6 +1312,15 @@ class PdfCanvasView(QGraphicsView):
                             ov.setSelected(True)
             finally:
                 self._syncing_selection = False
+        self._smooth_target_zoom: float | None = None
+        self._smooth_anchor_vp: QPointF | None = None
+        self._smooth_zoom_timer = QTimer(self)
+        self._smooth_zoom_timer.setInterval(16)
+        self._smooth_zoom_timer.timeout.connect(self._on_smooth_zoom_tick)
+        self._hd_refine_timer = QTimer(self)
+        self._hd_refine_timer.setSingleShot(True)
+        self._hd_refine_timer.setInterval(130)
+        self._hd_refine_timer.timeout.connect(self._finish_interactive_zoom)
 
         keys = self.selected_overlay_keys()
         self.selection_changed_keys.emit(keys)
@@ -1497,8 +1666,21 @@ class PdfCanvasView(QGraphicsView):
         if modifiers & Qt.KeyboardModifier.ControlModifier:
             delta_y = event.angleDelta().y()
             if delta_y != 0:
-                new_zoom = self._zoom_factor * (1.0015**delta_y)
-                self.zoom_at(new_zoom, event.position())
+                base = (
+                    self._smooth_target_zoom
+                    if self._smooth_target_zoom is not None
+                    else self._zoom_factor
+                )
+                target = max(MIN_ZOOM, min(MAX_ZOOM, base * (1.0014**delta_y)))
+                self._smooth_target_zoom = target
+                self._smooth_anchor_vp = event.position()
+                if self._page_item is not None:
+                    self._page_item.set_interactive_zooming(True)
+                self._hd_refine_timer.start()
+                if not self._smooth_zoom_timer.isActive():
+                    self._smooth_zoom_timer.start()
+                # Immediate first step keeps response instantaneous even on single notch.
+                self._on_smooth_zoom_tick()
                 event.accept()
                 return
         elif modifiers & Qt.KeyboardModifier.ShiftModifier:
@@ -1847,6 +2029,7 @@ class PdfCanvasView(QGraphicsView):
                 edit=edit,
                 on_selected=self._on_native_item_selected,
                 on_changed=self._on_native_item_changed,
+                on_copy=self._on_native_item_copy,
             )
             self._scene.addItem(item)
             self._native_items[obj.obj_id] = item
@@ -1856,6 +2039,9 @@ class PdfCanvasView(QGraphicsView):
 
     def _on_native_item_changed(self, edit: NativeObjectEdit) -> None:
         self.native_object_changed.emit(edit)
+
+    def _on_native_item_copy(self, obj: NativePdfObject) -> None:
+        self.native_object_copy_requested.emit(obj)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Update live drafting rubber-band geometry under the cursor (Ctrl snaps 30°)."""
@@ -2236,7 +2422,7 @@ class PdfCanvasView(QGraphicsView):
 
 
 class NativeObjectOverlayItem(QGraphicsRectItem):
-    """Lightweight interactive overlay for an experimentally detected native PDF object."""
+    """Lightweight read-only overlay for detecting & copying native PDF objects."""
 
     def __init__(
         self,
@@ -2245,6 +2431,7 @@ class NativeObjectOverlayItem(QGraphicsRectItem):
         edit: NativeObjectEdit | None = None,
         on_selected: object = None,
         on_changed: object = None,
+        on_copy: object = None,
     ) -> None:
         r = edit.new_rect if edit is not None else obj.rect
         super().__init__(QRectF(r[0], r[1], max(4.0, r[2] - r[0]), max(4.0, r[3] - r[1])))
@@ -2252,10 +2439,10 @@ class NativeObjectOverlayItem(QGraphicsRectItem):
         self.native_edit = edit
         self._on_selected = on_selected
         self._on_changed = on_changed
+        self._on_copy = on_copy
         self._drag_start_rect = self.rect()
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
-        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
-        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, False)
         self.setAcceptHoverEvents(True)
         self.setZValue(3.0)
         self._update_style()
@@ -2313,36 +2500,11 @@ class NativeObjectOverlayItem(QGraphicsRectItem):
             )
 
     def mousePressEvent(self, event: object) -> None:  # noqa: N802
-        self._drag_start_rect = self.sceneBoundingRect()
         super().mousePressEvent(event)  # type: ignore[arg-type]
         if callable(self._on_selected):
             self._on_selected(self.native_obj)
 
-    def mouseReleaseEvent(self, event: object) -> None:  # noqa: N802
-        super().mouseReleaseEvent(event)  # type: ignore[arg-type]
-        end_r = self.sceneBoundingRect()
-        if (
-            abs(end_r.x() - self._drag_start_rect.x()) > 1.0
-            or abs(end_r.y() - self._drag_start_rect.y()) > 1.0
-        ) and callable(self._on_changed):
-            base = self.native_edit
-            edit = NativeObjectEdit(
-                obj_id=self.native_obj.obj_id,
-                page_number=self.native_obj.page_number,
-                kind=self.native_obj.kind,
-                original_rect=self.native_obj.rect,
-                new_rect=(
-                    float(end_r.left()),
-                    float(end_r.top()),
-                    float(end_r.right()),
-                    float(end_r.bottom()),
-                ),
-                new_text=base.new_text if base is not None else self.native_obj.text,
-                font_size=base.font_size if base is not None else self.native_obj.font_size,
-                color=base.color if base is not None else self.native_obj.color,
-                deleted=base.deleted if base is not None else False,
-                annot_xref=self.native_obj.annot_xref,
-                image_xref=self.native_obj.image_xref,
-            )
-            self.native_edit = edit
-            self._on_changed(edit)
+    def mouseDoubleClickEvent(self, event: object) -> None:  # noqa: N802
+        super().mouseDoubleClickEvent(event)  # type: ignore[arg-type]
+        if callable(self._on_copy):
+            self._on_copy(self.native_obj)

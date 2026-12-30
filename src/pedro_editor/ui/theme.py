@@ -12,10 +12,11 @@ from pedro_editor.ui.preferences import ThemeMode
 
 EffectiveTheme = Literal["light", "dark"]
 TOOLTIP_WAKEUP_DELAY_MS = 250
+PROCESSING_TOOLTIP_DELAY_MS = 500
 
 
 class FastTooltipProxyStyle(QProxyStyle):
-    """QProxyStyle showing toolbar tooltips after a crisp 0.25 s hover delay."""
+    """QProxyStyle showing tooltips after 0.25 s (or custom ``tooltipDelayMs`` per widget)."""
 
     def styleHint(  # noqa: N802
         self,
@@ -25,6 +26,14 @@ class FastTooltipProxyStyle(QProxyStyle):
         return_data: object = None,
     ) -> int:
         if hint is QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
+            cur = widget
+            for _ in range(3):
+                if cur is None:
+                    break
+                custom = cur.property("tooltipDelayMs")
+                if isinstance(custom, int) and not isinstance(custom, bool) and custom >= 0:
+                    return custom
+                cur = cur.parentWidget()
             return TOOLTIP_WAKEUP_DELAY_MS
         if hint is QStyle.StyleHint.SH_ToolTip_FallAsleepDelay:
             return 150
@@ -437,6 +446,32 @@ QWidget#docStatusBar {{
 QWidget#processingHeaderBar {{
     background-color: {p["surface"]};
     border-bottom: 1px solid {p["border"]};
+}}
+
+QWidget#qatBar {{
+    background-color: transparent;
+}}
+
+QToolButton[qatButton="true"] {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 3px 5px;
+}}
+
+QToolButton[qatButton="true"]:hover {{
+    background-color: {p["surface_alt"]};
+    border-color: {p["border"]};
+}}
+
+QToolButton[qatButton="true"]:pressed {{
+    background-color: {p["accent_soft"]};
+}}
+
+QToolButton[qatButton="true"]:disabled {{
+    background-color: transparent;
+    border-color: transparent;
+    opacity: 0.45;
 }}
 """
 

@@ -54,16 +54,16 @@ def test_ruler_icon_and_ribbon_4_tabs_with_pdf_processing(
     try:
         assert win._ribbon.count() == 4
         assert win._ribbon.tabText(0) == tr("ribbon_home", "pl")
-        assert win._ribbon.tabText(1) == tr("ribbon_view", "pl")
-        assert win._ribbon.tabText(2) == tr("ribbon_comment", "pl")
-        assert win._ribbon.tabText(3) == tr("ribbon_measure", "pl")
+        assert win._ribbon.tabText(1) == tr("ribbon_comment", "pl")
+        assert win._ribbon.tabText(2) == tr("ribbon_measure", "pl")
+        assert win._ribbon.tabText(3) == tr("ribbon_view", "pl")
         assert win._tabs.tabBar().isVisible() is False
         assert win.minimumSizeHint().height() <= 600
 
         win.set_language("en")
         assert win._ribbon.tabText(0) == tr("ribbon_home", "en")
-        assert win._ribbon.tabText(1) == tr("ribbon_view", "en")
-        assert win._ribbon.tabText(3) == tr("ribbon_measure", "en")
+        assert win._ribbon.tabText(2) == tr("ribbon_measure", "en")
+        assert win._ribbon.tabText(3) == tr("ribbon_view", "en")
 
         # Open PDF in viewer, then launch PDF Processing from File Backstage -> auto-prefills
         win._viewer_tab.open_document(pdf)
@@ -73,7 +73,7 @@ def test_ruler_icon_and_ribbon_4_tabs_with_pdf_processing(
         assert win._comp_out.text().endswith("_compressed.pdf")
 
         # Switch back to Measure ribbon -> returns to Viewer tab
-        win._ribbon.setCurrentIndex(3)
+        win._ribbon.setCurrentIndex(2)
         assert win._tabs.currentIndex() == 0
     finally:
         win._viewer_tab.close_document()
