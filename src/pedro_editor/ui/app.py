@@ -897,6 +897,8 @@ class MainWindow(QMainWindow):
         self._report_view.setVisible(False)
         status_layout.addWidget(self._report_view)
 
+        status_container.setVisible(False)
+        self._status_container = status_container
         root_layout.addWidget(status_container)
 
     def _path_row(
@@ -1125,6 +1127,8 @@ class MainWindow(QMainWindow):
         is_proc = idx >= 1
         self._proc_preview_pane.setVisible(is_proc)
         self._ribbon_processing.setVisible(is_proc)
+        if hasattr(self, "_status_container"):
+            self._status_container.setVisible(is_proc)
 
     def _on_backstage_open_file(self) -> None:
         self.close_backstage()

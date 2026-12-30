@@ -2,17 +2,73 @@
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
 from typing import Literal
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleOption, QWidget
+from PySide6.QtCore import QByteArray, QEvent, QObject, Qt
+from PySide6.QtGui import QGuiApplication, QPainter, QPixmap
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QComboBox,
+    QProxyStyle,
+    QStyle,
+    QStyleOption,
+    QWidget,
+)
 
 from pedro_editor.ui.preferences import ThemeMode
 
 EffectiveTheme = Literal["light", "dark"]
 TOOLTIP_WAKEUP_DELAY_MS = 250
 PROCESSING_TOOLTIP_DELAY_MS = 500
+_THEME_ICON_DIR = Path(tempfile.gettempdir()) / "pedro_editor_theme_icons"
+
+
+class FocusOnlyWheelFilter(QObject):
+    """Ignore wheel events on SpinBox/ComboBox unless the widget explicitly has focus."""
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if (
+            event.type() == QEvent.Type.Wheel
+            and isinstance(obj, (QAbstractSpinBox, QComboBox))
+            and not obj.hasFocus()
+        ):
+            event.ignore()
+            return True
+        return False
+
+
+def _ensure_chevron_icons(effective: EffectiveTheme) -> dict[str, str]:
+    """Render crisp cached 10x10 SVG chevron PNGs for QSpinBox and QComboBox arrows."""
+    _THEME_ICON_DIR.mkdir(parents=True, exist_ok=True)
+    color = "#E6EAF2" if effective == "dark" else "#1E293B"
+    specs = {
+        "up": (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
+            f'<path d="M2.5 7.5L6 4l3.5 3.5" fill="none" stroke="{color}" '
+            f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        ),
+        "down": (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
+            f'<path d="M2.5 4.5L6 8l3.5-3.5" fill="none" stroke="{color}" '
+            f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        ),
+    }
+    urls: dict[str, str] = {}
+    for key, svg in specs.items():
+        path = _THEME_ICON_DIR / f"chevron_{effective}_{key}.png"
+        if not path.is_file():
+            pm = QPixmap(12, 12)
+            pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm)
+            QSvgRenderer(QByteArray(svg.encode("utf-8"))).render(p)
+            p.end()
+            pm.save(str(path), "PNG")
+        urls[key] = path.as_posix()
+    return urls
 
 
 class FastTooltipProxyStyle(QProxyStyle):
@@ -98,6 +154,7 @@ def resolve_effective_theme(
 def build_stylesheet(effective: EffectiveTheme) -> str:
     """Generate a cohesive Windows 11 Fluent-inspired QSS stylesheet."""
     p = _DARK_PALETTE if effective == "dark" else _LIGHT_PALETTE
+    chev = _ensure_chevron_icons(effective)
     return f"""
 QWidget {{
     background-color: {p["bg"]};
@@ -229,7 +286,7 @@ QPushButton[primary="true"]:disabled {{
     color: {p["text_muted"]};
 }}
 
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QListWidget, QTableWidget {{
+QLineEdit, QPlainTextEdit, QListWidget, QTableWidget {{
     background-color: {p["surface"]};
     color: {p["text"]};
     border: 1px solid {p["border"]};
@@ -239,13 +296,78 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QListWidget, QTa
     selection-color: #FFFFFF;
 }}
 
+QSpinBox, QDoubleSpinBox {{
+    background-color: {p["surface"]};
+    color: {p["text"]};
+    border: 1px solid {p["border"]};
+    border-radius: 5px;
+    padding: 2px 20px 2px 6px;
+    selection-background-color: {p["accent"]};
+    selection-color: #FFFFFF;
+}}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 17px;
+    border-left: 1px solid {p["border"]};
+    border-top-right-radius: 4px;
+    background-color: {p["surface_alt"]};
+}}
+
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 17px;
+    border-left: 1px solid {p["border"]};
+    border-top: 1px solid {p["border"]};
+    border-bottom-right-radius: 4px;
+    background-color: {p["surface_alt"]};
+}}
+
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+    background-color: {p["selection_bg"]};
+}}
+
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    image: url("{chev["up"]}");
+    width: 9px;
+    height: 9px;
+}}
+
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+    image: url("{chev["down"]}");
+    width: 9px;
+    height: 9px;
+}}
+
+QComboBox {{
+    background-color: {p["surface"]};
+    color: {p["text"]};
+    border: 1px solid {p["border"]};
+    border-radius: 5px;
+    padding: 3px 22px 3px 6px;
+}}
+
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{
     border-color: {p["accent"]};
 }}
 
 QComboBox::drop-down {{
-    border: none;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
     width: 18px;
+    border-left: 1px solid {p["border"]};
+    border-top-right-radius: 4px;
+    border-bottom-right-radius: 4px;
+    background-color: {p["surface_alt"]};
+}}
+
+QComboBox::down-arrow {{
+    image: url("{chev["down"]}");
+    width: 9px;
+    height: 9px;
 }}
 
 QListWidget::item:selected, QTableWidget::item:selected {{
@@ -477,9 +599,14 @@ QToolButton[qatButton="true"]:disabled {{
 
 
 def apply_theme(app: QApplication, mode: ThemeMode) -> EffectiveTheme:
-    """Resolve and apply the selected theme stylesheet and fast tooltip style to ``app``."""
+    """Resolve and apply the selected theme stylesheet, tooltip proxy, and wheel guard."""
     if not isinstance(app.style(), FastTooltipProxyStyle):
         app.setStyle(FastTooltipProxyStyle(app.style()))
+    if not getattr(app, "_pedro_wheel_filter_installed", False):
+        wheel_filter = FocusOnlyWheelFilter(app)
+        app.installEventFilter(wheel_filter)
+        app._pedro_wheel_filter = wheel_filter  # type: ignore[attr-defined]
+        app._pedro_wheel_filter_installed = True  # type: ignore[attr-defined]
     effective = resolve_effective_theme(mode, app)
     app.setStyleSheet(build_stylesheet(effective))
     return effective

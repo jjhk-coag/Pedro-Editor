@@ -139,3 +139,24 @@ class AppPreferences:
 
     def set_tool_styles(self, styles: dict[str, dict[str, object]]) -> None:
         self._set("viewer/tool_styles", json.dumps(styles, ensure_ascii=False))
+
+    def get_recent_colors(self) -> list[str]:
+        raw = self._get("viewer/recent_colors", [])
+        if isinstance(raw, (list, tuple)):
+            return [str(c).upper() for c in raw if isinstance(c, str) and c.startswith("#")]
+        if isinstance(raw, str) and raw.strip():
+            return [s.strip().upper() for s in raw.split(",") if s.strip().startswith("#")]
+        return []
+
+    def add_recent_color(self, hex_color: str) -> list[str]:
+        hx = hex_color.strip().upper()
+        if not hx.startswith("#"):
+            return self.get_recent_colors()
+        updated = [hx]
+        for existing in self.get_recent_colors():
+            if existing != hx:
+                updated.append(existing)
+            if len(updated) >= 10:
+                break
+        self._set("viewer/recent_colors", updated)
+        return updated

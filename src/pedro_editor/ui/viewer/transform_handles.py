@@ -22,6 +22,8 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QPolygonF,
+    QTextDocument,
+    QTextOption,
 )
 from PySide6.QtWidgets import (
     QGraphicsObject,
@@ -75,6 +77,8 @@ class InteractionCallbacks:
     clear_guides: Callable[[], None] | None = None
     show_hud: Callable[[QPointF, str], None] | None = None
     hide_hud: Callable[[], None] | None = None
+    preview_group_delta: Callable[[int, str, int, float, float], None] | None = None
+    clear_group_delta: Callable[[int], None] | None = None
 
 
 def _build_grid_guides(
@@ -821,6 +825,8 @@ class TransformableStampItem(QGraphicsObject):
                 self._spec,
                 placement=replace(self._spec.placement, x=new_x, y=new_y),
             )
+            if self._group_id is not None and self._callbacks.preview_group_delta is not None:
+                self._callbacks.preview_group_delta(self._group_id, "stamp", self._uid, dx, dy)
             self._spec_dirty_during_drag = True
             event.accept()
             return
@@ -888,6 +894,8 @@ class TransformableStampItem(QGraphicsObject):
         self._active_handle = None
         self._dragging_body = False
         self._clear_feedback()
+        if self._dragging_body and self._group_id is not None and self._callbacks.clear_group_delta:
+            self._callbacks.clear_group_delta(self._group_id)
         if was_active:
             if self._spec_dirty_during_drag:
                 self._spec_dirty_during_drag = False
@@ -1509,11 +1517,14 @@ class SelectableMeasurementItem(QGraphicsObject):
         moved = translate_points(self._initial_points, dx, dy)
         self._spec = replace(self._spec, points=moved)
         self._rebuild_geometry()
+        if self._group_id is not None and self._callbacks.preview_group_delta is not None:
+            self._callbacks.preview_group_delta(self._group_id, "measurement", self._uid, dx, dy)
         self._spec_dirty_during_drag = True
         event.accept()
 
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
         """Finalize drag interaction and emit ``spec_changed`` if modified."""
+        was_body = self._dragging_body
         was_active = (
             self._active_vertex is not None
             or self._active_edge is not None
@@ -1525,6 +1536,8 @@ class SelectableMeasurementItem(QGraphicsObject):
         self._rotating = False
         self._dragging_body = False
         self._clear_feedback()
+        if was_body and self._group_id is not None and self._callbacks.clear_group_delta:
+            self._callbacks.clear_group_delta(self._group_id)
         if was_active:
             if self._spec_dirty_during_drag:
                 self._spec_dirty_during_drag = False
@@ -2096,8 +2109,6 @@ class TransformableAnnotationItem(QGraphicsObject):
             font.setBold(s.bold)
             font.setItalic(s.italic)
             font.setUnderline(s.underline)
-            painter.setFont(font)
-            painter.setPen(QPen(stroke))
             align_map = {
                 TextAlign.LEFT: Qt.AlignmentFlag.AlignLeft,
                 TextAlign.CENTER: Qt.AlignmentFlag.AlignHCenter,
@@ -2105,11 +2116,43 @@ class TransformableAnnotationItem(QGraphicsObject):
                 TextAlign.JUSTIFY: Qt.AlignmentFlag.AlignJustify,
             }
             h_align = align_map.get(s.text_align, Qt.AlignmentFlag.AlignLeft)
-            painter.drawText(
-                local_rect.adjusted(4.0, 2.0, -4.0, -2.0),
-                h_align | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-                s.text or "",
-            )
+            text_rect = local_rect.adjusted(4.0, 2.0, -4.0, -2.0)
+            if s.rich_html:
+                doc = QTextDocument()
+                doc.setDefaultFont(font)
+                doc.setDocumentMargin(0.0)
+                opt = QTextOption()
+                opt.setAlignment(h_align)
+                opt.setWrapMode(QTextOption.WrapMode.WordWrap)
+                doc.setDefaultTextOption(opt)
+                doc.setHtml(s.rich_html)
+                doc.setTextWidth(max(12.0, text_rect.width()))
+                painter.save()
+                painter.translate(text_rect.topLeft())
+                painter.setClipRect(QRectF(0.0, 0.0, text_rect.width(), text_rect.height()))
+                doc.drawContents(painter)
+                painter.restore()
+            else:
+                painter.setFont(font)
+                painter.setPen(QPen(stroke))
+                painter.drawText(
+                    text_rect,
+                    h_align | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                    s.text or "",
+                )
+                if s.underline and s.underline_color is not None and (s.text or "").strip():
+                    ur, ug, ub = (round(c * 255) for c in s.underline_color)
+                    fm = QFontMetricsF(font)
+                    line_y = text_rect.top() + fm.ascent() + 1.5
+                    u_pen = QPen(QColor(ur, ug, ub), max(1.0, s.font_size * 0.08))
+                    painter.setPen(u_pen)
+                    painter.drawLine(
+                        QPointF(text_rect.left(), line_y),
+                        QPointF(
+                            min(text_rect.right(), text_rect.left() + fm.horizontalAdvance(s.text)),
+                            line_y,
+                        ),
+                    )
             painter.restore()
 
         if selected:
@@ -2407,10 +2450,13 @@ class TransformableAnnotationItem(QGraphicsObject):
                 Point2D(s0.anchor.x + dx, s0.anchor.y + dy) if s0.anchor is not None else None
             )
             self.update_spec(replace(s0, x=s0.x + dx, y=s0.y + dy, anchor=new_anchor))
+        if self._group_id is not None and self._callbacks.preview_group_delta is not None:
+            self._callbacks.preview_group_delta(self._group_id, "annotation", self._uid, dx, dy)
         self._dirty_during_drag = True
         event.accept()
 
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
+        was_body = self._dragging_body
         was_active = (
             self._dragging_body
             or self._active_handle is not None
@@ -2422,6 +2468,8 @@ class TransformableAnnotationItem(QGraphicsObject):
         self._active_vertex = None
         self._rotating = False
         self._clear_feedback()
+        if was_body and self._group_id is not None and self._callbacks.clear_group_delta:
+            self._callbacks.clear_group_delta(self._group_id)
         if was_active:
             if self._dirty_during_drag:
                 self._dirty_during_drag = False
@@ -2679,14 +2727,19 @@ class TransformableRedactionItem(QGraphicsObject):
             else:
                 self._clear_feedback()
             self.update_spec(replace(s0, x=s0.x + dx, y=s0.y + dy))
+            if self._group_id is not None and self._callbacks.preview_group_delta is not None:
+                self._callbacks.preview_group_delta(self._group_id, "redaction", self._uid, dx, dy)
         self._dirty_during_drag = True
         event.accept()
 
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
+        was_body = self._dragging_body
         was_active = self._dragging_body or self._active_handle is not None
         self._dragging_body = False
         self._active_handle = None
         self._clear_feedback()
+        if was_body and self._group_id is not None and self._callbacks.clear_group_delta:
+            self._callbacks.clear_group_delta(self._group_id)
         if was_active:
             if self._dirty_during_drag:
                 self._dirty_during_drag = False

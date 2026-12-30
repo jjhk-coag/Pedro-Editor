@@ -10,7 +10,18 @@ from enum import StrEnum
 from pathlib import Path
 
 import pymupdf
-from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QBuffer,
+    QIODevice,
+    QObject,
+    QPointF,
+    QRectF,
+    QRunnable,
+    Qt,
+    QThreadPool,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -26,7 +37,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QPolygonF,
-    QRadialGradient,
+    QTextCharFormat,
     QTransform,
     QWheelEvent,
 )
@@ -40,6 +51,7 @@ from PySide6.QtWidgets import (
     QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsSimpleTextItem,
+    QGraphicsTextItem,
     QGraphicsView,
     QStyleOptionGraphicsItem,
     QWidget,
@@ -201,8 +213,67 @@ def snap_highlight_rects_to_page_text(
     ]
 
 
+class _TileSignals(QObject):
+    ready = Signal(int, int, int, int, object)
+
+
+class _AsyncTileWorker(QRunnable):
+    """Background worker rasterizing one PDF tile using a thread-local PyMuPDF handle."""
+
+    def __init__(
+        self,
+        doc_path: Path,
+        source_page_index: int,
+        page_rotation: int,
+        zoom_milli: int,
+        col: int,
+        row: int,
+        tile_size: int,
+        generation: int,
+        signals: _TileSignals,
+    ) -> None:
+        super().__init__()
+        self._doc_path = doc_path
+        self._source_page_index = source_page_index
+        self._page_rotation = page_rotation
+        self._zoom_milli = zoom_milli
+        self._col = col
+        self._row = row
+        self._tile_size = tile_size
+        self._generation = generation
+        self._signals = signals
+
+    def run(self) -> None:
+        actual_zoom = self._zoom_milli / 1000.0
+        try:
+            with pymupdf.open(self._doc_path) as doc:
+                if not (0 <= self._source_page_index < doc.page_count):
+                    return
+                page = doc[self._source_page_index]
+                page.set_rotation(self._page_rotation)
+                pr = page.rect
+                x0 = pr.x0 + (self._col * self._tile_size) / actual_zoom
+                y0 = pr.y0 + (self._row * self._tile_size) / actual_zoom
+                x1 = pr.x0 + ((self._col + 1) * self._tile_size) / actual_zoom
+                y1 = pr.y0 + ((self._row + 1) * self._tile_size) / actual_zoom
+                clip = pymupdf.Rect(x0, y0, x1, y1) & pr
+                if clip.is_empty:
+                    return
+                pix = page.get_pixmap(
+                    matrix=pymupdf.Matrix(actual_zoom, actual_zoom),
+                    clip=clip,
+                    alpha=False,
+                )
+                img = QImage(
+                    pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888
+                ).copy()
+            self._signals.ready.emit(self._generation, self._zoom_milli, self._col, self._row, img)
+        except Exception:
+            return
+
+
 class TiledPageItem(QGraphicsItem):
-    """Graphics item rendering only the visible tiles of a PDF page via :class:`PdfTileCache`."""
+    """Graphics item rendering cached overview + async background mipmap HD tiles."""
 
     def __init__(
         self,
@@ -210,20 +281,40 @@ class TiledPageItem(QGraphicsItem):
         doc_key: str,
         page_index: int,
         cache: PdfTileCache,
+        *,
+        doc_path: Path | None = None,
+        source_page_index: int | None = None,
+        page_rotation: int = 0,
     ) -> None:
         super().__init__()
         self._page = page
         self._doc_key = doc_key
         self._page_index = page_index
         self._cache = cache
+        self._doc_path = doc_path
+        self._source_page_index = source_page_index if source_page_index is not None else page_index
+        self._page_rotation = page_rotation
         self._page_rect = pymupdf.Rect(page.rect)
         overview_img = cache.get_overview_image(page, doc_key, page_index, max_dim=1600)
         self._base_pixmap: QPixmap = QPixmap.fromImage(overview_img)
         self._tile_pixmaps: OrderedDict[tuple[int, int, int], QPixmap] = OrderedDict()
         self._interactive_zooming = False
         self._last_crisp_tier: float | None = None
+        self._generation = 1
+        self._pending_keys: set[tuple[int, int, int]] = set()
+        self._tile_signals = _TileSignals()
+        self._tile_signals.ready.connect(self._on_async_tile_ready)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
         self.setZValue(0.0)
+
+    def _on_async_tile_ready(
+        self, gen: int, zoom_milli: int, col: int, row: int, img: object
+    ) -> None:
+        self._pending_keys.discard((zoom_milli, col, row))
+        if gen != self._generation or not isinstance(img, QImage) or img.isNull():
+            return
+        self._get_or_cache_pixmap(zoom_milli, col, row, img)
+        self.update()
 
     def set_interactive_zooming(self, active: bool) -> None:
         """Toggle lag-free interactive mode (never invokes PyMuPDF rasterization while True)."""
@@ -262,13 +353,10 @@ class TiledPageItem(QGraphicsItem):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        """Render cached overview immediately, then crisp mipmap tiles when zoom settles."""
+        """Render cached overview immediately, then crisp async mipmap tiles when settled."""
         _ = widget
         bounds = self.boundingRect()
         painter.fillRect(bounds, QColor(255, 255, 255))
-
-        if not self._base_pixmap.isNull():
-            painter.drawPixmap(bounds, self._base_pixmap, QRectF(self._base_pixmap.rect()))
 
         exposed = option.exposedRect.intersected(bounds)
         if exposed.isEmpty():
@@ -277,7 +365,8 @@ class TiledPageItem(QGraphicsItem):
         transform = painter.worldTransform()
         raw_zoom = math.hypot(transform.m11(), transform.m12())
         if self._interactive_zooming:
-            # Zero-lag 60+ FPS path: reuse only already-cached tiles, NEVER call PyMuPDF!
+            if not self._base_pixmap.isNull():
+                painter.drawPixmap(bounds, self._base_pixmap, QRectF(self._base_pixmap.rect()))
             if self._last_crisp_tier is not None:
                 tier = self._last_crisp_tier
                 zoom_milli = max(1, round(tier * 1000.0))
@@ -321,26 +410,69 @@ class TiledPageItem(QGraphicsItem):
                 exposed.bottom(),
                 actual_zoom,
             )
+            ready_tiles: list[tuple[QRectF, QPixmap]] = []
+            missing_coords: list[tuple[int, int]] = []
             for row in range(row_start, row_end + 1):
                 for col in range(col_start, col_end + 1):
-                    tile_img = self._cache.get_tile(
-                        self._page,
-                        self._doc_key,
-                        self._page_index,
-                        actual_zoom,
-                        col,
-                        row,
-                    )
-                    if tile_img is None or tile_img.isNull():
-                        continue
-                    pm = self._get_or_cache_pixmap(zoom_milli, col, row, tile_img)
-                    target = QRectF(
-                        col * tile_pt,
-                        row * tile_pt,
-                        pm.width() / actual_zoom,
-                        pm.height() / actual_zoom,
-                    )
-                    painter.drawPixmap(target, pm, QRectF(pm.rect()))
+                    pm = self._tile_pixmaps.get((zoom_milli, col, row))
+                    if pm is None:
+                        cached_img = self._cache.get_cached_tile(
+                            self._doc_key, self._page_index, actual_zoom, col, row
+                        )
+                        if cached_img is not None and not cached_img.isNull():
+                            pm = self._get_or_cache_pixmap(zoom_milli, col, row, cached_img)
+                    if pm is not None:
+                        target = QRectF(
+                            col * tile_pt,
+                            row * tile_pt,
+                            pm.width() / actual_zoom,
+                            pm.height() / actual_zoom,
+                        )
+                        ready_tiles.append((target, pm))
+                    else:
+                        missing_coords.append((col, row))
+
+            # Draw base overview ONLY when at least one visible tile is not ready (no overdraw).
+            if missing_coords and not self._base_pixmap.isNull():
+                painter.drawPixmap(bounds, self._base_pixmap, QRectF(self._base_pixmap.rect()))
+            for target, pm in ready_tiles:
+                painter.drawPixmap(target, pm, QRectF(pm.rect()))
+
+            if missing_coords:
+                if self._doc_path is not None:
+                    pool = QThreadPool.globalInstance()
+                    for col, row in missing_coords:
+                        key = (zoom_milli, col, row)
+                        if key in self._pending_keys:
+                            continue
+                        self._pending_keys.add(key)
+                        worker = _AsyncTileWorker(
+                            self._doc_path,
+                            self._source_page_index,
+                            self._page_rotation,
+                            zoom_milli,
+                            col,
+                            row,
+                            self._cache.tile_size,
+                            self._generation,
+                            self._tile_signals,
+                        )
+                        pool.start(worker)
+                else:
+                    for col, row in missing_coords:
+                        tile_img = self._cache.get_tile(
+                            self._page, self._doc_key, self._page_index, actual_zoom, col, row
+                        )
+                        if tile_img is None or tile_img.isNull():
+                            continue
+                        pm = self._get_or_cache_pixmap(zoom_milli, col, row, tile_img)
+                        target = QRectF(
+                            col * tile_pt,
+                            row * tile_pt,
+                            pm.width() / actual_zoom,
+                            pm.height() / actual_zoom,
+                        )
+                        painter.drawPixmap(target, pm, QRectF(pm.rect()))
             self._last_crisp_tier = tier
 
         border_pen = QPen(QColor(150, 160, 175))
@@ -384,6 +516,7 @@ class PdfCanvasView(QGraphicsView):
     native_object_selected = Signal(object)
     native_object_changed = Signal(object)
     native_object_copy_requested = Signal(object)
+    inline_text_changed = Signal(int, str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -396,7 +529,8 @@ class PdfCanvasView(QGraphicsView):
         )
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
-        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate)
+        self._scene.setItemIndexMethod(QGraphicsScene.ItemIndexMethod.NoIndex)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.SmartViewportUpdate)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
         self.setMouseTracking(True)
@@ -451,15 +585,19 @@ class PdfCanvasView(QGraphicsView):
         self._paint_item: QGraphicsPixmapItem | None = None
         self._paint_scale: float = 2.0
         self._paint_pre_stroke_image: QImage | None = None
+        self._paint_stroke_buffer: QImage | None = None
         self._paint_last_pt: Point2D | None = None
         self._painting_active: bool = False
+        self._group_drag_base: dict[tuple[str, int], QPointF] = {}
+        self._inline_text_item: QGraphicsTextItem | None = None
+        self._inline_text_uid: int | None = None
         self._paint_styles: dict[str, dict[str, object]] = {
-            "pencil": {"color": (0.18, 0.18, 0.20), "width": 2.5, "opacity": 0.78},
-            "pen": {"color": (0.08, 0.22, 0.72), "width": 2.0, "opacity": 1.0},
-            "fineliner": {"color": (0.08, 0.08, 0.10), "width": 0.8, "opacity": 1.0},
-            "brush": {"color": (0.85, 0.15, 0.15), "width": 12.0, "opacity": 0.80},
-            "marker": {"color": (1.0, 0.88, 0.15), "width": 18.0, "opacity": 0.38},
-            "spray": {"color": (0.85, 0.15, 0.55), "width": 22.0, "opacity": 0.70},
+            "pencil": {"color": (0.18, 0.18, 0.22), "width": 3.0, "opacity": 0.90},
+            "pen": {"color": (0.08, 0.22, 0.72), "width": 3.0, "opacity": 1.0},
+            "fineliner": {"color": (0.06, 0.06, 0.08), "width": 1.5, "opacity": 1.0},
+            "brush": {"color": (0.85, 0.15, 0.15), "width": 14.0, "opacity": 0.85},
+            "marker": {"color": (1.0, 0.88, 0.15), "width": 20.0, "opacity": 0.40},
+            "spray": {"color": (0.85, 0.15, 0.55), "width": 24.0, "opacity": 0.72},
             "eraser": {"color": (1.0, 1.0, 1.0), "width": 18.0, "opacity": 1.0},
         }
         self._tool_styles: dict[str, dict[str, object]] = {
@@ -495,6 +633,8 @@ class PdfCanvasView(QGraphicsView):
             clear_guides=self.clear_snap_guides,
             show_hud=self.show_hud,
             hide_hud=self.hide_hud,
+            preview_group_delta=self._preview_group_delta,
+            clear_group_delta=self._clear_group_delta,
         )
 
         self._scene.selectionChanged.connect(self._on_scene_selection_changed)
@@ -621,14 +761,116 @@ class PdfCanvasView(QGraphicsView):
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
             self.viewport().setCursor(Qt.CursorShape.CrossCursor)
 
+    def _preview_group_delta(
+        self, group_id: int, exclude_kind: str, exclude_uid: int, dx: float, dy: float
+    ) -> None:
+        """Visually move every sibling item in ``group_id`` together during live drag."""
+        stores = (
+            ("measurement", self._measurement_items),
+            ("stamp", self._stamp_items),
+            ("annotation", self._annotation_items),
+            ("redaction", self._redaction_items),
+        )
+        for kind, store in stores:
+            for uid, item in store.items():
+                if kind == exclude_kind and uid == exclude_uid:
+                    continue
+                if item.group_id != group_id:
+                    continue
+                key = (kind, uid)
+                if key not in self._group_drag_base:
+                    self._group_drag_base[key] = QPointF(item.pos())
+                base = self._group_drag_base[key]
+                item.setPos(base.x() + dx, base.y() + dy)
+
+    def _clear_group_delta(self, group_id: int) -> None:
+        """Restore sibling preview offsets cleanly after group drag ends or cancels."""
+        _ = group_id
+        stores = {
+            "measurement": self._measurement_items,
+            "stamp": self._stamp_items,
+            "annotation": self._annotation_items,
+            "redaction": self._redaction_items,
+        }
+        for (kind, uid), base_pos in list(self._group_drag_base.items()):
+            item = stores.get(kind, {}).get(uid)
+            if item is not None:
+                item.setPos(base_pos)
+        self._group_drag_base.clear()
+
+    def start_inline_text_edit(self, uid: int) -> bool:
+        """Open an inline cursor-selectable text editor directly on the PDF preview."""
+        self.finish_inline_text_edit()
+        item = self._annotation_items.get(uid)
+        if item is None:
+            return False
+        s = item.spec
+        if s.kind not in (AnnotationKind.TEXT, AnnotationKind.TYPEWRITER, AnnotationKind.CALLOUT):
+            return False
+        ed = QGraphicsTextItem()
+        ed.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
+        ed.setPos(QPointF(s.x + 2.0, s.y + 1.0))
+        ed.setTextWidth(max(24.0, s.width - 4.0))
+        font = QFont(s.font_family or "Arial")
+        font.setPointSizeF(max(6.0, s.font_size))
+        font.setBold(s.bold)
+        font.setItalic(s.italic)
+        font.setUnderline(s.underline)
+        ed.setFont(font)
+        rc, gc, bc = s.color
+        ed.setDefaultTextColor(QColor.fromRgbF(rc, gc, bc))
+        if s.rich_html:
+            ed.setHtml(s.rich_html)
+        else:
+            ed.setPlainText(s.text or "")
+        ed.setZValue(90.0)
+        self._scene.addItem(ed)
+        ed.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._inline_text_item = ed
+        self._inline_text_uid = uid
+        return True
+
+    def apply_inline_char_format(self, fmt: QTextCharFormat) -> tuple[int, str, str] | None:
+        """Apply ``fmt`` only to the selected substring inside the inline preview editor."""
+        if self._inline_text_item is None or self._inline_text_uid is None:
+            return None
+        cursor = self._inline_text_item.textCursor()
+        if not cursor.hasSelection():
+            return None
+        cursor.mergeCharFormat(fmt)
+        self._inline_text_item.setTextCursor(cursor)
+        plain = self._inline_text_item.toPlainText()
+        html = self._inline_text_item.toHtml()
+        uid = self._inline_text_uid
+        self.inline_text_changed.emit(uid, plain, html)
+        return (uid, plain, html)
+
+    def finish_inline_text_edit(self) -> None:
+        """Commit & close any active inline text editor on the PDF preview."""
+        if self._inline_text_item is None:
+            return
+        uid = self._inline_text_uid
+        plain = self._inline_text_item.toPlainText()
+        html = self._inline_text_item.toHtml()
+        self._scene.removeItem(self._inline_text_item)
+        self._inline_text_item = None
+        self._inline_text_uid = None
+        if uid is not None:
+            self.inline_text_changed.emit(uid, plain, html)
+
     def set_page(
         self,
         page: pymupdf.Page,
         doc_key: str,
         page_index: int,
         cache: PdfTileCache,
+        *,
+        doc_path: Path | None = None,
+        source_page_index: int | None = None,
+        page_rotation: int = 0,
     ) -> None:
-        """Display ``page`` using tiled rendering backed by ``cache``."""
+        """Display ``page`` using cached overview + async background mipmap tiles."""
+        self.finish_inline_text_edit()
         self.cancel_draft()
         self.clear_overlays()
         if self._page_item is not None:
@@ -636,7 +878,15 @@ class PdfCanvasView(QGraphicsView):
             self._page_item = None
 
         self._current_page_number = page_index + 1
-        self._page_item = TiledPageItem(page, doc_key, page_index, cache)
+        self._page_item = TiledPageItem(
+            page,
+            doc_key,
+            page_index,
+            cache,
+            doc_path=doc_path,
+            source_page_index=source_page_index,
+            page_rotation=page_rotation,
+        )
         self._scene.addItem(self._page_item)
         rect = self._page_item.boundingRect()
         margin = 24.0
@@ -758,12 +1008,12 @@ class PdfCanvasView(QGraphicsView):
             return
         st = self.get_paint_style(mode)
         r, g, b = (round(float(c) * 255) for c in st["color"])  # type: ignore[index]
-        width_pt = float(st["width"])  # type: ignore[arg-type]
+        # Brush width is strictly in pixels (px) for crisp, predictable strokes.
+        w_px = max(1.0, float(st["width"]))  # type: ignore[arg-type]
         opacity = float(st["opacity"])  # type: ignore[arg-type]
         s = self._paint_scale
         x0, y0 = p0.x * s, p0.y * s
         x1, y1 = p1.x * s, p1.y * s
-        w_px = max(1.0, width_pt * s)
 
         painter = QPainter(self._paint_image)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -775,63 +1025,97 @@ class PdfCanvasView(QGraphicsView):
                 pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
                 painter.setPen(pen)
                 painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
-            elif mode is ViewerMode.BRUSH:
-                dist = math.hypot(x1 - x0, y1 - y0)
-                radius = w_px * 0.5
-                step = max(1.5, radius * 0.28)
-                steps = max(1, int(dist / step))
-                painter.setPen(Qt.PenStyle.NoPen)
-                for i in range(steps + 1):
-                    t = i / steps
-                    cx, cy = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
-                    grad = QRadialGradient(QPointF(cx, cy), radius)
-                    grad.setColorAt(0.0, QColor(r, g, b, round(opacity * 110)))
-                    grad.setColorAt(0.65, QColor(r, g, b, round(opacity * 55)))
-                    grad.setColorAt(1.0, QColor(r, g, b, 0))
-                    painter.setBrush(QBrush(grad))
-                    painter.drawEllipse(QPointF(cx, cy), radius, radius)
-            elif mode is ViewerMode.SPRAY:
-                dist = math.hypot(x1 - x0, y1 - y0)
-                radius = w_px * 0.5
-                steps = max(1, int(dist / max(2.0, radius * 0.35)))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(QColor(r, g, b, round(opacity * 140))))
-                dots_per_step = max(6, int(w_px * 0.6))
-                for i in range(steps + 1):
-                    t = i / steps
-                    cx, cy = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
-                    for _ in range(dots_per_step):
-                        ang = random.uniform(0.0, 2.0 * math.pi)
-                        rad = radius * math.sqrt(random.random())
-                        painter.drawEllipse(
-                            QPointF(cx + math.cos(ang) * rad, cy + math.sin(ang) * rad),
-                            1.1,
-                            1.1,
-                        )
-            elif mode is ViewerMode.PENCIL:
-                dist = math.hypot(x1 - x0, y1 - y0)
-                steps = max(1, int(dist / 1.5))
-                painter.setPen(Qt.PenStyle.NoPen)
-                for i in range(steps + 1):
-                    t = i / steps
-                    cx = x0 + (x1 - x0) * t + random.uniform(-0.6, 0.6)
-                    cy = y0 + (y1 - y0) * t + random.uniform(-0.6, 0.6)
-                    alpha = round(opacity * random.uniform(135, 225))
-                    painter.setBrush(QBrush(QColor(r, g, b, alpha)))
-                    rad = max(0.8, w_px * 0.45)
-                    painter.drawEllipse(QPointF(cx, cy), rad, rad)
-            elif mode is ViewerMode.MARKER:
-                pen = QPen(QColor(r, g, b, round(opacity * 180)), w_px, Qt.PenStyle.SolidLine)
-                pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-                pen.setJoinStyle(Qt.PenJoinStyle.BevelJoin)
+            elif mode is ViewerMode.FINELINER:
+                # Razor-sharp technical ink line with crisp edges and zero scatter
+                pen = QPen(
+                    QColor(r, g, b, round(opacity * 255)),
+                    max(1.0, w_px),
+                    Qt.PenStyle.SolidLine,
+                )
+                pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
                 painter.setPen(pen)
                 painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
-            else:  # PEN, FINELINER
-                pen = QPen(QColor(r, g, b, round(opacity * 255)), w_px, Qt.PenStyle.SolidLine)
+            elif mode is ViewerMode.PEN:
+                # Smooth ballpoint ink with subtle width modulation
+                dist = math.hypot(x1 - x0, y1 - y0)
+                taper = max(0.82, min(1.15, 1.15 - dist * 0.008))
+                pen = QPen(
+                    QColor(r, g, b, round(opacity * 255)),
+                    max(1.0, w_px * taper),
+                    Qt.PenStyle.SolidLine,
+                )
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
                 painter.setPen(pen)
                 painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+            elif mode is ViewerMode.PENCIL:
+                # Crisp dry graphite core with tight micro-grain (no bleeding!)
+                core_pen = QPen(QColor(r, g, b, round(opacity * 195)), max(1.0, w_px * 0.72))
+                core_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(core_pen)
+                painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+                dist = math.hypot(x1 - x0, y1 - y0)
+                steps = max(1, int(dist / 2.2))
+                jitter = max(0.25, w_px * 0.28)
+                painter.setPen(Qt.PenStyle.NoPen)
+                for i in range(steps + 1):
+                    t = i / steps
+                    cx = x0 + (x1 - x0) * t + random.uniform(-jitter, jitter)
+                    cy = y0 + (y1 - y0) * t + random.uniform(-jitter, jitter)
+                    alpha_p = round(opacity * random.randint(90, 175))
+                    painter.setBrush(QBrush(QColor(r, g, b, alpha_p)))
+                    painter.drawRect(QRectF(cx, cy, 1.0, 1.0))
+            elif mode is ViewerMode.MARKER:
+                # 45-degree angled chisel-tip highlighter polygon (uniform crisp edges)
+                half = max(2.0, w_px * 0.5)
+                ox, oy = half * 0.7071, -half * 0.7071
+                poly = QPolygonF(
+                    [
+                        QPointF(x0 - ox, y0 - oy),
+                        QPointF(x0 + ox, y0 + oy),
+                        QPointF(x1 + ox, y1 + oy),
+                        QPointF(x1 - ox, y1 - oy),
+                    ]
+                )
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(r, g, b, round(opacity * 165))))
+                painter.drawPolygon(poly)
+            elif mode is ViewerMode.BRUSH:
+                # Multi-bristle calligraphic brush (distinct parallel hair strokes, zero fog!)
+                dx, dy = x1 - x0, y1 - y0
+                dist = max(1e-3, math.hypot(dx, dy))
+                nx, ny = -dy / dist, dx / dist
+                bristles = 5 if w_px <= 12.0 else 7
+                half = w_px * 0.5
+                bw = max(1.0, (w_px / bristles) * 1.15)
+                painter.setPen(Qt.PenStyle.NoPen)
+                for bi in range(bristles):
+                    frac = (bi / max(1, bristles - 1)) * 2.0 - 1.0
+                    off = frac * half * 0.88
+                    alpha = round(opacity * (220 - abs(frac) * 70))
+                    bpen = QPen(QColor(r, g, b, alpha), bw)
+                    bpen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                    painter.setPen(bpen)
+                    painter.drawLine(
+                        QPointF(x0 + nx * off, y0 + ny * off),
+                        QPointF(x1 + nx * off, y1 + ny * off),
+                    )
+            elif mode is ViewerMode.SPRAY:
+                # Precision Gaussian airbrush micro-dots tightly centered near cursor
+                dist = math.hypot(x1 - x0, y1 - y0)
+                sigma = max(1.5, w_px * 0.24)
+                steps = max(1, int(dist / max(2.0, sigma * 0.55)))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(r, g, b, round(opacity * 165))))
+                dots = max(6, int(w_px * 0.55))
+                for i in range(steps + 1):
+                    t = i / steps
+                    cx, cy = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+                    for _ in range(dots):
+                        gx = max(-w_px * 0.5, min(w_px * 0.5, random.gauss(0.0, sigma)))
+                        gy = max(-w_px * 0.5, min(w_px * 0.5, random.gauss(0.0, sigma)))
+                        painter.drawEllipse(QPointF(cx + gx, cy + gy), 0.75, 0.75)
         finally:
             painter.end()
         self._refresh_paint_pixmap()
@@ -975,6 +1259,16 @@ class PdfCanvasView(QGraphicsView):
         if self._page_item is not None:
             self._page_item.set_interactive_zooming(False)
             self._page_item.update()
+        # Sync handle sizes & UI zoom widgets once smooth animation settles.
+        for stamp_item in self._stamp_items.values():
+            stamp_item.set_view_zoom(self._zoom_factor)
+        for meas_item in self._measurement_items.values():
+            meas_item.set_view_zoom(self._zoom_factor)
+        for annot_item in self._annotation_items.values():
+            annot_item.set_view_zoom(self._zoom_factor)
+        for red_item in self._redaction_items.values():
+            red_item.set_view_zoom(self._zoom_factor)
+        self.zoom_changed.emit(self._zoom_factor)
         self.viewport().update()
 
     def _on_smooth_zoom_tick(self) -> None:
@@ -989,7 +1283,7 @@ class PdfCanvasView(QGraphicsView):
             self._smooth_target_zoom = None
             self.zoom_at(target, self._smooth_anchor_vp, interactive=True)
             return
-        next_zoom = cur + (target - cur) * 0.42
+        next_zoom = cur + (target - cur) * 0.26
         self.zoom_at(next_zoom, self._smooth_anchor_vp, interactive=True)
 
     def zoom_at(
@@ -1033,15 +1327,16 @@ class PdfCanvasView(QGraphicsView):
         finally:
             self.setTransformationAnchor(prev_anchor)
 
-        self.zoom_changed.emit(clamped)
-        for stamp_item in self._stamp_items.values():
-            stamp_item.set_view_zoom(clamped)
-        for meas_item in self._measurement_items.values():
-            meas_item.set_view_zoom(clamped)
-        for annot_item in self._annotation_items.values():
-            annot_item.set_view_zoom(clamped)
-        for red_item in self._redaction_items.values():
-            red_item.set_view_zoom(clamped)
+        if not interactive:
+            self.zoom_changed.emit(clamped)
+            for stamp_item in self._stamp_items.values():
+                stamp_item.set_view_zoom(clamped)
+            for meas_item in self._measurement_items.values():
+                meas_item.set_view_zoom(clamped)
+            for annot_item in self._annotation_items.values():
+                annot_item.set_view_zoom(clamped)
+            for red_item in self._redaction_items.values():
+                red_item.set_view_zoom(clamped)
         self.viewport().update()
 
     def set_zoom(self, factor: float) -> None:
