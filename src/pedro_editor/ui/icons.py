@@ -68,6 +68,9 @@ _ICON_CATEGORY: dict[str, str] = {
     "fit_page": "view",
     "pages_panel": "file",
     "props_panel": "view",
+    "objects_list": "measure",
+    "underline_color": "danger",
+    "swap_colors": "neutral",
     "bookmarks_panel": "comment",
     "status_bar": "neutral",
     "fullscreen": "view",
@@ -344,6 +347,22 @@ _ICON_PATHS: dict[str, str] = {
         '<path d="M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14" fill="{tint}"/>'
         '<path d="M10 11v6M14 11v6" stroke="{accent}"/>'
     ),
+    "objects_list": (
+        '<rect x="3" y="4" width="18" height="16" rx="2" fill="{tint}"/>'
+        '<circle cx="7.5" cy="8.5" r="1.2" fill="{accent}" stroke="none"/>'
+        '<path d="M11 8.5h7" stroke="{ink}"/>'
+        '<circle cx="7.5" cy="12" r="1.2" fill="{accent}" stroke="none"/>'
+        '<path d="M11 12h7" stroke="{ink}"/>'
+        '<circle cx="7.5" cy="15.5" r="1.2" fill="{accent}" stroke="none"/>'
+        '<path d="M11 15.5h5" stroke="{ink}"/>'
+    ),
+    "underline_color": (
+        '<path d="M6 4v6a6 6 0 0 0 12 0V4" stroke="{ink}"/>'
+        '<path d="M4 20h16" stroke="{accent}" stroke-width="2.8"/>'
+    ),
+    "swap_colors": (
+        '<path d="M4 8h13l-3-3M20 16H7l3 3" stroke="{accent}" stroke-width="2"/>'
+    ),
     "calibrate": (
         '<rect x="2" y="7" width="20" height="10" rx="1.5" fill="{tint}" stroke="{accent}"/>'
         '<path d="M6 7v4M10 7v3M14 7v4M18 7v3"/>'
@@ -534,28 +553,42 @@ _ICON_PATHS: dict[str, str] = {
 
 
 @lru_cache(maxsize=256)
-def _render_icon_pixmap(name: str, ink: str, accent: str, tint: str, size: int) -> QPixmap:
+def _render_icon_pixmap(
+    name: str, ink: str, accent: str, tint: str, halo: str, size: int
+) -> QPixmap:
     body = _ICON_PATHS.get(name, _ICON_PATHS["viewer"])
-    svg = (
+    # Subtle contrasting outer halo pass makes thin vector strokes pop on light & dark toolbars.
+    halo_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
+        f'fill="none" stroke="{halo}" stroke-width="3.2" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        f"{body}</svg>"
+    )
+    halo_svg = (
+        halo_svg.replace("{ink}", halo).replace("{accent}", halo).replace("{tint}", "none")
+    )
+    fg_svg = (
         f"{_SVG_HEADER}{body}{_SVG_FOOTER}"
+        .replace('stroke-width="1.75"', 'stroke-width="1.9"')
         .replace("{ink}", ink)
         .replace("{accent}", accent)
         .replace("{tint}", tint)
     )
-    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
-    renderer.render(painter)
+    QSvgRenderer(QByteArray(halo_svg.encode("utf-8"))).render(painter)
+    QSvgRenderer(QByteArray(fg_svg.encode("utf-8"))).render(painter)
     painter.end()
     return pixmap
 
 
 def get_icon(name: str, *, dark: bool = False, size: int = 18) -> QIcon:
-    """Return a cached 3-color semantic vector SVG ``QIcon`` tinted for light or dark theme."""
-    ink = "#E6EAF2" if dark else "#1E293B"
+    """Return a cached 3-color vector SVG ``QIcon`` with a high-contrast outer outline."""
+    ink = "#F8FAFC" if dark else "#0F172A"
+    halo = "#0B1120" if dark else "#FFFFFF"
     cat = _ICON_CATEGORY.get(name, "neutral")
     acc_l, tint_l, acc_d, tint_d = _PALETTES[cat]
     accent = acc_d if dark else acc_l
     tint = tint_d if dark else tint_l
-    return QIcon(_render_icon_pixmap(name, ink, accent, tint, max(12, size)))
+    return QIcon(_render_icon_pixmap(name, ink, accent, tint, halo, max(12, size)))

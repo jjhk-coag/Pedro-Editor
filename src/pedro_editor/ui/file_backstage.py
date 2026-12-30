@@ -98,7 +98,7 @@ class FileBackstageView(QWidget):
         # Left crimson rail (PDF-XChange style)
         rail = QWidget()
         rail.setObjectName("backstageRail")
-        rail.setFixedWidth(226)
+        rail.setFixedWidth(258)
         rail_layout = QVBoxLayout(rail)
         rail_layout.setContentsMargins(8, 10, 8, 10)
         rail_layout.setSpacing(2)

@@ -29,6 +29,7 @@ from PySide6.QtGui import (
     QKeySequence,
     QMouseEvent,
     QShortcut,
+    QTextCharFormat,
     QUndoCommand,
     QUndoStack,
 )
@@ -62,6 +63,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTabBar,
     QTabWidget,
+    QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -99,6 +101,7 @@ from pedro_editor.core import (
     regular_polygon_points,
     resize_measurement_to_length,
 )
+from pedro_editor.ui.color_picker_widget import DualColorControl, show_color_menu_with_recents
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.icons import get_icon
 from pedro_editor.ui.preferences import AppPreferences
@@ -128,6 +131,23 @@ def _coerce_enum[EnumT: Enum](value: object, enum_cls: type[EnumT], fallback: En
         except ValueError:
             return fallback
     return fallback
+
+
+class _RichAnnotTextEdit(QTextEdit):
+    """QTextEdit exposing QLineEdit-compatible ``text()``, ``setText()`` and ``textEdited``."""
+
+    textEdited = Signal(str)  # noqa: N815
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptRichText(True)
+        self.textChanged.connect(lambda: self.textEdited.emit(self.toPlainText()))
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, value: str) -> None:  # noqa: N802
+        self.setPlainText(value)
 
 
 class _SmartDockWidget(QDockWidget):
@@ -278,6 +298,7 @@ class PdfViewerTab(QWidget):
             clipboard.dataChanged.connect(self._on_system_clipboard_changed)
 
         self.setAcceptDrops(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
         self._build_ui()
         if self._prefs is not None:
             saved_styles = self._prefs.get_tool_styles()
@@ -298,6 +319,11 @@ class PdfViewerTab(QWidget):
         self._undo_stack.push(_SessionSnapshotCommand(self, before, after, desc))
 
     def _apply_snapshot(self, snapshot: SessionSnapshot) -> None:
+        prev_pages = self._session.pages
+        prev_bookmarks = self._session.bookmarks
+        prev_uid = self._current_page_uid() if self._session.page_count > 0 else -1
+        prev_paint = self._session.get_paint_layer(prev_uid) if prev_uid >= 0 else None
+
         self._session.restore_snapshot(snapshot)
         if self._session.page_count > 0:
             self._current_page_index = min(self._current_page_index, self._session.page_count - 1)
@@ -307,14 +333,46 @@ class PdfViewerTab(QWidget):
         self._sync_scale_controls(self._session.default_calibration)
         self._canvas.set_calibration(self._session.default_calibration)
         self._canvas.set_unit(self._session.unit)
-        self._refresh_thumbnails()
-        self._refresh_bookmarks_list()
-        self._load_current_page()
+
+        new_uid = self._current_page_uid() if self._session.page_count > 0 else -1
+        pages_changed = snapshot.pages != prev_pages
+        if pages_changed:
+            self._refresh_thumbnails()
+        if snapshot.bookmarks != prev_bookmarks:
+            self._refresh_bookmarks_list()
+
+        # Instant Undo/Redo: reuse existing TiledPageItem when only overlays/paint changed!
+        if pages_changed or new_uid != prev_uid or self._canvas.page_item is None:
+            self._load_current_page()
+        else:
+            new_paint = self._session.get_paint_layer(new_uid)
+            if new_paint != prev_paint:
+                self._canvas.load_paint_layer(new_paint)
+            self._reload_current_page_overlays()
+
         self._update_doc_controls()
         self._update_edit_mode_ui()
         self._refresh_overlays_list()
         self._update_save_button_label()
         self._refresh_doc_info()
+
+    def _set_enabled_with_reason(
+        self,
+        target: object,
+        enabled: bool,
+        base_tip: str,
+        reason_key: str,
+    ) -> None:
+        setter = getattr(target, "setEnabled", None)
+        tip_setter = getattr(target, "setToolTip", None)
+        if callable(setter):
+            setter(bool(enabled))
+        if callable(tip_setter):
+            if enabled:
+                tip_setter(base_tip)
+            else:
+                reason = self._t(reason_key)
+                tip_setter(f"{base_tip}\n({self._t('disabled_reason_prefix')}: {reason})")
 
     # ------------------------------------------------------------------
     # UI construction
@@ -606,6 +664,9 @@ class PdfViewerTab(QWidget):
         self._v_props_btn = configure_large_ribbon_button(QToolButton(), icon_size=22)
         self._v_props_btn.setCheckable(True)
         self._v_props_btn.setChecked(False)
+        self._v_objects_btn = configure_large_ribbon_button(QToolButton(), icon_size=22)
+        self._v_objects_btn.setCheckable(True)
+        self._v_objects_btn.setChecked(False)
         self._v_bookmarks_btn = configure_large_ribbon_button(QToolButton(), icon_size=22)
         self._v_statusbar_btn = configure_large_ribbon_button(QToolButton(), icon_size=22)
         self._v_statusbar_btn.setCheckable(True)
@@ -614,6 +675,7 @@ class PdfViewerTab(QWidget):
         for b in (
             self._v_thumbs_btn,
             self._v_props_btn,
+            self._v_objects_btn,
             self._v_bookmarks_btn,
             self._v_statusbar_btn,
             self._reset_layout_btn,
@@ -717,22 +779,25 @@ class PdfViewerTab(QWidget):
         gc_paint_v.addLayout(pb_r1)
         pb_r2 = QHBoxLayout()
         pb_r2.setSpacing(3)
-        self._brush_color_btn = QToolButton()
-        self._brush_color_btn.setFixedSize(22, 22)
+        self._brush_dual_color = DualColorControl(
+            preferences=self._prefs,
+            lang=self._lang,
+        )
+        self._brush_color_btn = self._brush_dual_color._slot_btns[0]
         self._brush_size_lbl = QLabel()
-        self._brush_size_spin = QDoubleSpinBox()
-        self._brush_size_spin.setRange(0.5, 100.0)
-        self._brush_size_spin.setSingleStep(1.0)
-        self._brush_size_spin.setValue(2.5)
-        self._brush_size_spin.setSuffix(" pt")
-        self._brush_size_spin.setFixedWidth(68)
+        self._brush_size_spin = QSpinBox()
+        self._brush_size_spin.setRange(1, 120)
+        self._brush_size_spin.setSingleStep(1)
+        self._brush_size_spin.setValue(3)
+        self._brush_size_spin.setSuffix(" px")
+        self._brush_size_spin.setFixedWidth(82)
         self._brush_opacity_lbl = QLabel()
         self._brush_opacity_spin = QSpinBox()
         self._brush_opacity_spin.setRange(5, 100)
         self._brush_opacity_spin.setValue(85)
         self._brush_opacity_spin.setSuffix("%")
-        self._brush_opacity_spin.setFixedWidth(56)
-        pb_r2.addWidget(self._brush_color_btn)
+        self._brush_opacity_spin.setFixedWidth(72)
+        pb_r2.addWidget(self._brush_dual_color)
         pb_r2.addWidget(self._brush_size_lbl)
         pb_r2.addWidget(self._brush_size_spin)
         pb_r2.addWidget(self._brush_opacity_lbl)
@@ -904,11 +969,23 @@ class PdfViewerTab(QWidget):
             self._thumbs_dock, self._props_dock, Qt.Orientation.Horizontal
         )
         self._workspace.resizeDocks(
-            [self._thumbs_dock, self._props_dock], [200, 300], Qt.Orientation.Horizontal
+            [self._thumbs_dock, self._props_dock], [200, 332], Qt.Orientation.Horizontal
         )
 
         self._props_dock.setVisible(False)
         self._properties_panel.setVisible(False)
+
+        # Dedicated Active-Document Objects List dock (strictly tracks current tab!)
+        self._objects_panel = self._build_objects_panel()
+        self._objects_dock = _SmartDockWidget(QSize(260, 440), self._workspace)
+        self._objects_dock.setObjectName("objects_dock")
+        self._objects_dock.setAllowedAreas(dock_areas)
+        self._objects_dock.setFeatures(dock_features)
+        self._objects_dock.setWidget(self._objects_panel)
+        self._workspace.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._objects_dock)
+        self._objects_dock.setVisible(False)
+        self._objects_panel.setVisible(False)
+
         root.addWidget(self._workspace, stretch=1)
 
         # PDF-XChange style bottom Document Status Bar
@@ -1027,6 +1104,13 @@ class PdfViewerTab(QWidget):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(8)
+
+        self._props_empty_lbl = QLabel()
+        self._props_empty_lbl.setProperty("muted", True)
+        self._props_empty_lbl.setWordWrap(True)
+        self._props_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._props_empty_lbl.setContentsMargins(12, 24, 12, 24)
+        layout.addWidget(self._props_empty_lbl)
 
         # Scale & Measurement calibration
         self._scale_group = QGroupBox()
@@ -1155,7 +1239,8 @@ class PdfViewerTab(QWidget):
         self._annot_edit_group = QGroupBox()
         annot_form = QFormLayout(self._annot_edit_group)
         self._annot_text_lbl = QLabel()
-        self._annot_text_edit = QLineEdit()
+        self._annot_text_edit = _RichAnnotTextEdit()
+        self._annot_text_edit.setFixedHeight(78)
         annot_form.addRow(self._annot_text_lbl, self._annot_text_edit)
 
         self._annot_font_family_lbl = QLabel()
@@ -1193,9 +1278,13 @@ class PdfViewerTab(QWidget):
         uf = self._annot_underline_btn.font()
         uf.setUnderline(True)
         self._annot_underline_btn.setFont(uf)
+        self._annot_underline_color_btn = QToolButton()
+        self._annot_underline_color_btn.setIconSize(QSize(16, 16))
+        self._annot_underline_color_btn.setFixedSize(26, 24)
         style_layout.addWidget(self._annot_bold_btn)
         style_layout.addWidget(self._annot_italic_btn)
         style_layout.addWidget(self._annot_underline_btn)
+        style_layout.addWidget(self._annot_underline_color_btn)
         style_layout.addStretch(1)
         annot_form.addRow(self._annot_style_lbl, style_row)
 
@@ -1434,7 +1523,9 @@ class PdfViewerTab(QWidget):
         self._doc_tab_bar.currentChanged.connect(self.switch_document_tab)
         self._doc_tab_bar.tabCloseRequested.connect(self.close_tab)
         self._new_doc_tab_btn.clicked.connect(self._on_open_clicked)
-        self._brush_color_btn.clicked.connect(self._on_pick_brush_color)
+        self._brush_dual_color.active_color_changed.connect(self._on_brush_dual_color_changed)
+        self._annot_underline_color_btn.clicked.connect(self._on_pick_annot_underline_color)
+        self._canvas.inline_text_changed.connect(self._on_inline_text_changed)
         self._brush_size_spin.valueChanged.connect(self._on_brush_controls_changed)
         self._brush_opacity_spin.valueChanged.connect(self._on_brush_controls_changed)
         self._canvas.paint_layer_changed.connect(self._on_paint_layer_changed)
@@ -1469,6 +1560,7 @@ class PdfViewerTab(QWidget):
         )
         self._v_thumbs_btn.toggled.connect(self.set_thumbnails_visible)
         self._v_props_btn.toggled.connect(self.set_properties_visible)
+        self._v_objects_btn.toggled.connect(self.set_objects_visible)
         self._v_bookmarks_btn.clicked.connect(self._show_bookmarks_tab)
         self._v_statusbar_btn.toggled.connect(self._doc_status_bar.setVisible)
         self._fullscreen_btn.clicked.connect(self.fullscreen_requested.emit)
@@ -1677,6 +1769,28 @@ class PdfViewerTab(QWidget):
         self._toggle_thumbs_btn.setToolTip(self._t("viewer_toggle_thumbs"))
         self._toggle_props_btn.setText(self._t("viewer_toggle_props"))
         self._toggle_props_btn.setToolTip(self._t("viewer_toggle_props"))
+        self._props_empty_lbl.setText(self._t("props_empty_hint"))
+        self._annot_underline_color_btn.setToolTip(self._t("viewer_annot_underline_color"))
+        if hasattr(self, "_brush_dual_color"):
+            self._brush_dual_color.retranslate_ui(self._lang)
+        if hasattr(self, "_objects_dock"):
+            self._objects_dock.setWindowTitle(self._t("objects_dock_title"))
+            self._objects_search.setPlaceholderText(self._t("objects_search_placeholder"))
+            cur_f = self._objects_filter_combo.currentData()
+            self._objects_filter_combo.blockSignals(True)
+            self._objects_filter_combo.clear()
+            for fk, tk in (
+                ("all", "objects_filter_all"),
+                ("measurement", "objects_filter_meas"),
+                ("annotation", "objects_filter_annot"),
+                ("stamp", "objects_filter_stamp"),
+                ("redaction", "objects_filter_redact"),
+                ("flattened", "objects_filter_flat"),
+            ):
+                self._objects_filter_combo.addItem(self._t(tk), fk)
+            fi = self._objects_filter_combo.findData(cur_f)
+            self._objects_filter_combo.setCurrentIndex(fi if fi >= 0 else 0)
+            self._objects_filter_combo.blockSignals(False)
         self._reset_layout_btn.setText(self._t("viewer_reset_layout"))
         self._reset_layout_btn.setToolTip(self._t("viewer_reset_layout"))
         self._native_text_btn.setText(self._t("native_edit_text"))
@@ -1692,6 +1806,8 @@ class PdfViewerTab(QWidget):
         self._v_rot_r_btn.setText(self._t("view_rotate_right"))
         self._v_thumbs_btn.setText(self._t("viewer_toggle_thumbs"))
         self._v_props_btn.setText(self._t("viewer_toggle_props"))
+        self._v_objects_btn.setText(self._t("objects_dock_title"))
+        self._v_objects_btn.setToolTip(self._t("objects_dock_tip"))
         self._v_bookmarks_btn.setText(self._t("viewer_bookmarks_title"))
         self._v_statusbar_btn.setText(self._t("view_status_bar"))
         self._fullscreen_btn.setText(self._t("view_fullscreen"))
@@ -1957,6 +2073,8 @@ class PdfViewerTab(QWidget):
         self._v_rot_r_btn.setIcon(get_icon("rotate_right", dark=dark, size=22))
         self._v_thumbs_btn.setIcon(get_icon("pages_panel", dark=dark, size=22))
         self._v_props_btn.setIcon(get_icon("props_panel", dark=dark, size=22))
+        self._v_objects_btn.setIcon(get_icon("objects_list", dark=dark, size=22))
+        self._annot_underline_color_btn.setIcon(get_icon("underline_color", dark=dark, size=16))
         self._v_bookmarks_btn.setIcon(get_icon("bookmarks_panel", dark=dark, size=22))
         self._v_statusbar_btn.setIcon(get_icon("status_bar", dark=dark, size=22))
         self._fullscreen_btn.setIcon(get_icon("fullscreen", dark=dark, size=22))
@@ -2568,18 +2686,26 @@ class PdfViewerTab(QWidget):
         if not hasattr(self, "_brush_size_spin"):
             return
         st = self._canvas.get_paint_style()
-        r, g, b = (round(float(c) * 255) for c in st["color"])  # type: ignore[index]
-        self._brush_color_btn.setStyleSheet(
-            f"background-color: rgb({r},{g},{b}); border: 1px solid #64748B; border-radius: 4px;"
-        )
+        color_rgb = st["color"]  # type: ignore[assignment]
+        if hasattr(self, "_brush_dual_color"):
+            self._brush_dual_color.set_active_color(
+                (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]))  # type: ignore[index]
+            )
         self._brush_size_spin.blockSignals(True)
-        self._brush_size_spin.setValue(float(st["width"]))  # type: ignore[arg-type]
+        self._brush_size_spin.setValue(max(1, round(float(st["width"]))))  # type: ignore[arg-type]
         self._brush_size_spin.blockSignals(False)
         self._brush_opacity_spin.blockSignals(True)
         self._brush_opacity_spin.setValue(round(float(st["opacity"]) * 100))  # type: ignore[arg-type]
         self._brush_opacity_spin.blockSignals(False)
 
+    def _on_brush_dual_color_changed(self, rgb: object) -> None:
+        if isinstance(rgb, tuple) and len(rgb) == 3:
+            self._canvas.set_paint_style(color=(float(rgb[0]), float(rgb[1]), float(rgb[2])))
+
     def _on_pick_brush_color(self) -> None:
+        if hasattr(self, "_brush_dual_color"):
+            self._brush_dual_color._open_active_menu()
+            return
         st = self._canvas.get_paint_style()
         r, g, b = (round(float(c) * 255) for c in st["color"])  # type: ignore[index]
         chosen = QColorDialog.getColor(QColor(r, g, b), self)
@@ -2730,7 +2856,7 @@ class PdfViewerTab(QWidget):
         self.set_thumbnails_visible(True)
         self.set_properties_visible(True)
         self._workspace.resizeDocks(
-            [self._thumbs_dock, self._props_dock], [200, 300], Qt.Orientation.Horizontal
+            [self._thumbs_dock, self._props_dock], [200, 332], Qt.Orientation.Horizontal
         )
 
     def set_thumbnails_visible(self, visible: bool) -> None:
@@ -3417,7 +3543,16 @@ class PdfViewerTab(QWidget):
             return
         page = self._session.get_pymupdf_page(self._current_page_index)
         page_uid = self._session.page_uid_at(self._current_page_index)
-        self._canvas.set_page(page, self._doc_key(), self._current_page_index, self._tile_cache)
+        entry = self._session.pages[self._current_page_index]
+        self._canvas.set_page(
+            page,
+            self._doc_key(),
+            self._current_page_index,
+            self._tile_cache,
+            doc_path=self._session.path,
+            source_page_index=entry.source_index,
+            page_rotation=entry.effective_rotation,
+        )
         self._canvas.load_paint_layer(self._session.get_paint_layer(page_uid))
         self._reload_current_page_overlays()
 
@@ -3577,19 +3712,178 @@ class PdfViewerTab(QWidget):
             item = QListWidgetItem(f"P{page_num} | redact: {label}{tags}")
             item.setData(Qt.ItemDataRole.UserRole, ("redaction", red.uid))
             self._overlays_list.addItem(item)
+        if hasattr(self, "_objects_list"):
+            self._refresh_objects_dock()
+
+    def _build_objects_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
+        top = QHBoxLayout()
+        top.setSpacing(4)
+        self._objects_filter_combo = QComboBox()
+        self._objects_filter_combo.currentIndexChanged.connect(self._refresh_objects_dock)
+        self._objects_search = QLineEdit()
+        self._objects_search.textChanged.connect(self._refresh_objects_dock)
+        top.addWidget(self._objects_filter_combo)
+        top.addWidget(self._objects_search, stretch=1)
+        layout.addLayout(top)
+        self._objects_list = QListWidget()
+        self._objects_list.itemClicked.connect(self._on_objects_list_clicked)
+        self._objects_list.itemDoubleClicked.connect(self._on_overlay_list_double_clicked)
+        layout.addWidget(self._objects_list, stretch=1)
+        return panel
+
+    def set_objects_visible(self, visible: bool) -> None:
+        """Show or hide the Active-Document Objects List dock."""
+        self._objects_panel.setVisible(visible)
+        self._objects_dock.setVisible(visible)
+        if visible:
+            self._refresh_objects_dock()
+
+    def _refresh_objects_dock(self) -> None:
+        if not hasattr(self, "_objects_list"):
+            return
+        self._objects_list.clear()
+        kind_filter = self._objects_filter_combo.currentData() or "all"
+        needle = self._objects_search.text().strip().lower()
+
+        def _push(kind: str, page_num: int, label: str, uid: int, tags: str = "") -> None:
+            if kind_filter != "all" and kind_filter != kind:
+                return
+            text = f"P{page_num} | {kind}: {label}{tags}"
+            if needle and needle not in text.lower():
+                return
+            it = QListWidgetItem(text)
+            it.setData(Qt.ItemDataRole.UserRole, (kind, uid))
+            self._objects_list.addItem(it)
+
+        for meas in self._session.all_measurements():
+            di = self._session.display_index_for_uid(meas.page_uid)
+            pn = (di + 1) if di is not None else meas.spec.page_number
+            val = evaluate_measurement(meas.spec)
+            _push(
+                "measurement",
+                pn,
+                val.formatted,
+                meas.uid,
+                self._meta_tags(meas.locked, meas.group_id),
+            )
+        for ann in self._session.all_annotations():
+            di = self._session.display_index_for_uid(ann.page_uid)
+            pn = (di + 1) if di is not None else ann.spec.page_number
+            lbl = ann.spec.text[:28] if ann.spec.text else ann.spec.kind.value
+            _push(
+                "annotation",
+                pn,
+                lbl,
+                ann.uid,
+                self._meta_tags(ann.locked, ann.group_id),
+            )
+        for st in self._session.all_stamps():
+            di = self._session.display_index_for_uid(st.page_uid)
+            pn = (di + 1) if di is not None else st.spec.placement.page_number
+            _push(
+                "stamp",
+                pn,
+                _stamp_display_label(st.spec, self._lang),
+                st.uid,
+                self._meta_tags(st.locked, st.group_id),
+            )
+        for red in self._session.all_redactions():
+            di = self._session.display_index_for_uid(red.page_uid)
+            pn = (di + 1) if di is not None else red.spec.page_number
+            _push(
+                "redaction",
+                pn,
+                red.spec.overlay_text or "REDACT",
+                red.uid,
+                self._meta_tags(red.locked, red.group_id),
+            )
+        for fo in self._session.all_flattened_overlays():
+            di = self._session.display_index_for_uid(fo.page_uid)
+            pn = (di + 1) if di is not None else 1
+            _push("flattened", pn, f"{fo.kind} #{fo.uid}", fo.uid, " [FLAT]")
+
+    def _on_objects_list_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, tuple) or len(data) != 2:
+            return
+        kind, uid = data
+        if kind == "flattened":
+            return
+        entry = self._session._lookup_entry(kind, uid)
+        if entry is not None:
+            di = self._session.display_index_for_uid(entry.page_uid)
+            if di is not None and di != self._current_page_index:
+                self.go_to_page(di)
+        self._canvas.select_overlay(kind, uid)
+
+    def _on_inline_text_changed(self, uid: int, plain: str, html: str) -> None:
+        entry = self._session.get_annotation(uid)
+        if entry is None:
+            return
+        updated = replace(entry.spec, text=plain, rich_html=html)
+        self._session.update_annotation(uid, updated)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_annotation_overlay(uid, updated)
+        self._update_save_button_label()
+
+    def _on_pick_annot_underline_color(self) -> None:
+        if self._editing_target is None or self._editing_target[0] != "annotation":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_annotation(uid)
+        if entry is None:
+            return
+        cur = entry.spec.underline_color or entry.spec.color
+
+        def _picked(rgb: tuple[float, float, float]) -> None:
+            fmt = QTextCharFormat()
+            fmt.setFontUnderline(True)
+            fmt.setUnderlineColor(QColor.fromRgbF(rgb[0], rgb[1], rgb[2]))
+            res = self._canvas.apply_inline_char_format(fmt)
+            if res is not None:
+                return
+            if self._annot_text_edit.textCursor().hasSelection():
+                c = self._annot_text_edit.textCursor()
+                c.mergeCharFormat(fmt)
+                self._annot_text_edit.setTextCursor(c)
+                updated = replace(
+                    entry.spec,
+                    text=self._annot_text_edit.toPlainText(),
+                    rich_html=self._annot_text_edit.toHtml(),
+                )
+            else:
+                updated = replace(entry.spec, underline=True, underline_color=rgb)
+            before = self._session.capture_snapshot()
+            self._session.update_annotation(uid, updated)
+            if entry.page_uid == self._current_page_uid():
+                self._canvas.update_annotation_overlay(uid, updated)
+            self._push_snapshot(before, "Set underline color")
+            self._update_save_button_label()
+
+        show_color_menu_with_recents(
+            self._annot_underline_color_btn, cur, self._prefs, self._lang, _picked
+        )
 
     def _update_edit_mode_ui(self) -> None:
         self._meas_edit_group.setVisible(False)
         self._annot_edit_group.setVisible(False)
         self._redact_edit_group.setVisible(False)
+        self._props_empty_lbl.setVisible(False)
         if self._editing_target is None:
             title = self._t("viewer_props_title")
             self._props_title_label.setText(title)
             self._props_dock.setWindowTitle(title)
             self._edit_banner.setVisible(False)
-            self._scale_group.setVisible(True)
-            self._stamp_group.setVisible(True)
-            self._overlays_group.setVisible(True)
+            self._scale_group.setVisible(False)
+            self._overlays_group.setVisible(False)
+            is_stamp_mode = self._canvas.mode is ViewerMode.STAMP
+            self._stamp_group.setVisible(is_stamp_mode)
+            if not is_stamp_mode and self._selected_native_obj is None:
+                self._props_empty_lbl.setVisible(True)
             return
 
         kind, uid = self._editing_target
@@ -4409,24 +4703,38 @@ class PdfViewerTab(QWidget):
 
     def _build_context_menu(self, keys: list[tuple[str, int]]) -> QMenu:
         menu = QMenu(self)
+        menu.setToolTipsVisible(True)
         act_props = menu.addAction(self._t("viewer_ctx_properties"))
+        self._set_enabled_with_reason(
+            act_props,
+            bool(keys),
+            self._t("viewer_ctx_properties"),
+            "reason_no_selection",
+        )
         if keys:
             k0, u0 = keys[0]
             act_props.triggered.connect(lambda: self.edit_element(k0, u0))
-        else:
-            act_props.setEnabled(False)
 
         menu.addSeparator()
         act_copy = menu.addAction(self._t("viewer_copy"))
-        act_copy.setEnabled(bool(keys))
+        self._set_enabled_with_reason(
+            act_copy, bool(keys), self._t("viewer_copy"), "reason_no_selection"
+        )
         act_copy.triggered.connect(self.copy_selected)
         act_dup = menu.addAction(self._t("viewer_duplicate"))
-        act_dup.setEnabled(bool(keys))
+        self._set_enabled_with_reason(
+            act_dup, bool(keys), self._t("viewer_duplicate"), "reason_no_selection"
+        )
         act_dup.triggered.connect(self.duplicate_selected)
 
         menu.addSeparator()
         act_group = menu.addAction(self._t("viewer_group_btn"))
-        act_group.setEnabled(len(keys) >= 2)
+        self._set_enabled_with_reason(
+            act_group,
+            len(keys) >= 2,
+            self._t("viewer_group_btn"),
+            "reason_need_two_items",
+        )
         act_group.triggered.connect(self.group_selected)
 
         has_group = any(
@@ -4434,15 +4742,25 @@ class PdfViewerTab(QWidget):
             for k, u in keys
         )
         act_ungroup = menu.addAction(self._t("viewer_ungroup_btn"))
-        act_ungroup.setEnabled(has_group)
+        self._set_enabled_with_reason(
+            act_ungroup,
+            has_group,
+            self._t("viewer_ungroup_btn"),
+            "reason_not_grouped",
+        )
         act_ungroup.triggered.connect(self.ungroup_selected)
 
         all_locked = bool(keys) and all(self._session.is_locked(k, u) for k, u in keys)
         lock_key = "viewer_ctx_unlock" if all_locked else "viewer_ctx_lock"
         act_lock = menu.addAction(self._t(lock_key))
+        self._set_enabled_with_reason(
+            act_lock, bool(keys), self._t(lock_key), "reason_no_selection"
+        )
         act_lock.triggered.connect(self.toggle_lock_selected)
 
         layer_menu = menu.addMenu(self._t("viewer_ctx_layer"))
+        layer_menu.setToolTipsVisible(True)
+        layer_menu.setEnabled(bool(keys))
         for label_key, z_action in (
             ("viewer_z_front", "front"),
             ("viewer_z_forward", "forward"),
@@ -4450,13 +4768,20 @@ class PdfViewerTab(QWidget):
             ("viewer_z_back", "back"),
         ):
             act = layer_menu.addAction(self._t(label_key))
+            self._set_enabled_with_reason(
+                act, bool(keys), self._t(label_key), "reason_no_selection"
+            )
             act.triggered.connect(
                 lambda _checked=False, a=z_action: self.change_selected_z_order(a)
             )
 
         menu.addSeparator()
+        can_del = any(not self._session.is_locked(k, u) for k, u in keys)
+        del_reason = "reason_locked" if keys and not can_del else "reason_no_selection"
         act_del = menu.addAction(self._t("viewer_delete_overlay"))
-        act_del.setEnabled(any(not self._session.is_locked(k, u) for k, u in keys))
+        self._set_enabled_with_reason(
+            act_del, can_del, self._t("viewer_delete_overlay"), del_reason
+        )
         act_del.triggered.connect(self._on_delete_selected_overlay)
         return menu
 
@@ -4520,18 +4845,44 @@ class PdfViewerTab(QWidget):
         if entry is None:
             return
         fam = self._annot_font_family_combo.currentData()
+        fam_str = str(fam) if fam else "Arial"
+        font_sz = float(self._annot_font_spin.value())
+        is_bold = self._annot_bold_btn.isChecked()
+        is_italic = self._annot_italic_btn.isChecked()
+        is_under = self._annot_underline_btn.isChecked()
         align_data = self._annot_align_combo.currentData()
         align = _coerce_enum(align_data, TextAlign, entry.spec.text_align)
         ls_data = self._annot_line_style_combo.currentData()
         lstyle = _coerce_enum(ls_data, LineStyle, entry.spec.line_style)
+
+        # Partial rich-text formatting if user selected a substring in preview or Properties box
+        sel_fmt = QTextCharFormat()
+        sel_fmt.setFontFamilies([fam_str])
+        sel_fmt.setFontPointSize(font_sz)
+        sel_fmt.setFontWeight(700 if is_bold else 400)
+        sel_fmt.setFontItalic(is_italic)
+        sel_fmt.setFontUnderline(is_under)
+        inline_res = self._canvas.apply_inline_char_format(sel_fmt)
+        rich_html = entry.spec.rich_html
+        plain_text = self._annot_text_edit.text()
+        if inline_res is not None:
+            _u, plain_text, rich_html = inline_res
+        elif self._annot_text_edit.textCursor().hasSelection():
+            cur = self._annot_text_edit.textCursor()
+            cur.mergeCharFormat(sel_fmt)
+            self._annot_text_edit.setTextCursor(cur)
+            plain_text = self._annot_text_edit.toPlainText()
+            rich_html = self._annot_text_edit.toHtml()
+
         updated = replace(
             entry.spec,
-            text=self._annot_text_edit.text(),
-            font_family=str(fam) if fam else "Arial",
-            font_size=float(self._annot_font_spin.value()),
-            bold=self._annot_bold_btn.isChecked(),
-            italic=self._annot_italic_btn.isChecked(),
-            underline=self._annot_underline_btn.isChecked(),
+            text=plain_text,
+            rich_html=rich_html,
+            font_family=fam_str,
+            font_size=font_sz,
+            bold=is_bold,
+            italic=is_italic,
+            underline=is_under,
             text_align=align,
             line_style=lstyle,
             rotation=float(self._annot_rot_spin.value()),

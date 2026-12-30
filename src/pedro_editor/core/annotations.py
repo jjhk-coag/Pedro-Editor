@@ -95,8 +95,12 @@ class AnnotationSpec:
     author: str | None = None
     sides: int = 0
     custom_shape_name: str | None = None
+    rich_html: str | None = None
+    underline_color: tuple[float, float, float] | None = None
 
     def __post_init__(self) -> None:
+        if self.underline_color is not None:
+            _validate_color(self.underline_color, "underline_color")
         if isinstance(self.page_number, bool) or self.page_number < 1:
             raise InvalidInputError(f"page_number must be >= 1, got {self.page_number!r}")
         x = _validate_finite(self.x, "x")
@@ -398,6 +402,12 @@ def apply_annotations(
                 )
                 fontname = _pdf_font_name(spec.bold, spec.italic)
                 align = _pdf_text_align(spec.text_align)
+                if spec.rich_html and hasattr(page, "insert_htmlbox"):
+                    if fill is not None:
+                        page.draw_rect(rect, color=spec.color, fill=fill, width=spec.line_width)
+                    page.insert_htmlbox(rect, spec.rich_html)
+                    applied += 1
+                    continue
                 annot = page.add_freetext_annot(
                     rect,
                     spec.text or " ",
