@@ -364,12 +364,12 @@ def _render_text_stamp(spec: StampSpec, px_w: int, px_h: int) -> Image.Image:
     outer_stroke = max(2, round(min(px_w, px_h) * 0.032))
     inner_stroke = max(1, round(outer_stroke * 0.45))
     gap = max(2, round(outer_stroke * 1.4))
-    outer_pad = max(1, outer_stroke // 2 + 1)
+    outer_pad = 0
     radius_outer = max(4, round(min(px_w, px_h) * 0.08))
     radius_inner = max(2, radius_outer - gap)
 
     draw.rounded_rectangle(
-        [outer_pad, outer_pad, px_w - outer_pad - 1, px_h - outer_pad - 1],
+        [0, 0, px_w - 1, px_h - 1],
         radius=radius_outer,
         fill=subtle_fill,
         outline=ink,

@@ -498,7 +498,9 @@ def test_smooth_zoom_zero_partial_overwrite_zero_drift_and_predicted_hd_rect(
             )
             canvas.wheelEvent(we)
 
-        assert req_calls, "wheelEvent should submit predicted destination HD viewport request"
+        assert canvas._hd_request_timer.isActive()
+        canvas._dispatch_coalesced_hd()
+        assert len(req_calls) == 1, "coalesced HD timer should submit one predicted request"
         assert not canvas._hd_refine_timer.isActive()
 
         for _ in range(25):
