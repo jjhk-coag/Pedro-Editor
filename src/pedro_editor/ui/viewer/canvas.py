@@ -217,6 +217,8 @@ class ViewerMode(StrEnum):
     CUSTOM_SHAPE = "custom_shape"
     NOTE = "note"
     REDACT = "redact"
+    DETECT_TEXT_AREA = "detect_text_area"
+    DETECT_OBJECTS_AREA = "detect_objects_area"
 
 
 def quantize_zoom(zoom: float) -> float:
@@ -1007,6 +1009,10 @@ class PdfCanvasView(QGraphicsView):
     native_object_selected = Signal(object)
     native_object_changed = Signal(object)
     native_object_copy_requested = Signal(object)
+    native_object_convert_requested = Signal(object)
+    native_object_context_menu_requested = Signal(object, object)
+    native_area_selected = Signal(object, object)
+    native_area_cancelled = Signal()
     inline_text_changed = Signal(int, str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1045,6 +1051,10 @@ class PdfCanvasView(QGraphicsView):
         self._flattened_items: list[QGraphicsItem] = []
         self._native_items: dict[str, NativeObjectOverlayItem] = {}
         self._native_objects_visible = False
+        self._native_area_dragging: bool = False
+        self._native_area_origin: Point2D | None = None
+        self._native_area_preview_item: QGraphicsRectItem | None = None
+        self._native_region_item: QGraphicsRectItem | None = None
         self._syncing_selection = False
         self._pdf_renderer = AsyncPdfViewportRenderer(self)
         self._pdf_renderer.viewport_ready.connect(self._on_hd_viewport_ready)
@@ -2448,6 +2458,39 @@ class PdfCanvasView(QGraphicsView):
     # Drafting helpers
     # ------------------------------------------------------------------
 
+    def _clear_native_area_preview(self) -> None:
+        self._native_area_dragging = False
+        self._native_area_origin = None
+        if self._native_area_preview_item is not None:
+            self._scene.removeItem(self._native_area_preview_item)
+            self._native_area_preview_item = None
+
+    def _update_native_area_preview(self, p0: Point2D, p1: Point2D) -> None:
+        x0, y0 = min(p0.x, p1.x), min(p0.y, p1.y)
+        w, h = max(1.0, abs(p1.x - p0.x)), max(1.0, abs(p1.y - p0.y))
+        is_text = self._mode is ViewerMode.DETECT_TEXT_AREA
+        accent = QColor(8, 145, 178) if is_text else QColor(37, 99, 235)
+        if self._native_area_preview_item is None:
+            rect_item = QGraphicsRectItem()
+            pen = QPen(accent, 1.8, Qt.PenStyle.DashLine)
+            pen.setCosmetic(True)
+            rect_item.setPen(pen)
+            rect_item.setBrush(QBrush(QColor(accent.red(), accent.green(), accent.blue(), 32)))
+            rect_item.setZValue(45.0)
+            rect_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self._scene.addItem(rect_item)
+            self._native_area_preview_item = rect_item
+        self._native_area_preview_item.setRect(QRectF(x0, y0, w, h))
+        self.show_hud(QPointF(x0, y0), f"{w:.0f} × {h:.0f} pt")
+
+    def _clamp_scene_point_to_page(self, scene_pos: QPointF) -> Point2D | None:
+        if self._page_item is None:
+            return None
+        r = self._page_item.boundingRect()
+        cx = max(float(r.left()), min(float(r.right()), float(scene_pos.x())))
+        cy = max(float(r.top()), min(float(r.bottom()), float(scene_pos.y())))
+        return Point2D(cx, cy)
+
     def cancel_draft(self) -> None:
         """Discard any in-progress calibration or measurement draft."""
         self._draft_points.clear()
@@ -2455,6 +2498,7 @@ class PdfCanvasView(QGraphicsView):
         self._highlight_snap_ctrl = False
         self._shape_dragging = False
         self._pencil_drawing = False
+        self._clear_native_area_preview()
         self._clear_draft_preview()
         self.clear_snap_guides()
         self.hide_hud()
@@ -2477,6 +2521,16 @@ class PdfCanvasView(QGraphicsView):
             for ov in store.values():
                 if ov.cancel_active_interaction():
                     cancelled = True
+
+        if self._native_area_dragging:
+            self._clear_native_area_preview()
+            cancelled = True
+
+        if self._mode in (ViewerMode.DETECT_TEXT_AREA, ViewerMode.DETECT_OBJECTS_AREA):
+            self._mode = ViewerMode.SELECT
+            self._apply_mode_cursor()
+            self.native_area_cancelled.emit()
+            cancelled = True
 
         if self._draft_points or self._highlight_drawing:
             self.cancel_draft()
@@ -2849,6 +2903,15 @@ class PdfCanvasView(QGraphicsView):
         if self._mode in (ViewerMode.SELECT, ViewerMode.PAN):
             if event.button() == Qt.MouseButton.RightButton and self._mode is ViewerMode.SELECT:
                 hit_item = self.itemAt(event.position().toPoint())
+                if isinstance(hit_item, NativeObjectOverlayItem):
+                    hit_item.setSelected(True)
+                    self._on_native_item_selected(hit_item.native_obj)
+                    self.native_object_context_menu_requested.emit(
+                        event.globalPosition().toPoint(),
+                        hit_item.native_obj,
+                    )
+                    event.accept()
+                    return
                 if hit_item is not None:
                     data = hit_item.data(0)
                     if (
@@ -2863,6 +2926,24 @@ class PdfCanvasView(QGraphicsView):
                     self.context_menu_requested.emit(event.globalPosition().toPoint(), keys)
                     event.accept()
                     return
+            super().mousePressEvent(event)
+            return
+
+        if self._mode in (ViewerMode.DETECT_TEXT_AREA, ViewerMode.DETECT_OBJECTS_AREA):
+            if event.button() == Qt.MouseButton.RightButton:
+                self.cancel_active_interactions()
+                event.accept()
+                return
+            if event.button() == Qt.MouseButton.LeftButton:
+                pt_area = self._clamp_scene_point_to_page(
+                    self.mapToScene(event.position().toPoint())
+                )
+                if pt_area is not None:
+                    self._native_area_dragging = True
+                    self._native_area_origin = pt_area
+                    self._update_native_area_preview(pt_area, pt_area)
+                event.accept()
+                return
             super().mousePressEvent(event)
             return
 
@@ -3161,15 +3242,32 @@ class PdfCanvasView(QGraphicsView):
         for item in self._native_items.values():
             self._scene.removeItem(item)
         self._native_items.clear()
+        if self._native_region_item is not None:
+            self._scene.removeItem(self._native_region_item)
+            self._native_region_item = None
         self._native_objects_visible = False
 
     def set_native_objects(
         self,
         objects: Sequence[NativePdfObject],
         edits: dict[str, NativeObjectEdit] | None = None,
+        *,
+        region_rect: tuple[float, float, float, float] | None = None,
     ) -> None:
         """Display interactive dashed overlays for detected native PDF objects."""
         self.clear_native_objects()
+        if region_rect is not None:
+            rx0, ry0, rx1, ry1 = region_rect
+            rw, rh = max(2.0, abs(rx1 - rx0)), max(2.0, abs(ry1 - ry0))
+            region = QGraphicsRectItem(QRectF(min(rx0, rx1), min(ry0, ry1), rw, rh))
+            rpen = QPen(QColor(8, 145, 178, 175), 1.4, Qt.PenStyle.DashDotLine)
+            rpen.setCosmetic(True)
+            region.setPen(rpen)
+            region.setBrush(QBrush(QColor(8, 145, 178, 12)))
+            region.setZValue(2.6)
+            region.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self._scene.addItem(region)
+            self._native_region_item = region
         if not objects:
             return
         self._native_objects_visible = True
@@ -3182,6 +3280,7 @@ class PdfCanvasView(QGraphicsView):
                 on_selected=self._on_native_item_selected,
                 on_changed=self._on_native_item_changed,
                 on_copy=self._on_native_item_copy,
+                on_convert=self._on_native_item_convert,
             )
             self._scene.addItem(item)
             self._native_items[obj.obj_id] = item
@@ -3195,11 +3294,20 @@ class PdfCanvasView(QGraphicsView):
     def _on_native_item_copy(self, obj: NativePdfObject) -> None:
         self.native_object_copy_requested.emit(obj)
 
+    def _on_native_item_convert(self, obj: NativePdfObject) -> None:
+        self.native_object_convert_requested.emit(obj)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Update live drafting rubber-band geometry under the cursor (Ctrl snaps 30°)."""
         cursor_scene_pt = self.mapToScene(event.position().toPoint())
         self.cursor_coords_changed.emit(float(cursor_scene_pt.x()), float(cursor_scene_pt.y()))
         self._update_brush_cursor(cursor_scene_pt)
+        if self._native_area_dragging and self._native_area_origin is not None:
+            cur = self._clamp_scene_point_to_page(cursor_scene_pt)
+            if cur is not None:
+                self._update_native_area_preview(self._native_area_origin, cur)
+            event.accept()
+            return
         if self._middle_panning and self._middle_pan_last_pos is not None:
             delta = event.position() - self._middle_pan_last_pos
             self._middle_pan_last_pos = event.position()
@@ -3283,6 +3391,21 @@ class PdfCanvasView(QGraphicsView):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Restore drag mode after middle-mouse panning or finalize freehand highlight."""
+        if event.button() == Qt.MouseButton.LeftButton and self._native_area_dragging:
+            origin = self._native_area_origin
+            mode = self._mode
+            end_pt = self._clamp_scene_point_to_page(
+                self.mapToScene(event.position().toPoint())
+            )
+            self._clear_native_area_preview()
+            self.hide_hud()
+            if origin is not None and end_pt is not None:
+                x0, y0 = min(origin.x, end_pt.x), min(origin.y, end_pt.y)
+                x1, y1 = max(origin.x, end_pt.x), max(origin.y, end_pt.y)
+                if (x1 - x0) >= 4.0 and (y1 - y0) >= 4.0:
+                    self.native_area_selected.emit(mode, (x0, y0, x1, y1))
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._painting_active:
             self._spray_timer.stop()
             finished = self._current_active_stroke()
@@ -3612,14 +3735,22 @@ class NativeObjectOverlayItem(QGraphicsRectItem):
         on_selected: object = None,
         on_changed: object = None,
         on_copy: object = None,
+        on_convert: object = None,
     ) -> None:
         r = edit.new_rect if edit is not None else obj.rect
-        super().__init__(QRectF(r[0], r[1], max(4.0, r[2] - r[0]), max(4.0, r[3] - r[1])))
+        raw_w = r[2] - r[0]
+        raw_h = r[3] - r[1]
+        bx = r[0] - (4.0 - raw_w * 0.5) if raw_w < 8.0 else r[0]
+        by = r[1] - (4.0 - raw_h * 0.5) if raw_h < 8.0 else r[1]
+        bw = max(8.0, raw_w)
+        bh = max(8.0, raw_h)
+        super().__init__(QRectF(bx, by, bw, bh))
         self.native_obj = obj
         self.native_edit = edit
         self._on_selected = on_selected
         self._on_changed = on_changed
         self._on_copy = on_copy
+        self._on_convert = on_convert
         self._drag_start_rect = self.rect()
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, False)
@@ -3641,11 +3772,11 @@ class NativeObjectOverlayItem(QGraphicsRectItem):
             accent = QColor(220, 38, 38)
             self.setBrush(QBrush(QColor(220, 38, 38, 55)))
         elif self.isSelected():
-            self.setBrush(QBrush(QColor(accent.red(), accent.green(), accent.blue(), 38)))
+            self.setBrush(QBrush(QColor(accent.red(), accent.green(), accent.blue(), 42)))
         else:
-            self.setBrush(QBrush(QColor(accent.red(), accent.green(), accent.blue(), 16)))
+            self.setBrush(QBrush(QColor(accent.red(), accent.green(), accent.blue(), 18)))
 
-        pen = QPen(accent, 1.4 if self.isSelected() else 1.0, Qt.PenStyle.DashLine)
+        pen = QPen(accent, 1.8 if self.isSelected() else 1.2, Qt.PenStyle.DashLine)
         pen.setCosmetic(True)
         self.setPen(pen)
 
@@ -3657,6 +3788,19 @@ class NativeObjectOverlayItem(QGraphicsRectItem):
     ) -> None:
         self._update_style()
         super().paint(painter, option, widget)
+        if self.native_obj.kind is NativeObjectKind.VECTOR and len(self.native_obj.points) >= 2:
+            vpen = QPen(QColor(5, 150, 105), 2.0 if self.isSelected() else 1.4)
+            vpen.setCosmetic(True)
+            painter.setPen(vpen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            pts = [QPointF(px, py) for px, py in self.native_obj.points]
+            if self.native_obj.shape_kind == "polygon" and len(pts) >= 3:
+                painter.drawPolygon(QPolygonF(pts))
+            else:
+                path = QPainterPath(pts[0])
+                for pt in pts[1:]:
+                    path.lineTo(pt)
+                painter.drawPath(path)
         if self.native_edit is None:
             return
         r = self.rect()
@@ -3686,5 +3830,7 @@ class NativeObjectOverlayItem(QGraphicsRectItem):
 
     def mouseDoubleClickEvent(self, event: object) -> None:  # noqa: N802
         super().mouseDoubleClickEvent(event)  # type: ignore[arg-type]
-        if callable(self._on_copy):
+        if callable(self._on_convert):
+            self._on_convert(self.native_obj)
+        elif callable(self._on_copy):
             self._on_copy(self.native_obj)
