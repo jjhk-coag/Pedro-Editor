@@ -33,6 +33,7 @@ def _shortcut_rows(lang: str) -> list[tuple[str, str]]:
         ("Ctrl + Drag", tr("sc_grid_snap", lang)),
         ("Shift + Drag", tr("sc_edge_snap", lang)),
         ("Shift + Rotate", tr("sc_rot_snap", lang)),
+        ("Ctrl + Rotate", tr("sc_rot_snap_global", lang)),
         ("V / H", tr("sc_mode_nav", lang)),
         ("D / P / A", tr("sc_mode_measure", lang)),
         ("S / T / M / R", tr("sc_mode_annotate", lang)),

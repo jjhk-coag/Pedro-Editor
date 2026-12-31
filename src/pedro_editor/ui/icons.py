@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
@@ -16,15 +16,16 @@ _SVG_HEADER = (
 _SVG_FOOTER = "</svg>"
 
 # Category palettes: (accent_light, tint_light, accent_dark, tint_dark)
+# Muted Office / PDF-XChange / CAD tones (non-neon).
 _PALETTES: dict[str, tuple[str, str, str, str]] = {
-    "file": ("#C27803", "#FEF3C7", "#F59E0B", "#451A03"),
-    "view": ("#2563EB", "#DBEAFE", "#60A5FA", "#1E3A5F"),
-    "comment": ("#D97706", "#FEF3C7", "#FBBF24", "#451A03"),
-    "measure": ("#059669", "#D1FAE5", "#34D399", "#064E3B"),
-    "brush": ("#7C3AED", "#EDE9FE", "#A78BFA", "#2E1065"),
-    "danger": ("#DC2626", "#FEE2E2", "#F87171", "#450A0A"),
-    "native": ("#0891B2", "#CFFAFE", "#22D3EE", "#164E63"),
-    "neutral": ("#475569", "#E2E8F0", "#94A3B8", "#334155"),
+    "file": ("#9A5B13", "#F6EBD8", "#D49B4B", "#3A2C18"),
+    "view": ("#1E528E", "#E1ECF7", "#6CA0DC", "#1C2E45"),
+    "comment": ("#A6631B", "#F7EBD9", "#D9A05B", "#3B2B17"),
+    "measure": ("#1B6B4F", "#DFEFE8", "#5BA88A", "#173329"),
+    "brush": ("#5B438C", "#EAE5F5", "#9B86C4", "#29213B"),
+    "danger": ("#A82C2C", "#F6E2E2", "#D46A6A", "#3D1D1D"),
+    "native": ("#1D6B7A", "#DFEFF2", "#5EA8B8", "#173138"),
+    "neutral": ("#3B4758", "#E6EBF0", "#9AA6B5", "#2B3442"),
 }
 
 _ICON_CATEGORY: dict[str, str] = {
@@ -554,41 +555,35 @@ _ICON_PATHS: dict[str, str] = {
 
 @lru_cache(maxsize=256)
 def _render_icon_pixmap(
-    name: str, ink: str, accent: str, tint: str, halo: str, size: int
+    name: str, ink: str, accent: str, tint: str, size: int
 ) -> QPixmap:
     body = _ICON_PATHS.get(name, _ICON_PATHS["viewer"])
-    # Subtle contrasting outer halo pass makes thin vector strokes pop on light & dark toolbars.
-    halo_svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-        f'fill="none" stroke="{halo}" stroke-width="3.2" '
-        'stroke-linecap="round" stroke-linejoin="round">'
-        f"{body}</svg>"
-    )
-    halo_svg = (
-        halo_svg.replace("{ink}", halo).replace("{accent}", halo).replace("{tint}", "none")
-    )
     fg_svg = (
         f"{_SVG_HEADER}{body}{_SVG_FOOTER}"
-        .replace('stroke-width="1.75"', 'stroke-width="1.9"')
+        .replace('stroke-width="1.75"', 'stroke-width="1.65"')
         .replace("{ink}", ink)
         .replace("{accent}", accent)
         .replace("{tint}", tint)
     )
-    pixmap = QPixmap(size, size)
+    dpr = 2
+    pixmap = QPixmap(size * dpr, size * dpr)
+    pixmap.setDevicePixelRatio(float(dpr))
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
-    QSvgRenderer(QByteArray(halo_svg.encode("utf-8"))).render(painter)
-    QSvgRenderer(QByteArray(fg_svg.encode("utf-8"))).render(painter)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    QSvgRenderer(QByteArray(fg_svg.encode("utf-8"))).render(
+        painter, QRectF(0.0, 0.0, float(size), float(size))
+    )
     painter.end()
     return pixmap
 
 
 def get_icon(name: str, *, dark: bool = False, size: int = 18) -> QIcon:
-    """Return a cached 3-color vector SVG ``QIcon`` with a high-contrast outer outline."""
-    ink = "#F8FAFC" if dark else "#0F172A"
-    halo = "#0B1120" if dark else "#FFFFFF"
+    """Return a cached crisp 2x HiDPI 3-color vector SVG ``QIcon``."""
+    ink = "#E2E8F0" if dark else "#1E293B"
     cat = _ICON_CATEGORY.get(name, "neutral")
     acc_l, tint_l, acc_d, tint_d = _PALETTES[cat]
     accent = acc_d if dark else acc_l
     tint = tint_d if dark else tint_l
-    return QIcon(_render_icon_pixmap(name, ink, accent, tint, halo, max(12, size)))
+    return QIcon(_render_icon_pixmap(name, ink, accent, tint, max(12, size)))
