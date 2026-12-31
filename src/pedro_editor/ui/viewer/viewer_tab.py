@@ -357,9 +357,10 @@ class PdfViewerTab(QWidget):
         if pages_changed or new_uid != prev_uid or self._canvas.page_item is None:
             self._load_current_page()
         else:
+            new_strokes = self._session.get_paint_strokes(new_uid)
             new_paint = self._session.get_paint_layer(new_uid)
-            if new_paint != prev_paint:
-                self._canvas.load_paint_layer(new_paint)
+            if new_strokes != self._canvas.get_paint_strokes() or new_paint != prev_paint:
+                self._canvas.load_paint_strokes(new_strokes, legacy_png=new_paint)
             self._reload_current_page_overlays()
 
         self._update_doc_controls()
@@ -503,13 +504,20 @@ class PdfViewerTab(QWidget):
             z_out.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
             z_out.clicked.connect(lambda: self._canvas.zoom_out())
             z_combo = QComboBox()
-            z_combo.setFixedWidth(72)
-            for pct in (25, 50, 75, 100, 125, 150, 200, 300, 400):
+            z_combo.setEditable(True)
+            z_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            z_combo.setFixedWidth(78)
+            for pct in (10, 25, 50, 75, 100, 150, 200, 400, 800, 1600, 3200, 6400):
                 z_combo.addItem(f"{pct}%", pct / 100.0)
-            z_combo.setCurrentIndex(3)
+            z_combo.setCurrentIndex(4)
             z_combo.currentIndexChanged.connect(
                 lambda _i, c=z_combo: self._on_synced_zoom_combo_changed(c)
             )
+            line_edit = z_combo.lineEdit()
+            if line_edit is not None:
+                line_edit.returnPressed.connect(
+                    lambda c=z_combo: self._on_zoom_combo_text_entered(c)
+                )
             self._synced_zoom_combos.append(z_combo)
             z_in = QToolButton()
             z_in.setIconSize(QSize(16, 16))
@@ -789,6 +797,8 @@ class PdfViewerTab(QWidget):
             ViewerMode.PEN,
             ViewerMode.FINELINER,
             ViewerMode.BRUSH,
+            ViewerMode.CRAYON,
+            ViewerMode.WATERCOLOR,
             ViewerMode.MARKER,
             ViewerMode.SPRAY,
             ViewerMode.ERASER,
@@ -803,12 +813,13 @@ class PdfViewerTab(QWidget):
         )
         self._brush_color_btn = self._brush_dual_color._slot_btns[0]
         self._brush_size_lbl = QLabel()
-        self._brush_size_spin = QSpinBox()
-        self._brush_size_spin.setRange(1, 120)
-        self._brush_size_spin.setSingleStep(1)
-        self._brush_size_spin.setValue(3)
+        self._brush_size_spin = QDoubleSpinBox()
+        self._brush_size_spin.setRange(0.2, 100.0)
+        self._brush_size_spin.setDecimals(1)
+        self._brush_size_spin.setSingleStep(0.5)
+        self._brush_size_spin.setValue(2.0)
         self._brush_size_spin.setSuffix(" px")
-        self._brush_size_spin.setFixedWidth(82)
+        self._brush_size_spin.setFixedWidth(84)
         self._brush_opacity_lbl = QLabel()
         self._brush_opacity_spin = QSpinBox()
         self._brush_opacity_spin.setRange(5, 100)
@@ -1050,8 +1061,8 @@ class PdfViewerTab(QWidget):
         self._status_zoom_out_btn.setAutoRaise(True)
         self._status_zoom_out_btn.setIconSize(QSize(14, 14))
         self._zoom_slider = QSlider(Qt.Orientation.Horizontal)
-        self._zoom_slider.setRange(10, 400)
-        self._zoom_slider.setValue(100)
+        self._zoom_slider.setRange(0, 1000)
+        self._zoom_slider.setValue(round(1000.0 * math.log(1.0 / 0.1) / math.log(640.0)))
         self._zoom_slider.setFixedWidth(100)
         self._status_zoom_in_btn = QToolButton()
         self._status_zoom_in_btn.setAutoRaise(True)
@@ -1558,6 +1569,7 @@ class PdfViewerTab(QWidget):
         self._brush_size_spin.valueChanged.connect(self._on_brush_controls_changed)
         self._brush_opacity_spin.valueChanged.connect(self._on_brush_controls_changed)
         self._canvas.paint_layer_changed.connect(self._on_paint_layer_changed)
+        self._canvas.paint_strokes_changed.connect(self._on_paint_strokes_changed)
 
         self._undo_btn.clicked.connect(lambda: self._undo_stack.undo())
         self._redo_btn.clicked.connect(lambda: self._undo_stack.redo())
@@ -1885,6 +1897,8 @@ class PdfViewerTab(QWidget):
             ViewerMode.PEN: "viewer_mode_pen",
             ViewerMode.FINELINER: "viewer_mode_fineliner",
             ViewerMode.BRUSH: "viewer_mode_brush",
+            ViewerMode.CRAYON: "viewer_mode_crayon",
+            ViewerMode.WATERCOLOR: "viewer_mode_watercolor",
             ViewerMode.MARKER: "viewer_mode_marker",
             ViewerMode.SPRAY: "viewer_mode_spray",
             ViewerMode.ERASER: "viewer_mode_eraser",
@@ -2145,6 +2159,8 @@ class PdfViewerTab(QWidget):
             ViewerMode.PEN: "pen",
             ViewerMode.FINELINER: "fineliner",
             ViewerMode.BRUSH: "brush",
+            ViewerMode.CRAYON: "crayon",
+            ViewerMode.WATERCOLOR: "watercolor",
             ViewerMode.MARKER: "marker",
             ViewerMode.SPRAY: "spray",
             ViewerMode.ERASER: "eraser",
@@ -2902,6 +2918,7 @@ class PdfViewerTab(QWidget):
 
     def close_all_documents(self) -> None:
         """Close every open document tab session cleanly to release all PDF handles."""
+        self._canvas.shutdown_renderer()
         for st in self._doc_tabs:
             if st.session.path is not None:
                 evict_async_pdf_cache(str(st.session.path))
@@ -2929,7 +2946,7 @@ class PdfViewerTab(QWidget):
                 (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]))  # type: ignore[index]
             )
         self._brush_size_spin.blockSignals(True)
-        self._brush_size_spin.setValue(max(1, round(float(st["width"]))))  # type: ignore[arg-type]
+        self._brush_size_spin.setValue(max(0.2, float(st["width"])))  # type: ignore[arg-type]
         self._brush_size_spin.blockSignals(False)
         self._brush_opacity_spin.blockSignals(True)
         self._brush_opacity_spin.setValue(round(float(st["opacity"]) * 100))  # type: ignore[arg-type]
@@ -2965,6 +2982,19 @@ class PdfViewerTab(QWidget):
         before = self._session.capture_snapshot()
         page_uid = self._session.page_uid_at(self._current_page_index)
         self._session.set_paint_layer(page_uid, data)
+        self._push_snapshot(before, "Freehand paint")
+        self._update_save_button_label()
+        self._sync_doc_tab_bar_labels()
+        self._refresh_doc_info()
+
+    def _on_paint_strokes_changed(self, strokes: object, png_bytes: object) -> None:
+        if self._session.page_count == 0:
+            return
+        stroke_list = list(strokes) if isinstance(strokes, (list, tuple)) else []
+        data = png_bytes if isinstance(png_bytes, bytes) else None
+        before = self._session.capture_snapshot()
+        page_uid = self._session.page_uid_at(self._current_page_index)
+        self._session.set_paint_strokes(page_uid, stroke_list, rendered_png=data)
         self._push_snapshot(before, "Freehand paint")
         self._update_save_button_label()
         self._sync_doc_tab_bar_labels()
@@ -3789,8 +3819,12 @@ class PdfViewerTab(QWidget):
             doc_path=self._session.path,
             source_page_index=entry.source_index,
             page_rotation=entry.effective_rotation,
+            page_rotation_delta=entry.rotation_delta,
         )
-        self._canvas.load_paint_layer(self._session.get_paint_layer(page_uid))
+        self._canvas.load_paint_strokes(
+            self._session.get_paint_strokes(page_uid),
+            legacy_png=self._session.get_paint_layer(page_uid),
+        )
         self._reload_current_page_overlays()
 
     def _reload_current_page_overlays(self) -> None:
@@ -4342,8 +4376,9 @@ class PdfViewerTab(QWidget):
     def _on_zoom_changed(self, factor: float) -> None:
         pct = round(factor * 100)
         self._zoom_label.setText(f"{pct}%")
+        slider_pos = round(1000.0 * math.log(max(0.1, min(64.0, factor)) / 0.1) / math.log(640.0))
         self._zoom_slider.blockSignals(True)
-        self._zoom_slider.setValue(max(10, min(400, pct)))
+        self._zoom_slider.setValue(max(0, min(1000, slider_pos)))
         self._zoom_slider.blockSignals(False)
         for combo in self._synced_zoom_combos:
             combo.blockSignals(True)
@@ -4352,7 +4387,17 @@ class PdfViewerTab(QWidget):
 
     def _on_zoom_slider_changed(self, value: int) -> None:
         interactive = self._zoom_slider.isSliderDown()
-        self._canvas.zoom_at(max(0.1, value / 100.0), None, interactive=interactive)
+        factor = 0.1 * (640.0 ** (max(0, min(1000, value)) / 1000.0))
+        self._canvas.zoom_at(factor, None, interactive=interactive)
+
+    def _on_zoom_combo_text_entered(self, combo: QComboBox) -> None:
+        raw = combo.currentText().strip().replace("%", "").replace(",", ".")
+        try:
+            pct = float(raw)
+        except ValueError:
+            return
+        if pct > 0.0:
+            self._canvas.set_zoom(max(0.05, min(64.0, pct / 100.0)))
 
     def _on_synced_zoom_combo_changed(self, combo: QComboBox) -> None:
         data = combo.currentData()

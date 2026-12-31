@@ -62,6 +62,13 @@ from pedro_editor.core.flatten import (
     FlattenMode,
     flatten_pdf,
 )
+from pedro_editor.core.freehand import (
+    PaintStroke,
+    SprayDot,
+    StrokeSample,
+    erase_strokes_along_segment,
+    stroke_bounding_box,
+)
 from pedro_editor.core.io_utils import (
     atomic_output_path,
     ensure_safe_output_dir,
@@ -183,6 +190,7 @@ __all__ = [
     "OutputImageFormat",
     "PageNumberConfig",
     "PageNumberPosition",
+    "PaintStroke",
     "PdfNotFoundError",
     "PdfToImagesConfig",
     "PedroError",
@@ -192,10 +200,12 @@ __all__ = [
     "ScaleCalibration",
     "SplitConfig",
     "SplitMode",
+    "SprayDot",
     "StampKind",
     "StampPlacement",
     "StampPreset",
     "StampSpec",
+    "StrokeSample",
     "TextAlign",
     "UnsafeOverwriteError",
     "UnsupportedFormatError",
@@ -222,6 +232,7 @@ __all__ = [
     "ellipse_polygon_points",
     "ensure_safe_output_dir",
     "ensure_safe_output_path",
+    "erase_strokes_along_segment",
     "estimate_compressed_size",
     "evaluate_measurement",
     "extract_pages",
@@ -246,5 +257,6 @@ __all__ = [
     "resize_measurement_to_length",
     "rotate_pages",
     "split_pdf",
+    "stroke_bounding_box",
     "write_bookmarks",
 ]

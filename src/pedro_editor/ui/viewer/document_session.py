@@ -17,6 +17,7 @@ from pedro_editor.core.annotations import AnnotationSpec, apply_annotations
 from pedro_editor.core.bookmarks import BookmarkEntry, normalize_toc_levels
 from pedro_editor.core.exceptions import InvalidInputError
 from pedro_editor.core.flatten import FlattenConfig, FlattenMode, flatten_pdf
+from pedro_editor.core.freehand import PaintStroke
 from pedro_editor.core.io_utils import ensure_safe_output_path, open_pdf
 from pedro_editor.core.measure import (
     MM_PER_PDF_POINT,
@@ -170,6 +171,7 @@ class SessionSnapshot:
     next_group_id: int
     is_dirty: bool
     paint_layers: tuple[tuple[int, bytes], ...] = ()
+    paint_strokes: tuple[tuple[int, tuple[PaintStroke, ...]], ...] = ()
     flattened_overlays: tuple[FlattenedOverlay, ...] = ()
     native_edits: tuple[tuple[str, NativeObjectEdit], ...] = ()
 
@@ -188,6 +190,7 @@ class DocumentSession:
         self._redactions: dict[int, SessionRedaction] = {}
         self._bookmarks: list[BookmarkEntry] = []
         self._paint_layers: dict[int, bytes] = {}
+        self._paint_strokes: dict[int, list[PaintStroke]] = {}
         self._flattened_overlays: list[FlattenedOverlay] = []
         self._native_edits: dict[str, NativeObjectEdit] = {}
         self._is_untitled_blank: bool = False
@@ -336,6 +339,7 @@ class DocumentSession:
         self._redactions.clear()
         self._bookmarks.clear()
         self._paint_layers.clear()
+        self._paint_strokes.clear()
         self._flattened_overlays.clear()
         self._native_edits.clear()
         self._is_untitled_blank = False
@@ -404,6 +408,27 @@ class DocumentSession:
         self._paint_layers[page_uid] = bytes(png_bytes)
         self._bump(dirty=True)
 
+    def get_paint_strokes(self, page_uid: int) -> tuple[PaintStroke, ...]:
+        """Return resolution-independent vector freehand strokes for ``page_uid``."""
+        return tuple(self._paint_strokes.get(page_uid, ()))
+
+    def set_paint_strokes(
+        self,
+        page_uid: int,
+        strokes: Sequence[PaintStroke],
+        rendered_png: bytes | None = None,
+    ) -> None:
+        """Store vector freehand strokes (and optional rendered PNG cache) for ``page_uid``."""
+        if strokes:
+            self._paint_strokes[page_uid] = list(strokes)
+        else:
+            self._paint_strokes.pop(page_uid, None)
+        if rendered_png:
+            self._paint_layers[page_uid] = bytes(rendered_png)
+        elif not strokes:
+            self._paint_layers.pop(page_uid, None)
+        self._bump(dirty=True)
+
     # ------------------------------------------------------------------
     # Undo / Redo snapshots
     # ------------------------------------------------------------------
@@ -424,6 +449,9 @@ class DocumentSession:
             next_group_id=self._next_group_id,
             is_dirty=self._is_dirty,
             paint_layers=tuple(self._paint_layers.items()),
+            paint_strokes=tuple(
+                (uid, tuple(items)) for uid, items in self._paint_strokes.items()
+            ),
             flattened_overlays=tuple(self._flattened_overlays),
             native_edits=tuple(self._native_edits.items()),
         )
@@ -437,6 +465,9 @@ class DocumentSession:
         self._redactions = {r.uid: replace(r) for r in snapshot.redactions}
         self._bookmarks = list(snapshot.bookmarks)
         self._paint_layers = {int(uid): bytes(data) for uid, data in snapshot.paint_layers}
+        self._paint_strokes = {
+            int(uid): list(items) for uid, items in snapshot.paint_strokes
+        }
         self._flattened_overlays = list(snapshot.flattened_overlays)
         self._native_edits = dict(snapshot.native_edits)
         self._default_calibration = snapshot.default_calibration
@@ -515,6 +546,7 @@ class DocumentSession:
             uid: item for uid, item in self._redactions.items() if item.page_uid != removed.uid
         }
         self._paint_layers.pop(removed.uid, None)
+        self._paint_strokes.pop(removed.uid, None)
         self._flattened_overlays = [
             item for item in self._flattened_overlays if item.page_uid != removed.uid
         ]
@@ -732,6 +764,7 @@ class DocumentSession:
             and not self._annotations
             and not self._redactions
             and not self._paint_layers
+            and not self._paint_strokes
             and not self._flattened_overlays
             and not self._native_edits
         ):

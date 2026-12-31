@@ -99,6 +99,8 @@ _ICON_CATEGORY: dict[str, str] = {
     "pen": "view",
     "fineliner": "neutral",
     "brush": "danger",
+    "crayon": "brush",
+    "watercolor": "view",
     "marker": "comment",
     "spray": "brush",
     "eraser": "danger",
@@ -449,6 +451,15 @@ _ICON_PATHS: dict[str, str] = {
         '<path d="M18 3l3 3-8 8-3-3 8-8z" fill="{tint}"/>'
         '<path d="M10 14c-2 0-3 1.5-3 3 0 1.5-1.5 2-3 2 1.5 1.5 4 2 6 1s3-3 2-5l-2-1z" '
         'fill="{accent}" stroke="{accent}"/>'
+    ),
+    "crayon": (
+        '<path d="M16 3l5 5-11 11-5-1-1-5L16 3z" fill="{tint}" stroke="{accent}"/>'
+        '<path d="M13 6l5 5M9 10l5 5" stroke="{ink}"/>'
+    ),
+    "watercolor": (
+        '<path d="M12 3s6 6.8 6 11a6 6 0 1 1-12 0c0-4.2 6-11 6-11z" '
+        'fill="{tint}" stroke="{accent}"/>'
+        '<path d="M9.5 14.5a2.5 2.5 0 0 0 2.5 2.5" stroke="{accent}"/>'
     ),
     "marker": (
         '<path d="M4 20h4l11-11-4-4L4 16v4z" fill="{tint}" stroke="{accent}"/>'

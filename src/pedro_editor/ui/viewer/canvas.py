@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import random
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from enum import StrEnum
@@ -11,8 +13,6 @@ from pathlib import Path
 
 import pymupdf
 from PySide6.QtCore import (
-    QBuffer,
-    QIODevice,
     QObject,
     QPointF,
     QRectF,
@@ -42,6 +42,7 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QGraphicsEllipseItem,
     QGraphicsItem,
     QGraphicsLineItem,
@@ -64,6 +65,13 @@ from pedro_editor.core.annotations import (
     regular_polygon_points,
 )
 from pedro_editor.core.custom_shapes import CustomShapeDefinition
+from pedro_editor.core.freehand import (
+    PaintStroke,
+    SprayDot,
+    StrokeSample,
+    erase_strokes_along_segment,
+    stroke_bounding_box,
+)
 from pedro_editor.core.measure import (
     LineStyle,
     MeasurementKind,
@@ -80,12 +88,14 @@ from pedro_editor.core.native_objects import (
 from pedro_editor.core.redaction import RedactionBox
 from pedro_editor.core.stamps import StampSpec
 from pedro_editor.ui.viewer.brush_engine import (
-    MARKER_ALPHA_FACTOR,
-    StrokeState,
-    compute_paint_scale,
-    init_stroke_state,
-    paint_stroke_segment,
-    ui_px_to_img_px,
+    generate_spray_dots,
+    render_paint_stroke,
+    render_strokes_to_png,
+    ui_size_to_pt,
+)
+from pedro_editor.ui.viewer.pdf_renderer import (
+    AsyncPdfViewportRenderer,
+    ViewportRenderRequest,
 )
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
 from pedro_editor.ui.viewer.transform_handles import (
@@ -98,8 +108,8 @@ from pedro_editor.ui.viewer.transform_handles import (
     snap_point_to_angle_step,
 )
 
-MIN_ZOOM = 0.1
-MAX_ZOOM = 8.0
+MIN_ZOOM = 0.05
+MAX_ZOOM = 64.0
 ZOOM_STEP = 1.25
 TILE_ZOOM_TIERS: tuple[float, ...] = (
     0.25,
@@ -113,6 +123,12 @@ TILE_ZOOM_TIERS: tuple[float, ...] = (
     4.0,
     5.6,
     8.0,
+    11.3,
+    16.0,
+    22.6,
+    32.0,
+    45.3,
+    64.0,
 )
 _MAX_TILE_PIXMAPS = 128
 _MAX_PDF_BYTES_CACHE_SIZE = 64 * 1024 * 1024
@@ -182,6 +198,8 @@ class ViewerMode(StrEnum):
     PEN = "pen"
     FINELINER = "fineliner"
     BRUSH = "brush"
+    CRAYON = "crayon"
+    WATERCOLOR = "watercolor"
     MARKER = "marker"
     SPRAY = "spray"
     ERASER = "eraser"
@@ -321,36 +339,40 @@ class _AsyncTileWorker(QRunnable):
 
 
 class _PaintLayerItem(QGraphicsItem):
-    """Direct partial-repaint graphics item for the high-DPI freehand paint layer."""
+    """Resolution-independent vector MS Paint layer rendered directly at active zoom."""
 
-    def __init__(self, image: QImage, paint_scale: float) -> None:
+    def __init__(self, page_w: float, page_h: float) -> None:
         super().__init__()
-        self._image = image
-        self._stroke_buf: QImage | None = None
-        self._stroke_opacity: float = 1.0
-        self._scale = max(0.5, float(paint_scale))
-        self._scale_inv = 1.0 / self._scale
+        self._page_rect = QRectF(0.0, 0.0, max(1.0, float(page_w)), max(1.0, float(page_h)))
+        self._strokes: list[PaintStroke] = []
+        self._active_stroke: PaintStroke | None = None
+        self._legacy_raster: QImage | None = None
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, False)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, False)
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setZValue(12.0)
 
-    def set_image(self, image: QImage) -> None:
-        self._image = image
+    def set_strokes(
+        self,
+        strokes: Sequence[PaintStroke],
+        *,
+        active: PaintStroke | None = None,
+        dirty_rect: QRectF | None = None,
+    ) -> None:
+        self._strokes = list(strokes)
+        self._active_stroke = active
+        if dirty_rect is not None and not dirty_rect.isEmpty():
+            self.update(dirty_rect)
+        else:
+            self.update()
+
+    def set_legacy_raster(self, image: QImage | None) -> None:
+        self._legacy_raster = image
         self.update()
 
-    def set_stroke_buffer(self, buf: QImage | None, opacity: float = 1.0) -> None:
-        self._stroke_buf = buf
-        self._stroke_opacity = max(0.05, min(1.0, float(opacity)))
-
     def boundingRect(self) -> QRectF:  # noqa: N802
-        return QRectF(
-            0.0,
-            0.0,
-            self._image.width() * self._scale_inv,
-            self._image.height() * self._scale_inv,
-        )
+        return self._page_rect
 
     def paint(  # noqa: N802
         self,
@@ -359,28 +381,28 @@ class _PaintLayerItem(QGraphicsItem):
         widget: QWidget | None = None,
     ) -> None:
         _ = widget
-        bounds = self.boundingRect()
-        exposed = option.exposedRect.intersected(bounds)
+        exposed = option.exposedRect.intersected(self._page_rect)
         if exposed.isEmpty():
             return
-        src = QRectF(
-            exposed.left() * self._scale,
-            exposed.top() * self._scale,
-            exposed.width() * self._scale,
-            exposed.height() * self._scale,
-        ).intersected(QRectF(self._image.rect()))
-        if src.isEmpty():
-            return
-        painter.drawImage(exposed, self._image, src)
-        if self._stroke_buf is not None and not self._stroke_buf.isNull():
-            painter.save()
-            painter.setOpacity(self._stroke_opacity)
-            painter.drawImage(exposed, self._stroke_buf, src)
-            painter.restore()
+        if self._legacy_raster is not None and not self._legacy_raster.isNull():
+            painter.drawImage(self._page_rect, self._legacy_raster)
+
+        painter.save()
+        painter.setClipRect(self._page_rect)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        ex0, ey0, ex1, ey1 = exposed.left(), exposed.top(), exposed.right(), exposed.bottom()
+        for stroke in self._strokes:
+            sx0, sy0, sx1, sy1 = stroke_bounding_box(stroke)
+            if sx1 < ex0 or sx0 > ex1 or sy1 < ey0 or sy0 > ey1:
+                continue
+            render_paint_stroke(painter, stroke)
+        if self._active_stroke is not None:
+            render_paint_stroke(painter, self._active_stroke)
+        painter.restore()
 
 
 class TiledPageItem(QGraphicsItem):
-    """Graphics item rendering cached overview + async background mipmap HD tiles."""
+    """PDF page item backed by overview + two-layer async PDFium HD viewport rendering."""
 
     def __init__(
         self,
@@ -392,6 +414,8 @@ class TiledPageItem(QGraphicsItem):
         doc_path: Path | None = None,
         source_page_index: int | None = None,
         page_rotation: int = 0,
+        page_rotation_delta: int = 0,
+        viewport_renderer: AsyncPdfViewportRenderer | None = None,
     ) -> None:
         super().__init__()
         self._page = page
@@ -402,12 +426,20 @@ class TiledPageItem(QGraphicsItem):
         self._pdf_bytes = _get_cached_pdf_bytes(doc_key, doc_path)
         self._source_page_index = source_page_index if source_page_index is not None else page_index
         self._page_rotation = page_rotation
+        self._page_rotation_delta = page_rotation_delta
         self._page_rect = pymupdf.Rect(page.rect)
-        overview_img = cache.get_overview_image(page, doc_key, page_index, max_dim=2048)
+        self._renderer = viewport_renderer
+        overview_img = cache.get_overview_image(page, doc_key, page_index, max_dim=2400)
         self._base_pixmap: QPixmap = QPixmap.fromImage(overview_img)
         self._tile_pixmaps: OrderedDict[tuple[int, int, int], QPixmap] = OrderedDict()
+        # Two-layer HD viewport buffers prevent flash-of-blur during zoom & pan
+        self._prev_hd_pixmap: QPixmap | None = None
+        self._prev_hd_rect: QRectF = QRectF()
+        self._hd_pixmap: QPixmap | None = None
+        self._hd_rect: QRectF = QRectF()
+        self._hd_zoom: float = 0.0
         self._interactive_zooming = False
-        self._last_crisp_tier: float | None = None
+        self._last_crisp_tier: float | None = 1.0
         self._prefetch_tier: float | None = None
         self._generation = 1
         self._pending_keys: set[tuple[int, int, int]] = set()
@@ -415,6 +447,65 @@ class TiledPageItem(QGraphicsItem):
         self._tile_signals.ready.connect(self._on_async_tile_ready)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
         self.setZValue(0.0)
+
+    def apply_hd_viewport(
+        self,
+        gen: int,
+        doc_key: str,
+        source_page_index: int,
+        zoom: float,
+        rect: QRectF,
+        img: QImage,
+    ) -> None:
+        if (
+            doc_key != self._doc_key
+            or source_page_index != self._source_page_index
+            or gen < self._generation - 1
+            or img.isNull()
+        ):
+            return
+        if self._hd_pixmap is not None and not self._hd_pixmap.isNull():
+            self._prev_hd_pixmap = self._hd_pixmap
+            self._prev_hd_rect = self._hd_rect
+        self._hd_pixmap = QPixmap.fromImage(img)
+        self._hd_rect = QRectF(rect)
+        self._hd_zoom = float(zoom)
+        self._last_crisp_tier = select_tile_zoom_tier(zoom)
+        self.update()
+
+    def request_hd_viewport(
+        self,
+        target_zoom: float,
+        visible_rect: QRectF,
+        *,
+        dpr: float = 1.0,
+    ) -> None:
+        """Request a clipped 1-shot HD viewport render (with 25% overscan) from PDFium."""
+        if self._renderer is None:
+            return
+        if self._pdf_bytes is None and self._doc_path is None:
+            return
+        bounds = self.boundingRect()
+        ow = visible_rect.width() * 0.25
+        oh = visible_rect.height() * 0.25
+        overscan = visible_rect.adjusted(-ow, -oh, ow, oh).intersected(bounds)
+        if overscan.isEmpty():
+            return
+        self._generation += 1
+        req = ViewportRenderRequest(
+            generation=self._generation,
+            doc_key=self._doc_key,
+            pdf_bytes=self._pdf_bytes,
+            doc_path=self._doc_path,
+            source_page_index=self._source_page_index,
+            rotation_delta=self._page_rotation_delta,
+            page_width_pt=float(bounds.width()),
+            page_height_pt=float(bounds.height()),
+            zoom=max(MIN_ZOOM, min(MAX_ZOOM, float(target_zoom))),
+            dpr=max(1.0, float(dpr)),
+            clip_scene_rect=overscan,
+        )
+        self._renderer.submit(req)
 
     def _on_async_tile_ready(
         self, gen: int, zoom_milli: int, col: int, row: int, img: object
@@ -504,7 +595,10 @@ class TiledPageItem(QGraphicsItem):
             pool.start(worker)
 
     def prefetch_tiles_for_zoom(self, target_zoom: float, visible_rect: QRectF) -> None:
-        """Start rendering HD tiles for ``target_zoom`` immediately during zoom animation."""
+        """Start rendering HD content for ``target_zoom`` immediately during zoom animation."""
+        if self._renderer is not None:
+            self.request_hd_viewport(target_zoom, visible_rect)
+            return
         if self._doc_path is None and self._pdf_bytes is None:
             return
         tier = select_tile_zoom_tier(target_zoom)
@@ -580,7 +674,7 @@ class TiledPageItem(QGraphicsItem):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        """Render cached overview immediately, then crisp async mipmap tiles progressively."""
+        """Render cached overview immediately, layered beneath two-stage PDFium HD viewports."""
         _ = widget
         bounds = self.boundingRect()
         painter.fillRect(bounds, QColor(255, 255, 255))
@@ -591,82 +685,37 @@ class TiledPageItem(QGraphicsItem):
 
         transform = painter.worldTransform()
         raw_zoom = math.hypot(transform.m11(), transform.m12())
-        if self._interactive_zooming:
-            if not self._base_pixmap.isNull():
-                painter.drawPixmap(bounds, self._base_pixmap, QRectF(self._base_pixmap.rect()))
-            if self._last_crisp_tier is not None:
-                self._draw_cached_tier(painter, exposed, self._last_crisp_tier)
-            if (
-                self._prefetch_tier is not None
-                and self._prefetch_tier != self._last_crisp_tier
-            ):
-                self._draw_cached_tier(painter, exposed, self._prefetch_tier)
-        else:
-            tier = select_tile_zoom_tier(raw_zoom if raw_zoom > 1e-6 else 1.0)
-            zoom_milli = max(1, round(tier * 1000.0))
-            actual_zoom = zoom_milli / 1000.0
-            tile_pt = self._cache.tile_size / actual_zoom
-            col_start, col_end, row_start, row_end = self._cache.visible_tile_indices(
-                self._page_rect,
-                exposed.left(),
-                exposed.top(),
-                exposed.right(),
-                exposed.bottom(),
-                actual_zoom,
+        if raw_zoom <= 1e-6:
+            raw_zoom = 1.0
+
+        hd_covers = (
+            self._hd_pixmap is not None
+            and not self._hd_pixmap.isNull()
+            and self._hd_rect.contains(exposed)
+        )
+        if not hd_covers and not self._base_pixmap.isNull():
+            painter.drawPixmap(bounds, self._base_pixmap, QRectF(self._base_pixmap.rect()))
+        if self._prev_hd_pixmap is not None and not self._prev_hd_pixmap.isNull():
+            painter.drawPixmap(
+                self._prev_hd_rect, self._prev_hd_pixmap, QRectF(self._prev_hd_pixmap.rect())
             )
-            ready_tiles: list[tuple[QRectF, QPixmap]] = []
-            missing_coords: list[tuple[int, int]] = []
-            for row in range(row_start, row_end + 1):
-                for col in range(col_start, col_end + 1):
-                    pm = self._tile_pixmaps.get((zoom_milli, col, row))
-                    if pm is None:
-                        cached_img = self._cache.get_cached_tile(
-                            self._doc_key, self._page_index, actual_zoom, col, row
-                        )
-                        if cached_img is not None and not cached_img.isNull():
-                            pm = self._get_or_cache_pixmap(zoom_milli, col, row, cached_img)
-                    if pm is not None:
-                        target = QRectF(
-                            col * tile_pt,
-                            row * tile_pt,
-                            pm.width() / actual_zoom,
-                            pm.height() / actual_zoom,
-                        )
-                        ready_tiles.append((target, pm))
-                    else:
-                        missing_coords.append((col, row))
+        if self._hd_pixmap is not None and not self._hd_pixmap.isNull():
+            painter.drawPixmap(self._hd_rect, self._hd_pixmap, QRectF(self._hd_pixmap.rect()))
 
-            # Progressive fallback: overview + previous crisp tier so no flash of blur occurs.
-            if missing_coords:
-                if not self._base_pixmap.isNull():
-                    painter.drawPixmap(bounds, self._base_pixmap, QRectF(self._base_pixmap.rect()))
-                if self._last_crisp_tier is not None and self._last_crisp_tier != tier:
-                    self._draw_cached_tier(painter, exposed, self._last_crisp_tier)
-            for target, pm in ready_tiles:
-                painter.drawPixmap(target, pm, QRectF(pm.rect()))
-
-            if missing_coords:
-                if self._doc_path is not None or self._pdf_bytes is not None:
-                    self._dispatch_workers(zoom_milli, missing_coords, exposed.center())
-                else:
-                    for col, row in missing_coords:
-                        tile_img = self._cache.get_tile(
-                            self._page, self._doc_key, self._page_index, actual_zoom, col, row
-                        )
-                        if tile_img is None or tile_img.isNull():
-                            continue
-                        pm = self._get_or_cache_pixmap(zoom_milli, col, row, tile_img)
-                        target = QRectF(
-                            col * tile_pt,
-                            row * tile_pt,
-                            pm.width() / actual_zoom,
-                            pm.height() / actual_zoom,
-                        )
-                        painter.drawPixmap(target, pm, QRectF(pm.rect()))
-                    self._last_crisp_tier = tier
+        if self._interactive_zooming:
+            if self._renderer is None and self._last_crisp_tier is not None:
+                self._draw_cached_tier(painter, exposed, self._last_crisp_tier)
+        else:
+            if self._renderer is not None:
+                zoom_mismatch = (
+                    self._hd_zoom <= 0.0
+                    or abs(raw_zoom - self._hd_zoom) / max(self._hd_zoom, 0.01) > 0.08
+                )
+                if zoom_mismatch or not hd_covers:
+                    self.request_hd_viewport(raw_zoom, exposed)
             else:
-                self._last_crisp_tier = tier
-            if self._last_crisp_tier is None:
+                tier = select_tile_zoom_tier(raw_zoom)
+                self._draw_cached_tier(painter, exposed, tier)
                 self._last_crisp_tier = tier
 
         border_pen = QPen(QColor(150, 160, 175))
@@ -705,6 +754,7 @@ class PdfCanvasView(QGraphicsView):
     lock_toggle_requested = Signal()
     mode_shortcut_requested = Signal(object)
     paint_layer_changed = Signal(object)
+    paint_strokes_changed = Signal(object, object)
     pdf_file_dropped = Signal(Path)
     cursor_coords_changed = Signal(float, float)
     native_object_selected = Signal(object)
@@ -721,6 +771,19 @@ class PdfCanvasView(QGraphicsView):
         self.setRenderHints(
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
         )
+        # Optional GPU hardware viewport on real Windows desktops (skipped under offscreen tests)
+        if QApplication.platformName() not in ("offscreen", "minimal"):
+            try:
+                from PySide6.QtGui import QSurfaceFormat
+                from PySide6.QtOpenGLWidgets import QOpenGLWidget
+
+                gl_vp = QOpenGLWidget()
+                fmt = QSurfaceFormat()
+                fmt.setSamples(4)
+                gl_vp.setFormat(fmt)
+                self.setViewport(gl_vp)
+            except Exception:
+                pass
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self._scene.setItemIndexMethod(QGraphicsScene.ItemIndexMethod.NoIndex)
@@ -747,14 +810,21 @@ class PdfCanvasView(QGraphicsView):
         self._native_items: dict[str, NativeObjectOverlayItem] = {}
         self._native_objects_visible = False
         self._syncing_selection = False
+        self._pdf_renderer = AsyncPdfViewportRenderer(self)
+        self._pdf_renderer.viewport_ready.connect(self._on_hd_viewport_ready)
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.shutdown_renderer)
         self._smooth_target_zoom: float | None = None
         self._smooth_anchor_vp: QPointF | None = None
+        self._smooth_last_tick: float = 0.0
+        self._smooth_last_hd_zoom: float = 0.0
         self._smooth_zoom_timer = QTimer(self)
-        self._smooth_zoom_timer.setInterval(16)
+        self._smooth_zoom_timer.setInterval(12)
         self._smooth_zoom_timer.timeout.connect(self._on_smooth_zoom_tick)
         self._hd_refine_timer = QTimer(self)
         self._hd_refine_timer.setSingleShot(True)
-        self._hd_refine_timer.setInterval(45)
+        self._hd_refine_timer.setInterval(15)
         self._hd_refine_timer.timeout.connect(self._finish_interactive_zoom)
 
         self._draft_points: list[Point2D] = []
@@ -774,27 +844,37 @@ class PdfCanvasView(QGraphicsView):
         self._active_custom_shape: CustomShapeDefinition | None = None
         self._shape_dragging: bool = False
         self._pencil_drawing: bool = False
-        # Non-movable erasable high-DPI raster paint layer (6 distinct brushes + Eraser)
-        self._paint_image: QImage | None = None
+        # Resolution-independent vector MS Paint layer (8 authentic brushes + Eraser)
         self._paint_item: _PaintLayerItem | None = None
         self._paint_page_size: tuple[float, float] | None = None
-        self._paint_scale: float = 4.0
-        self._paint_pre_stroke_image: QImage | None = None
-        self._paint_stroke_buffer: QImage | None = None
-        self._paint_stroke_state: StrokeState | None = None
+        self._paint_strokes: list[PaintStroke] = []
+        self._paint_next_uid: int = 1
+        self._paint_active_samples: list[StrokeSample] = []
+        self._paint_active_dots: list[SprayDot] = []
+        self._paint_active_seed: int = 1
+        self._paint_active_start_time: float = 0.0
+        self._paint_pre_stroke_strokes: list[PaintStroke] | None = None
         self._paint_last_pt: Point2D | None = None
         self._painting_active: bool = False
+        self._paint_eraser_dirty: bool = False
+        self._spray_rng = random.Random()
+        self._spray_timer = QTimer(self)
+        self._spray_timer.setInterval(30)
+        self._spray_timer.timeout.connect(self._on_spray_hold_tick)
+        self._brush_cursor_item: QGraphicsEllipseItem | None = None
         self._group_drag_base: dict[tuple[str, int], QPointF] = {}
         self._inline_text_item: QGraphicsTextItem | None = None
         self._inline_text_uid: int | None = None
         self._paint_styles: dict[str, dict[str, object]] = {
-            "pencil": {"color": (0.18, 0.18, 0.22), "width": 3.0, "opacity": 0.90},
-            "pen": {"color": (0.08, 0.22, 0.72), "width": 4.0, "opacity": 1.0},
-            "fineliner": {"color": (0.06, 0.06, 0.08), "width": 2.0, "opacity": 1.0},
-            "brush": {"color": (0.85, 0.15, 0.15), "width": 12.0, "opacity": 0.88},
-            "marker": {"color": (1.0, 0.88, 0.15), "width": 20.0, "opacity": 0.45},
-            "spray": {"color": (0.85, 0.15, 0.55), "width": 24.0, "opacity": 0.72},
-            "eraser": {"color": (1.0, 1.0, 1.0), "width": 16.0, "opacity": 1.0},
+            "pencil": {"color": (0.18, 0.18, 0.22), "width": 2.0, "opacity": 0.90},
+            "pen": {"color": (0.08, 0.22, 0.72), "width": 3.0, "opacity": 1.0},
+            "fineliner": {"color": (0.06, 0.06, 0.08), "width": 1.0, "opacity": 1.0},
+            "brush": {"color": (0.85, 0.15, 0.15), "width": 10.0, "opacity": 0.88},
+            "crayon": {"color": (0.45, 0.20, 0.72), "width": 10.0, "opacity": 0.90},
+            "watercolor": {"color": (0.12, 0.50, 0.82), "width": 14.0, "opacity": 0.75},
+            "marker": {"color": (1.0, 0.88, 0.15), "width": 16.0, "opacity": 0.50},
+            "spray": {"color": (0.85, 0.15, 0.55), "width": 18.0, "opacity": 0.78},
+            "eraser": {"color": (1.0, 1.0, 1.0), "width": 12.0, "opacity": 1.0},
         }
         self._tool_styles: dict[str, dict[str, object]] = {
             "line": {
@@ -1054,6 +1134,26 @@ class PdfCanvasView(QGraphicsView):
         if uid is not None:
             self.inline_text_changed.emit(uid, plain, html)
 
+    def shutdown_renderer(self) -> None:
+        """Stop the background PDFium render thread cleanly."""
+        self._spray_timer.stop()
+        self._smooth_zoom_timer.stop()
+        self._hd_refine_timer.stop()
+        self._pdf_renderer.shutdown()
+
+    def _on_hd_viewport_ready(
+        self,
+        gen: int,
+        doc_key: str,
+        source_page_index: int,
+        zoom: float,
+        rect: object,
+        img: object,
+    ) -> None:
+        if self._page_item is None or not isinstance(rect, QRectF) or not isinstance(img, QImage):
+            return
+        self._page_item.apply_hd_viewport(gen, doc_key, source_page_index, zoom, rect, img)
+
     def set_page(
         self,
         page: pymupdf.Page,
@@ -1064,8 +1164,9 @@ class PdfCanvasView(QGraphicsView):
         doc_path: Path | None = None,
         source_page_index: int | None = None,
         page_rotation: int = 0,
+        page_rotation_delta: int = 0,
     ) -> None:
-        """Display ``page`` using cached overview + async background mipmap tiles."""
+        """Display ``page`` using cached overview + async PDFium HD viewport renderer."""
         self.finish_inline_text_edit()
         self.cancel_draft()
         self.clear_overlays()
@@ -1082,32 +1183,41 @@ class PdfCanvasView(QGraphicsView):
             doc_path=doc_path,
             source_page_index=source_page_index,
             page_rotation=page_rotation,
+            page_rotation_delta=page_rotation_delta,
+            viewport_renderer=self._pdf_renderer,
         )
         self._scene.addItem(self._page_item)
         rect = self._page_item.boundingRect()
         margin = 24.0
         self._scene.setSceneRect(rect.adjusted(-margin, -margin, margin, margin))
         self._init_paint_layer(rect.width(), rect.height())
+        vis_rect = self.mapToScene(self.viewport().rect()).boundingRect()
+        self._page_item.request_hd_viewport(self._zoom_factor, vis_rect)
         self.viewport().update()
 
     def clear_page(self) -> None:
         """Remove current page and all overlays from the scene."""
+        self._spray_timer.stop()
         self.cancel_draft()
         self.clear_overlays()
         if self._paint_item is not None:
             self._scene.removeItem(self._paint_item)
             self._paint_item = None
-        self._paint_image = None
+        if self._brush_cursor_item is not None:
+            self._scene.removeItem(self._brush_cursor_item)
+            self._brush_cursor_item = None
+        self._paint_strokes.clear()
         self._paint_page_size = None
-        self._paint_pre_stroke_image = None
+        self._paint_pre_stroke_strokes = None
         if self._page_item is not None:
+            self._pdf_renderer.invalidate_doc(self._page_item._doc_key)
             self._scene.removeItem(self._page_item)
             self._page_item = None
         self._scene.setSceneRect(QRectF())
         self.viewport().update()
 
     # ------------------------------------------------------------------
-    # Erasable non-movable freehand paint layer (6 brushes + Eraser)
+    # Resolution-independent MS Paint vector layer (8 brushes + Eraser)
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -1117,71 +1227,156 @@ class PdfCanvasView(QGraphicsView):
             ViewerMode.PEN,
             ViewerMode.FINELINER,
             ViewerMode.BRUSH,
+            ViewerMode.CRAYON,
+            ViewerMode.WATERCOLOR,
             ViewerMode.MARKER,
             ViewerMode.SPRAY,
             ViewerMode.ERASER,
         )
 
+    def _alloc_paint_uid(self) -> int:
+        uid = self._paint_next_uid
+        self._paint_next_uid += 1
+        return uid
+
     def _init_paint_layer(self, page_w: float, page_h: float) -> None:
         if self._paint_item is not None:
             self._scene.removeItem(self._paint_item)
             self._paint_item = None
-        self._paint_image = None
-        self._paint_stroke_buffer = None
-        self._paint_stroke_state = None
+        self._paint_strokes = []
+        self._paint_active_samples = []
+        self._paint_active_dots = []
+        self._paint_pre_stroke_strokes = None
         self._paint_page_size = (float(page_w), float(page_h))
-        self._paint_scale = compute_paint_scale(page_w, page_h)
-
-    def _ensure_paint_image(self) -> QImage | None:
-        if self._paint_image is not None:
-            return self._paint_image
-        if self._paint_page_size is None:
-            return None
-        page_w, page_h = self._paint_page_size
-        img_w = max(1, round(page_w * self._paint_scale))
-        img_h = max(1, round(page_h * self._paint_scale))
-        self._paint_image = QImage(img_w, img_h, QImage.Format.Format_ARGB32_Premultiplied)
-        self._paint_image.fill(Qt.GlobalColor.transparent)
-        self._paint_item = _PaintLayerItem(self._paint_image, self._paint_scale)
+        self._paint_item = _PaintLayerItem(page_w, page_h)
         self._scene.addItem(self._paint_item)
-        return self._paint_image
 
-    def _refresh_paint_pixmap(self) -> None:
-        if self._paint_item is not None and self._paint_image is not None:
-            self._paint_item.set_image(self._paint_image)
+    def _update_brush_cursor(self, scene_pt: QPointF | None) -> None:
+        if scene_pt is None or not self._is_paint_mode(self._mode):
+            if self._brush_cursor_item is not None:
+                self._brush_cursor_item.setVisible(False)
+            return
+        if self._brush_cursor_item is None:
+            ring = QGraphicsEllipseItem()
+            pen = QPen(QColor(30, 82, 142, 200), 1.1)
+            pen.setCosmetic(True)
+            ring.setPen(pen)
+            ring.setBrush(Qt.BrushStyle.NoBrush)
+            ring.setZValue(950.0)
+            ring.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self._scene.addItem(ring)
+            self._brush_cursor_item = ring
+        st = self.get_paint_style(self._mode)
+        w_pt = ui_size_to_pt(float(st["width"]))  # type: ignore[arg-type]
+        diam = w_pt * (1.8 if self._mode is ViewerMode.SPRAY else 1.0)
+        rad = max(0.05, diam * 0.5)
+        self._brush_cursor_item.setRect(
+            scene_pt.x() - rad, scene_pt.y() - rad, rad * 2.0, rad * 2.0
+        )
+        self._brush_cursor_item.setVisible(True)
+
+    def _current_active_stroke(self) -> PaintStroke | None:
+        if not self._painting_active:
+            return None
+        st = self.get_paint_style(self._mode)
+        raw_color = st["color"]
+        color_rgb = (
+            float(raw_color[0]),  # type: ignore[index]
+            float(raw_color[1]),  # type: ignore[index]
+            float(raw_color[2]),  # type: ignore[index]
+        )
+        width_pt = ui_size_to_pt(float(st["width"]))  # type: ignore[arg-type]
+        opacity = float(st["opacity"])  # type: ignore[arg-type]
+        if self._mode is ViewerMode.SPRAY:
+            if not self._paint_active_dots:
+                return None
+            return PaintStroke(
+                uid=0,
+                tool="spray",
+                color=color_rgb,
+                width_pt=width_pt,
+                opacity=opacity,
+                dots=tuple(self._paint_active_dots),
+                seed=self._paint_active_seed,
+            )
+        if not self._paint_active_samples:
+            return None
+        return PaintStroke(
+            uid=0,
+            tool=self._mode.value,
+            color=color_rgb,
+            width_pt=width_pt,
+            opacity=opacity,
+            samples=tuple(self._paint_active_samples),
+            seed=self._paint_active_seed,
+        )
+
+    def _on_spray_hold_tick(self) -> None:
+        if not self._painting_active or self._mode is not ViewerMode.SPRAY:
+            self._spray_timer.stop()
+            return
+        if self._paint_last_pt is None:
+            return
+        st = self.get_paint_style(ViewerMode.SPRAY)
+        w_pt = ui_size_to_pt(float(st["width"]))  # type: ignore[arg-type]
+        opacity = float(st["opacity"])  # type: ignore[arg-type]
+        new_dots = generate_spray_dots(
+            self._paint_last_pt.x,
+            self._paint_last_pt.y,
+            w_pt,
+            opacity,
+            self._spray_rng,
+            count=max(4, round(6 + w_pt * 1.4)),
+        )
+        self._paint_active_dots.extend(new_dots)
+        if self._paint_item is not None:
+            self._paint_item.set_strokes(
+                self._paint_strokes, active=self._current_active_stroke()
+            )
+
+    def get_paint_strokes(self) -> tuple[PaintStroke, ...]:
+        """Return immutable tuple of current page's vector freehand strokes."""
+        return tuple(self._paint_strokes)
+
+    def load_paint_strokes(
+        self,
+        strokes: Sequence[PaintStroke],
+        legacy_png: bytes | None = None,
+    ) -> None:
+        """Load vector strokes (and optional legacy raster PNG) into the paint layer."""
+        self._paint_strokes = list(strokes)
+        if self._paint_strokes:
+            max_uid = max(s.uid for s in self._paint_strokes)
+            self._paint_next_uid = max(self._paint_next_uid, max_uid + 1)
+        if self._paint_item is not None:
+            legacy_img: QImage | None = None
+            if legacy_png and not strokes:
+                loaded = QImage()
+                if loaded.loadFromData(legacy_png, "PNG"):
+                    legacy_img = loaded.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+            self._paint_item.set_legacy_raster(legacy_img)
+            self._paint_item.set_strokes(self._paint_strokes, active=None)
 
     def load_paint_layer(self, png_bytes: bytes | None) -> None:
-        """Load persisted PNG bytes into the current page's erasable paint layer."""
-        if not png_bytes:
-            if self._paint_image is not None:
-                self._paint_image.fill(Qt.GlobalColor.transparent)
-                self._refresh_paint_pixmap()
+        """Load legacy PNG bytes into the paint layer when no vector strokes exist."""
+        if self._paint_item is None:
             return
-        img = self._ensure_paint_image()
-        if img is None:
+        if not png_bytes:
+            self._paint_item.set_legacy_raster(None)
             return
         loaded = QImage()
         if loaded.loadFromData(png_bytes, "PNG"):
-            scaled = loaded.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied).scaled(
-                img.size(),
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+            self._paint_item.set_legacy_raster(
+                loaded.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
             )
-            self._paint_image = scaled
-            self._refresh_paint_pixmap()
 
     def export_paint_layer_png(self) -> bytes | None:
-        """Export current paint layer as PNG bytes, or ``None`` if fully transparent."""
-        if self._paint_image is None:
+        """Render current vector freehand strokes to PNG bytes, or ``None`` if empty."""
+        if self._paint_page_size is None or not self._paint_strokes:
             return None
-        alpha_img = self._paint_image.convertToFormat(QImage.Format.Format_Alpha8)
-        raw = bytes(alpha_img.constBits())
-        if raw.strip(b"\x00") == b"":
-            return None
-        buf = QBuffer()
-        buf.open(QIODevice.OpenModeFlag.WriteOnly)
-        self._paint_image.save(buf, "PNG")
-        return bytes(buf.data())
+        return render_strokes_to_png(
+            self._paint_strokes, self._paint_page_size[0], self._paint_page_size[1]
+        )
 
     def get_paint_style(self, mode: ViewerMode | None = None) -> dict[str, object]:
         key = (mode or self._mode).value
@@ -1204,7 +1399,7 @@ class PdfCanvasView(QGraphicsView):
         if color is not None:
             st["color"] = (float(color[0]), float(color[1]), float(color[2]))
         if width is not None:
-            st["width"] = max(0.5, min(120.0, float(width)))
+            st["width"] = max(0.2, min(120.0, float(width)))
         if opacity is not None:
             st["opacity"] = max(0.05, min(1.0, float(opacity)))
 
@@ -1216,8 +1411,7 @@ class PdfCanvasView(QGraphicsView):
         *,
         dt: float | None = None,
     ) -> None:
-        img = self._ensure_paint_image()
-        if img is None:
+        if self._paint_item is None:
             return
         st = self.get_paint_style(mode)
         raw_color = st["color"]
@@ -1226,39 +1420,85 @@ class PdfCanvasView(QGraphicsView):
             float(raw_color[1]),  # type: ignore[index]
             float(raw_color[2]),  # type: ignore[index]
         )
-        width_ui = float(st["width"])  # type: ignore[arg-type]
+        width_pt = ui_size_to_pt(float(st["width"]))  # type: ignore[arg-type]
         opacity = float(st["opacity"])  # type: ignore[arg-type]
-        state = self._paint_stroke_state
-        if state is None:
-            w_img = ui_px_to_img_px(width_ui, self._paint_scale)
-            state = init_stroke_state(
-                p0.x * self._paint_scale,
-                p0.y * self._paint_scale,
-                w_img,
-                mode.value,
+
+        if mode is ViewerMode.ERASER:
+            updated, changed = erase_strokes_along_segment(
+                self._paint_strokes,
+                p0,
+                p1,
+                radius_pt=max(0.2, width_pt * 0.5),
+                next_uid_fn=self._alloc_paint_uid,
             )
-        dirty_img = paint_stroke_segment(
-            img,
-            self._paint_stroke_buffer if mode is ViewerMode.MARKER else None,
-            p0,
-            p1,
-            mode.value,
-            color_rgb,
-            width_ui,
-            opacity,
-            self._paint_scale,
-            state,
-            dt=dt,
-        )
-        if self._paint_item is not None:
-            inv = 1.0 / self._paint_scale
-            dirty_scene = QRectF(
-                dirty_img.left() * inv,
-                dirty_img.top() * inv,
-                dirty_img.width() * inv,
-                dirty_img.height() * inv,
+            if changed:
+                self._paint_strokes = updated
+                self._paint_eraser_dirty = True
+                self._paint_item.set_strokes(self._paint_strokes, active=None)
+            return
+
+        if mode is ViewerMode.SPRAY:
+            dist = math.hypot(p1.x - p0.x, p1.y - p0.y)
+            steps = max(1, int(dist / max(0.5, width_pt * 0.35)))
+            dots: list[SprayDot] = []
+            for i in range(steps + 1):
+                t = i / steps
+                cx = p0.x + (p1.x - p0.x) * t
+                cy = p0.y + (p1.y - p0.y) * t
+                dots.extend(
+                    generate_spray_dots(
+                        cx, cy, width_pt, opacity, self._spray_rng, max(5, round(6 + width_pt))
+                    )
+                )
+            if self._painting_active:
+                self._paint_active_dots.extend(dots)
+                self._paint_item.set_strokes(
+                    self._paint_strokes, active=self._current_active_stroke()
+                )
+            else:
+                self._paint_strokes.append(
+                    PaintStroke(
+                        uid=self._alloc_paint_uid(),
+                        tool="spray",
+                        color=color_rgb,
+                        width_pt=width_pt,
+                        opacity=opacity,
+                        dots=tuple(dots),
+                        seed=self._spray_rng.randint(1, 2_000_000_000),
+                    )
+                )
+                self._paint_item.set_strokes(self._paint_strokes, active=None)
+            return
+
+        now = time.perf_counter()
+        dt_val = max(0.004, float(dt)) if dt is not None else (1.0 / 60.0)
+        dist_pt = math.hypot(p1.x - p0.x, p1.y - p0.y)
+        speed = dist_pt / dt_val
+        if self._painting_active:
+            t_rel = now - self._paint_active_start_time
+            if not self._paint_active_samples:
+                self._paint_active_samples.append(StrokeSample(p0.x, p0.y, t_rel, speed))
+            if dist_pt > 0.01 or len(self._paint_active_samples) == 1:
+                self._paint_active_samples.append(StrokeSample(p1.x, p1.y, t_rel, speed))
+            self._paint_item.set_strokes(
+                self._paint_strokes, active=self._current_active_stroke()
             )
-            self._paint_item.update(dirty_scene)
+        else:
+            self._paint_strokes.append(
+                PaintStroke(
+                    uid=self._alloc_paint_uid(),
+                    tool=mode.value,
+                    color=color_rgb,
+                    width_pt=width_pt,
+                    opacity=opacity,
+                    samples=(
+                        StrokeSample(p0.x, p0.y, 0.0, speed),
+                        StrokeSample(p1.x, p1.y, dt_val, speed),
+                    ),
+                    seed=self._spray_rng.randint(1, 2_000_000_000),
+                )
+            )
+            self._paint_item.set_strokes(self._paint_strokes, active=None)
 
     def set_mode(self, mode: ViewerMode) -> None:
         """Switch active tool mode and update cursor/drag behavior."""
@@ -1416,15 +1656,36 @@ class PdfCanvasView(QGraphicsView):
         if target is None:
             self._smooth_zoom_timer.stop()
             return
+        now = time.perf_counter()
+        dt = (
+            max(0.004, min(0.05, now - self._smooth_last_tick))
+            if self._smooth_last_tick
+            else 0.016
+        )
+        self._smooth_last_tick = now
         cur = self._zoom_factor
         diff_ratio = abs(target - cur) / max(cur, 0.01)
-        if diff_ratio < 0.008:
+        if diff_ratio < 0.005:
             self._smooth_zoom_timer.stop()
             self._smooth_target_zoom = None
+            self._smooth_last_tick = 0.0
             self.zoom_at(target, self._smooth_anchor_vp, interactive=True)
             return
-        next_zoom = cur + (target - cur) * 0.35
+        alpha = 1.0 - math.exp(-dt / 0.042)
+        next_zoom = cur + (target - cur) * alpha
         self.zoom_at(next_zoom, self._smooth_anchor_vp, interactive=True)
+        # Stream HD updates continuously during long smooth zooms
+        if (
+            self._page_item is not None
+            and (
+                self._smooth_last_hd_zoom <= 0.0
+                or abs(next_zoom - self._smooth_last_hd_zoom) / max(self._smooth_last_hd_zoom, 0.01)
+                > 0.14
+            )
+        ):
+            self._smooth_last_hd_zoom = next_zoom
+            vis_rect = self.mapToScene(self.viewport().rect()).boundingRect()
+            self._page_item.request_hd_viewport(target, vis_rect)
 
     def zoom_at(
         self,
@@ -1785,16 +2046,16 @@ class PdfCanvasView(QGraphicsView):
             cancelled = True
 
         if self._painting_active:
+            self._spray_timer.stop()
             self._painting_active = False
             self._paint_last_pt = None
-            self._paint_stroke_state = None
-            self._paint_stroke_buffer = None
+            self._paint_active_samples = []
+            self._paint_active_dots = []
+            if self._paint_pre_stroke_strokes is not None:
+                self._paint_strokes = list(self._paint_pre_stroke_strokes)
+                self._paint_pre_stroke_strokes = None
             if self._paint_item is not None:
-                self._paint_item.set_stroke_buffer(None)
-            if self._paint_pre_stroke_image is not None:
-                self._paint_image = self._paint_pre_stroke_image.copy()
-                self._paint_pre_stroke_image = None
-                self._refresh_paint_pixmap()
+                self._paint_item.set_strokes(self._paint_strokes, active=None)
             cancelled = True
 
         if self._middle_panning:
@@ -2230,33 +2491,18 @@ class PdfCanvasView(QGraphicsView):
             event.accept()
             return
 
-        if self._is_paint_mode(self._mode) and (img := self._ensure_paint_image()) is not None:
+        if self._is_paint_mode(self._mode) and self._paint_item is not None:
             self._painting_active = True
-            self._paint_pre_stroke_image = img.copy()
+            self._paint_eraser_dirty = False
+            self._paint_pre_stroke_strokes = list(self._paint_strokes)
+            self._paint_active_samples = []
+            self._paint_active_dots = []
+            self._paint_active_seed = self._spray_rng.randint(1, 2_000_000_000)
+            self._paint_active_start_time = time.perf_counter()
             self._paint_last_pt = pt
-            st = self.get_paint_style(self._mode)
-            w_img = ui_px_to_img_px(float(st["width"]), self._paint_scale)  # type: ignore[arg-type]
-            opacity = float(st["opacity"])  # type: ignore[arg-type]
-            self._paint_stroke_state = init_stroke_state(
-                pt.x * self._paint_scale,
-                pt.y * self._paint_scale,
-                w_img,
-                self._mode.value,
-            )
-            if self._mode is ViewerMode.MARKER:
-                buf = QImage(
-                    img.size(),
-                    QImage.Format.Format_ARGB32_Premultiplied,
-                )
-                buf.fill(Qt.GlobalColor.transparent)
-                self._paint_stroke_buffer = buf
-                if self._paint_item is not None:
-                    self._paint_item.set_stroke_buffer(buf, opacity * MARKER_ALPHA_FACTOR)
-            else:
-                self._paint_stroke_buffer = None
-                if self._paint_item is not None:
-                    self._paint_item.set_stroke_buffer(None)
             self._paint_segment(pt, pt, self._mode)
+            if self._mode is ViewerMode.SPRAY:
+                self._spray_timer.start()
             event.accept()
             return
 
@@ -2492,6 +2738,7 @@ class PdfCanvasView(QGraphicsView):
         """Update live drafting rubber-band geometry under the cursor (Ctrl snaps 30°)."""
         cursor_scene_pt = self.mapToScene(event.position().toPoint())
         self.cursor_coords_changed.emit(float(cursor_scene_pt.x()), float(cursor_scene_pt.y()))
+        self._update_brush_cursor(cursor_scene_pt)
         if self._middle_panning and self._middle_pan_last_pos is not None:
             delta = event.position() - self._middle_pan_last_pos
             self._middle_pan_last_pos = event.position()
@@ -2576,27 +2823,37 @@ class PdfCanvasView(QGraphicsView):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Restore drag mode after middle-mouse panning or finalize freehand highlight."""
         if event.button() == Qt.MouseButton.LeftButton and self._painting_active:
-            if (
-                self._paint_stroke_buffer is not None
-                and self._paint_image is not None
-            ):
-                st = self.get_paint_style(self._mode)
-                opacity = float(st["opacity"])  # type: ignore[arg-type]
-                painter = QPainter(self._paint_image)
-                try:
-                    painter.setOpacity(max(0.05, min(1.0, opacity * MARKER_ALPHA_FACTOR)))
-                    painter.drawImage(0, 0, self._paint_stroke_buffer)
-                finally:
-                    painter.end()
-                self._paint_stroke_buffer = None
-                if self._paint_item is not None:
-                    self._paint_item.set_stroke_buffer(None)
-                    self._paint_item.update()
+            self._spray_timer.stop()
+            finished = self._current_active_stroke()
+            changed = False
+            if self._mode is ViewerMode.ERASER:
+                changed = self._paint_eraser_dirty
+            elif finished is not None:
+                self._paint_strokes.append(
+                    PaintStroke(
+                        uid=self._alloc_paint_uid(),
+                        tool=finished.tool,
+                        color=finished.color,
+                        width_pt=finished.width_pt,
+                        opacity=finished.opacity,
+                        samples=finished.samples,
+                        dots=finished.dots,
+                        seed=finished.seed,
+                    )
+                )
+                changed = True
             self._painting_active = False
+            self._paint_eraser_dirty = False
             self._paint_last_pt = None
-            self._paint_stroke_state = None
-            self._paint_pre_stroke_image = None
-            self.paint_layer_changed.emit(self.export_paint_layer_png())
+            self._paint_active_samples = []
+            self._paint_active_dots = []
+            self._paint_pre_stroke_strokes = None
+            if self._paint_item is not None:
+                self._paint_item.set_strokes(self._paint_strokes, active=None)
+            if changed:
+                png = self.export_paint_layer_png()
+                self.paint_strokes_changed.emit(tuple(self._paint_strokes), png)
+                self.paint_layer_changed.emit(png)
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._pencil_drawing:
