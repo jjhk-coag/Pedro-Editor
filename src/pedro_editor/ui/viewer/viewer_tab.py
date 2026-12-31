@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QIODevice,
     QPoint,
     QPointF,
+    QRectF,
     QSize,
     Qt,
     QThreadPool,
@@ -26,8 +27,10 @@ from PySide6.QtGui import (
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
+    QImage,
     QKeySequence,
     QMouseEvent,
+    QPainter,
     QShortcut,
     QTextCharFormat,
     QUndoCommand,
@@ -61,6 +64,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStyleOptionGraphicsItem,
     QTabBar,
     QTabWidget,
     QTextEdit,
@@ -75,6 +79,8 @@ from pedro_editor.core import (
     BookmarkEntry,
     CustomShapeDefinition,
     CustomShapeLibrary,
+    CustomStampDefinition,
+    CustomStampLibrary,
     InvalidInputError,
     LineStyle,
     MeasurementKind,
@@ -110,7 +116,12 @@ from pedro_editor.ui.ribbon_widgets import (
     configure_compact_ribbon_button,
     configure_large_ribbon_button,
 )
-from pedro_editor.ui.viewer.canvas import PdfCanvasView, ViewerMode, extract_dropped_pdf
+from pedro_editor.ui.viewer.canvas import (
+    PdfCanvasView,
+    ViewerMode,
+    evict_async_pdf_cache,
+    extract_dropped_pdf,
+)
 from pedro_editor.ui.viewer.document_session import DocumentSession, SessionSnapshot
 from pedro_editor.ui.viewer.shape_dialog import ExactShapeDialog
 from pedro_editor.ui.viewer.thumbnails import ThumbnailSidebar
@@ -262,6 +273,7 @@ class PdfViewerTab(QWidget):
         self._on_error = on_error
         self._prefs = preferences
         self._shape_library = custom_shapes if custom_shapes is not None else CustomShapeLibrary()
+        self._stamp_library = CustomStampLibrary()
         self._show_internal_ribbon = show_internal_ribbon
         self._dark_theme: bool = False
         self._thread_pool = QThreadPool.globalInstance()
@@ -614,7 +626,13 @@ class PdfViewerTab(QWidget):
         hc_col2.addWidget(_make_quick_mode_btn(ViewerMode.LINE))
         g_hcomm_l.addLayout(hc_col1)
         g_hcomm_l.addLayout(hc_col2)
-        g_hcomm_l.addWidget(_make_quick_mode_btn(ViewerMode.STAMP, large=True))
+        quick_stamp_btn = _make_quick_mode_btn(ViewerMode.STAMP, large=True)
+        self._stamp_menu = QMenu(self)
+        self._stamp_menu.setToolTipsVisible(True)
+        self._stamp_menu.aboutToShow.connect(self._rebuild_stamp_menu)
+        quick_stamp_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        quick_stamp_btn.setMenu(self._stamp_menu)
+        g_hcomm_l.addWidget(quick_stamp_btn)
         g_hcomm.set_content_layout(g_hcomm_l)
         home_l.addWidget(g_hcomm)
         home_l.addStretch(1)
@@ -811,6 +829,8 @@ class PdfViewerTab(QWidget):
         gc_st_l.setSpacing(2)
         stamp_btn = self._make_mode_btn(ViewerMode.STAMP)
         configure_large_ribbon_button(stamp_btn, icon_size=22)
+        stamp_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        stamp_btn.setMenu(self._stamp_menu)
         redact_btn = self._make_mode_btn(ViewerMode.REDACT)
         configure_large_ribbon_button(redact_btn, icon_size=22)
         gc_st_l.addWidget(stamp_btn)
@@ -1445,6 +1465,15 @@ class PdfViewerTab(QWidget):
         self._stamp_as_annot_cb = QCheckBox()
         self._stamp_as_annot_cb.setChecked(True)
         stamp_form.addRow("", self._stamp_as_annot_cb)
+
+        custom_stamp_row = QWidget()
+        cs_layout = QHBoxLayout(custom_stamp_row)
+        cs_layout.setContentsMargins(0, 2, 0, 0)
+        self._stamp_from_sel_btn = QPushButton()
+        self._stamp_from_file_btn = QPushButton()
+        cs_layout.addWidget(self._stamp_from_sel_btn)
+        cs_layout.addWidget(self._stamp_from_file_btn)
+        stamp_form.addRow("", custom_stamp_row)
         layout.addWidget(self._stamp_group)
 
         # Overlays list + Group / Lock / Z-order controls
@@ -1697,6 +1726,8 @@ class PdfViewerTab(QWidget):
         self._stamp_rot_spin.valueChanged.connect(self._on_stamp_control_changed)
         self._stamp_opacity_spin.valueChanged.connect(self._on_stamp_control_changed)
         self._stamp_as_annot_cb.toggled.connect(self._on_stamp_control_changed)
+        self._stamp_from_sel_btn.clicked.connect(lambda: self.create_stamp_from_selection())
+        self._stamp_from_file_btn.clicked.connect(lambda: self.create_stamp_from_file())
 
         self._group_btn.clicked.connect(self.group_selected)
         self._ungroup_btn.clicked.connect(self.ungroup_selected)
@@ -2019,6 +2050,8 @@ class PdfViewerTab(QWidget):
         self._stamp_rot_lbl.setText(self._t("viewer_stamp_rotation"))
         self._stamp_opacity_lbl.setText(self._t("viewer_stamp_opacity"))
         self._stamp_as_annot_cb.setText(self._t("viewer_stamp_as_annot"))
+        self._stamp_from_sel_btn.setText(self._t("viewer_stamp_from_selection"))
+        self._stamp_from_file_btn.setText(self._t("viewer_stamp_from_file"))
 
         self._overlays_group.setTitle(self._t("viewer_overlays_group"))
         self._group_btn.setText(self._t("viewer_group_btn"))
@@ -2214,6 +2247,207 @@ class PdfViewerTab(QWidget):
     def shape_library(self) -> CustomShapeLibrary:
         """Custom shape library backing this viewer tab."""
         return self._shape_library
+
+    @property
+    def stamp_library(self) -> CustomStampLibrary:
+        """Custom stamp library backing this viewer tab."""
+        return self._stamp_library
+
+    def _rebuild_stamp_menu(self) -> None:
+        menu = self._stamp_menu
+        menu.clear()
+        preset_header = menu.addAction(self._t("viewer_stamp_preset_section"))
+        preset_header.setEnabled(False)
+        for preset in StampPreset:
+            act = menu.addAction(get_preset_stamp_text(preset, self._lang))
+            act.triggered.connect(
+                lambda _checked=False, p=preset: self._activate_preset_stamp(p)
+            )
+
+        menu.addSeparator()
+        custom_header = menu.addAction(self._t("viewer_stamp_custom_section"))
+        custom_header.setEnabled(False)
+        custom_stamps = self._stamp_library.list_stamps()
+        if not custom_stamps:
+            empty = menu.addAction(self._t("viewer_stamp_custom_empty"))
+            empty.setEnabled(False)
+        else:
+            for cs in custom_stamps:
+                act = menu.addAction(cs.name)
+                act.setIcon(get_icon("stamp", dark=self._dark_theme, size=16))
+                act.triggered.connect(
+                    lambda _checked=False, s=cs: self._activate_custom_stamp(s)
+                )
+            del_menu = menu.addMenu(self._t("viewer_stamp_delete_custom"))
+            for cs in custom_stamps:
+                d_act = del_menu.addAction(cs.name)
+                d_act.triggered.connect(
+                    lambda _checked=False, n=cs.name: self._delete_custom_stamp(n)
+                )
+
+        menu.addSeparator()
+        has_sel = bool(self._active_selected_keys())
+        act_sel = menu.addAction(self._t("viewer_stamp_from_selection"))
+        act_sel.setIcon(get_icon("stamp", dark=self._dark_theme, size=16))
+        self._set_enabled_with_reason(
+            act_sel, has_sel, self._t("viewer_stamp_from_selection"), "reason_no_selection"
+        )
+        act_sel.triggered.connect(lambda: self.create_stamp_from_selection())
+
+        act_file = menu.addAction(self._t("viewer_stamp_from_file"))
+        act_file.setIcon(get_icon("folder", dark=self._dark_theme, size=16))
+        act_file.triggered.connect(lambda: self.create_stamp_from_file())
+
+    def _activate_preset_stamp(self, preset: StampPreset) -> None:
+        self._syncing_controls = True
+        try:
+            k_idx = self._stamp_kind_combo.findData(StampKind.PRESET)
+            if k_idx >= 0:
+                self._stamp_kind_combo.setCurrentIndex(k_idx)
+            p_idx = self._stamp_preset_combo.findData(preset)
+            if p_idx >= 0:
+                self._stamp_preset_combo.setCurrentIndex(p_idx)
+            self._update_stamp_kind_ui()
+        finally:
+            self._syncing_controls = False
+        self.set_mode(ViewerMode.STAMP)
+
+    def _activate_custom_stamp(self, stamp_def: CustomStampDefinition) -> None:
+        self._syncing_controls = True
+        try:
+            k_idx = self._stamp_kind_combo.findData(StampKind.IMAGE)
+            if k_idx >= 0:
+                self._stamp_kind_combo.setCurrentIndex(k_idx)
+            self._stamp_image_edit.setText(str(stamp_def.image_path))
+            self._stamp_width_spin.setValue(stamp_def.default_width_pt)
+            self._stamp_height_spin.setValue(stamp_def.default_height_pt)
+            self._update_stamp_kind_ui()
+        finally:
+            self._syncing_controls = False
+        self.set_mode(ViewerMode.STAMP)
+
+    def _delete_custom_stamp(self, name: str) -> None:
+        self._stamp_library.delete_stamp(name)
+        self._rebuild_stamp_menu()
+
+    def create_stamp_from_selection(
+        self, name: str | None = None
+    ) -> CustomStampDefinition | None:
+        """Render currently selected overlay item(s) to transparent PNG and save as a stamp."""
+        keys = self._active_selected_keys()
+        if not keys:
+            return None
+        items = [
+            it
+            for kind, uid in keys
+            if (it := self._canvas._get_overlay_item(kind, uid)) is not None
+        ]
+        if not items:
+            return None
+
+        union_rect = QRectF()
+        for it in items:
+            fn = getattr(it, "scene_content_rect", None)
+            r = fn() if callable(fn) else it.sceneBoundingRect()
+            union_rect = r if union_rect.isNull() else union_rect.united(r)
+        union_rect = union_rect.adjusted(-4.0, -4.0, 4.0, 4.0)
+        if union_rect.width() <= 1.0 or union_rect.height() <= 1.0:
+            return None
+
+        if name is None:
+            chosen, ok = QInputDialog.getText(
+                self,
+                self._t("viewer_stamp_prompt_title"),
+                self._t("viewer_stamp_prompt_label"),
+            )
+            if not ok or not chosen.strip():
+                return None
+            name = chosen.strip()
+
+        max_side = max(1.0, union_rect.width(), union_rect.height())
+        scale = min(240.0 / 72.0, 2000.0 / max_side)
+        img_w = max(8, round(union_rect.width() * scale))
+        img_h = max(8, round(union_rect.height() * scale))
+        img = QImage(img_w, img_h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+
+        items_sorted = sorted(items, key=lambda obj: obj.zValue())
+        prev_selected = {it: it.isSelected() for it in items_sorted}
+        prev_sync = self._canvas._syncing_selection
+        self._canvas._syncing_selection = True
+        try:
+            for it in items_sorted:
+                it.setSelected(False)
+            painter = QPainter(img)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            try:
+                painter.scale(scale, scale)
+                painter.translate(-union_rect.left(), -union_rect.top())
+                opt = QStyleOptionGraphicsItem()
+                for it in items_sorted:
+                    painter.save()
+                    painter.setTransform(it.sceneTransform(), combine=True)
+                    it.paint(painter, opt, None)
+                    painter.restore()
+            finally:
+                painter.end()
+        finally:
+            for it, was_sel in prev_selected.items():
+                it.setSelected(was_sel)
+            self._canvas._syncing_selection = prev_sync
+
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "PNG")
+        png_bytes = bytes(buf.data())
+        if not png_bytes:
+            return None
+
+        definition = self._stamp_library.save_stamp_from_png_bytes(
+            name,
+            png_bytes,
+            default_width_pt=union_rect.width(),
+            default_height_pt=union_rect.height(),
+        )
+        self._rebuild_stamp_menu()
+        self._activate_custom_stamp(definition)
+        return definition
+
+    def create_stamp_from_file(
+        self,
+        file_path: Path | None = None,
+        name: str | None = None,
+    ) -> CustomStampDefinition | None:
+        """Import a local raster/SVG image file into the custom stamp library and activate it."""
+        if file_path is None:
+            chosen_path, _ = QFileDialog.getOpenFileName(
+                self, self._t("dialog_open_images"), "", self._t("filter_stamp_images")
+            )
+            if not chosen_path:
+                return None
+            file_path = Path(chosen_path)
+
+        if name is None:
+            chosen_name, ok = QInputDialog.getText(
+                self,
+                self._t("viewer_stamp_prompt_title"),
+                self._t("viewer_stamp_prompt_label"),
+                text=file_path.stem,
+            )
+            if not ok or not chosen_name.strip():
+                return None
+            name = chosen_name.strip()
+
+        try:
+            definition = self._stamp_library.save_stamp_from_file(name, file_path)
+        except Exception as exc:
+            self._emit_error(str(exc))
+            return None
+
+        self._rebuild_stamp_menu()
+        self._activate_custom_stamp(definition)
+        return definition
 
     def _rebuild_shapes_menu(self) -> None:
         self._shapes_menu.clear()
@@ -2651,6 +2885,7 @@ class PdfViewerTab(QWidget):
         return self._session.page_count
 
     def close_document(self) -> None:
+        evict_async_pdf_cache(self._doc_key())
         self._canvas.clear_page()
         self._thumbnails.clear()
         self._bookmarks_list.clear()
@@ -2668,6 +2903,8 @@ class PdfViewerTab(QWidget):
     def close_all_documents(self) -> None:
         """Close every open document tab session cleanly to release all PDF handles."""
         for st in self._doc_tabs:
+            if st.session.path is not None:
+                evict_async_pdf_cache(str(st.session.path))
             st.session.close()
             st.undo_stack.clear()
         self._doc_tabs = [_DocTabState(session=DocumentSession(), undo_stack=QUndoStack(self))]
@@ -4775,6 +5012,16 @@ class PdfViewerTab(QWidget):
                 lambda _checked=False, a=z_action: self.change_selected_z_order(a)
             )
 
+        act_save_stamp = menu.addAction(self._t("viewer_stamp_save_ctx"))
+        act_save_stamp.setIcon(get_icon("stamp", dark=self._dark_theme, size=16))
+        self._set_enabled_with_reason(
+            act_save_stamp,
+            bool(keys),
+            self._t("viewer_stamp_save_ctx"),
+            "reason_no_selection",
+        )
+        act_save_stamp.triggered.connect(lambda: self.create_stamp_from_selection())
+
         menu.addSeparator()
         can_del = any(not self._session.is_locked(k, u) for k, u in keys)
         del_reason = "reason_locked" if keys and not can_del else "reason_no_selection"
@@ -5240,16 +5487,19 @@ class PdfViewerTab(QWidget):
         old_s = entry.spec
         dx = dy = 0.0
         if (
-            old_s.kind is AnnotationKind.ARROW
-            and len(old_s.points) == 2
-            and len(updated_spec.points) == 2
+            len(old_s.points) >= 2
+            and len(old_s.points) == len(updated_spec.points)
         ):
-            d0x = updated_spec.points[0].x - old_s.points[0].x
-            d0y = updated_spec.points[0].y - old_s.points[0].y
-            d1x = updated_spec.points[1].x - old_s.points[1].x
-            d1y = updated_spec.points[1].y - old_s.points[1].y
-            if abs(d0x - d1x) < 1e-4 and abs(d0y - d1y) < 1e-4:
-                dx, dy = d0x, d0y
+            deltas_x = [
+                np.x - op.x for op, np in zip(old_s.points, updated_spec.points, strict=True)
+            ]
+            deltas_y = [
+                np.y - op.y for op, np in zip(old_s.points, updated_spec.points, strict=True)
+            ]
+            if all(abs(d - deltas_x[0]) < 1e-4 for d in deltas_x) and all(
+                abs(d - deltas_y[0]) < 1e-4 for d in deltas_y
+            ):
+                dx, dy = deltas_x[0], deltas_y[0]
         elif abs(old_s.width - updated_spec.width) < 1e-4 and (
             abs(old_s.height - updated_spec.height) < 1e-4
         ):

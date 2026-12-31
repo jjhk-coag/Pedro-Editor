@@ -41,6 +41,10 @@ from pedro_editor.core.custom_shapes import (
     CustomShapeDefinition,
     CustomShapeLibrary,
 )
+from pedro_editor.core.custom_stamps import (
+    CustomStampDefinition,
+    CustomStampLibrary,
+)
 from pedro_editor.core.exceptions import (
     CorruptedPdfError,
     EmptyPdfError,
@@ -156,6 +160,8 @@ __all__ = [
     "CorruptedPdfError",
     "CustomShapeDefinition",
     "CustomShapeLibrary",
+    "CustomStampDefinition",
+    "CustomStampLibrary",
     "EmptyPdfError",
     "EncryptedPdfError",
     "FlattenConfig",
