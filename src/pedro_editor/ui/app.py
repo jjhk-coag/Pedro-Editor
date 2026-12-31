@@ -366,6 +366,8 @@ class MainWindow(QMainWindow):
             return
         tab_idx, in_edit, out_edit, suffix = entry
         in_edit.setText(src_str)
+        if tool_key == "compress":
+            self._update_compression_estimate()
         if out_edit is not None and not out_edit.text().strip():
             out_edit.setText(str(src.with_name(f"{src.stem}{suffix}")))
         if tool_key == "watermark" and not self._num_in.text().strip():
@@ -1131,6 +1133,8 @@ class MainWindow(QMainWindow):
         is_proc = idx >= 1
         self._proc_preview_pane.setVisible(is_proc)
         self._ribbon_processing.setVisible(is_proc)
+        if hasattr(self, "_ribbon"):
+            self._ribbon.setMaximumHeight(34 if is_proc else 118)
         if hasattr(self, "_status_container"):
             self._status_container.setVisible(is_proc)
 

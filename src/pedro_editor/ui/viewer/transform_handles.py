@@ -494,6 +494,10 @@ def _stamp_appearance_key(spec: StampSpec) -> tuple[object, ...]:
         spec.date_str,
         spec.signer,
         spec.color,
+        spec.recolor,
+        spec.replace_from_color,
+        spec.replace_to_color,
+        round(spec.replace_tolerance, 4),
         str(spec.image_path) if spec.image_path is not None else None,
         spec.placement.opacity,
     )

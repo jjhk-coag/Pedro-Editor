@@ -7,13 +7,16 @@ from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, Qt
-from PySide6.QtGui import QGuiApplication, QPainter, QPixmap
+from PySide6.QtGui import QGuiApplication, QPainter, QPixmap, QWheelEvent
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QComboBox,
+    QLineEdit,
     QProxyStyle,
+    QScrollArea,
+    QSlider,
     QStyle,
     QStyleOption,
     QWidget,
@@ -28,23 +31,91 @@ _THEME_ICON_DIR = Path(tempfile.gettempdir()) / "pedro_editor_theme_icons"
 
 
 class FocusOnlyWheelFilter(QObject):
-    """Ignore wheel events on SpinBox/ComboBox unless the widget explicitly has focus."""
+    """Require explicit click-focus before wheel changes SpinBox/ComboBox/Slider values."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._forwarding = False
+
+    @staticmethod
+    def _value_control(obj: QObject) -> QWidget | None:
+        if isinstance(obj, (QAbstractSpinBox, QComboBox, QSlider)):
+            return obj
+        if isinstance(obj, QLineEdit) and isinstance(obj.parent(), (QAbstractSpinBox, QComboBox)):
+            return obj.parent()
+        return None
+
+    @staticmethod
+    def _enforce_strong_focus(ctrl: QWidget) -> None:
+        if ctrl.focusPolicy() == Qt.FocusPolicy.WheelFocus:
+            ctrl.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    @staticmethod
+    def _is_explicitly_focused(ctrl: QWidget) -> bool:
+        if ctrl.hasFocus():
+            return True
+        if isinstance(ctrl, (QAbstractSpinBox, QComboBox)):
+            le = ctrl.lineEdit()
+            if le is not None and le.hasFocus():
+                return True
+        return False
+
+    @staticmethod
+    def _find_scroll_area(ctrl: QWidget) -> QScrollArea | None:
+        cur = ctrl.parentWidget()
+        while cur is not None:
+            if isinstance(cur, QScrollArea):
+                return cur
+            cur = cur.parentWidget()
+        return None
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
-        if (
-            event.type() == QEvent.Type.Wheel
-            and isinstance(obj, (QAbstractSpinBox, QComboBox))
-            and not obj.hasFocus()
-        ):
-            event.ignore()
-            return True
-        return False
+        ev_type = event.type()
+        if ev_type != QEvent.Type.Wheel:
+            if ev_type == QEvent.Type.Enter:
+                ctrl = self._value_control(obj)
+                if ctrl is not None:
+                    self._enforce_strong_focus(ctrl)
+            return False
+
+        if self._forwarding:
+            return False
+
+        ctrl = self._value_control(obj)
+        if ctrl is None:
+            return False
+
+        self._enforce_strong_focus(ctrl)
+        if self._is_explicitly_focused(ctrl):
+            return False
+
+        # Forward wheel smoothly to enclosing QScrollArea so docks still scroll cleanly
+        scroll_area = self._find_scroll_area(ctrl)
+        if scroll_area is not None and isinstance(event, QWheelEvent):
+            vsb = scroll_area.verticalScrollBar()
+            hsb = scroll_area.horizontalScrollBar()
+            dy = event.angleDelta().y()
+            dx = event.angleDelta().x()
+            self._forwarding = True
+            try:
+                if dy != 0 and vsb.maximum() > vsb.minimum():
+                    step = max(16, vsb.singleStep() * 3)
+                    vsb.setValue(vsb.value() - round(dy / 120.0 * step))
+                elif dx != 0 and hsb.maximum() > hsb.minimum():
+                    step = max(16, hsb.singleStep() * 3)
+                    hsb.setValue(hsb.value() - round(dx / 120.0 * step))
+            finally:
+                self._forwarding = False
+
+        event.ignore()
+        return True
 
 
 def _ensure_chevron_icons(effective: EffectiveTheme) -> dict[str, str]:
-    """Render crisp cached 10x10 SVG chevron PNGs for QSpinBox and QComboBox arrows."""
+    """Render crisp cached 12x12 SVG icons for chevrons, close ×, and checkbox ✓."""
     _THEME_ICON_DIR.mkdir(parents=True, exist_ok=True)
     color = "#E6EAF2" if effective == "dark" else "#1E293B"
+    close_color = "#E6EAF2" if effective == "dark" else "#334155"
     specs = {
         "up": (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
@@ -56,10 +127,21 @@ def _ensure_chevron_icons(effective: EffectiveTheme) -> dict[str, str]:
             f'<path d="M2.5 4.5L6 8l3.5-3.5" fill="none" stroke="{color}" '
             f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
         ),
+        "close": (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
+            f'<path d="M3 3l6 6M9 3l-6 6" fill="none" stroke="{close_color}" '
+            f'stroke-width="1.8" stroke-linecap="round"/></svg>'
+        ),
+        "check": (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
+            '<path d="M2.2 6.2L4.8 8.8L9.8 3.2" fill="none" stroke="#FFFFFF" '
+            'stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        ),
     }
     urls: dict[str, str] = {}
     for key, svg in specs.items():
-        path = _THEME_ICON_DIR / f"chevron_{effective}_{key}.png"
+        prefix = "chevron" if key in ("up", "down") else "ui"
+        path = _THEME_ICON_DIR / f"{prefix}_{effective}_{key}.png"
         if not path.is_file():
             pm = QPixmap(12, 12)
             pm.fill(Qt.GlobalColor.transparent)
@@ -215,6 +297,20 @@ QTabBar::tab:selected {{
     font-weight: 600;
 }}
 
+QTabBar::close-button {{
+    image: url("{chev["close"]}");
+    subcontrol-position: right;
+    width: 12px;
+    height: 12px;
+    padding: 2px;
+    margin-left: 4px;
+    border-radius: 3px;
+}}
+
+QTabBar::close-button:hover {{
+    background-color: {p["border_strong"]};
+}}
+
 QGroupBox {{
     border: 1px solid {p["border"]};
     border-radius: 6px;
@@ -260,6 +356,42 @@ QToolButton:checked {{
     border-color: {p["accent"]};
     color: {p["accent"]};
     font-weight: 600;
+}}
+
+QToolButton::menu-indicator {{
+    subcontrol-origin: padding;
+    subcontrol-position: bottom right;
+    width: 8px;
+    height: 8px;
+    right: 2px;
+    bottom: 2px;
+}}
+
+QCheckBox {{
+    spacing: 6px;
+    color: {p["text"]};
+}}
+
+QCheckBox::indicator {{
+    width: 15px;
+    height: 15px;
+    border: 1.5px solid {p["border_strong"]};
+    border-radius: 3px;
+    background-color: {p["surface"]};
+}}
+
+QCheckBox::indicator:hover {{
+    border-color: {p["accent"]};
+}}
+
+QCheckBox::indicator:checked {{
+    background-color: {p["accent"]};
+    border-color: {p["accent"]};
+    image: url("{chev["check"]}");
+}}
+
+QCheckBox::indicator:disabled {{
+    opacity: 0.45;
 }}
 
 QPushButton[primary="true"] {{

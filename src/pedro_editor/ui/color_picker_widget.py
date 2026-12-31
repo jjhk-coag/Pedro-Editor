@@ -157,7 +157,8 @@ class DualColorControl(QWidget):
 
         self._menu_btn = QToolButton()
         self._menu_btn.setText("▾")
-        self._menu_btn.setFixedSize(16, 22)
+        self._menu_btn.setFixedSize(20, 22)
+        self._menu_btn.setStyleSheet("padding: 0px; font-size: 11px;")
         self._menu_btn.setIconSize(QSize(10, 10))
         self._menu_btn.clicked.connect(self._open_active_menu)
         layout.addWidget(self._menu_btn)

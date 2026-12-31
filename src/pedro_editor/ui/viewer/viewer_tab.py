@@ -101,6 +101,7 @@ from pedro_editor.core import (
     TextAlign,
     detect_native_page_objects,
     evaluate_measurement,
+    get_preset_stamp_color,
     get_preset_stamp_text,
     instantiate_custom_shape_points,
     normalize_custom_shape_points,
@@ -125,6 +126,7 @@ from pedro_editor.ui.viewer.canvas import (
 )
 from pedro_editor.ui.viewer.document_session import DocumentSession, SessionSnapshot
 from pedro_editor.ui.viewer.shape_dialog import ExactShapeDialog
+from pedro_editor.ui.viewer.stamp_manager_dialog import StampManagerDialog
 from pedro_editor.ui.viewer.thumbnails import ThumbnailSidebar
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
 from pedro_editor.ui.viewer.transform_handles import GridSnapMode
@@ -507,7 +509,7 @@ class PdfViewerTab(QWidget):
             z_combo = QComboBox()
             z_combo.setEditable(True)
             z_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-            z_combo.setFixedWidth(78)
+            z_combo.setFixedWidth(90)
             for pct in (10, 25, 50, 75, 100, 150, 200, 400, 800, 1600, 3200, 6400):
                 z_combo.addItem(f"{pct}%", pct / 100.0)
             z_combo.setCurrentIndex(4)
@@ -640,6 +642,7 @@ class PdfViewerTab(QWidget):
         self._stamp_menu.setToolTipsVisible(True)
         self._stamp_menu.aboutToShow.connect(self._rebuild_stamp_menu)
         quick_stamp_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        quick_stamp_btn.setMinimumWidth(68)
         quick_stamp_btn.setMenu(self._stamp_menu)
         g_hcomm_l.addWidget(quick_stamp_btn)
         g_hcomm.set_content_layout(g_hcomm_l)
@@ -842,6 +845,7 @@ class PdfViewerTab(QWidget):
         stamp_btn = self._make_mode_btn(ViewerMode.STAMP)
         configure_large_ribbon_button(stamp_btn, icon_size=22)
         stamp_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        stamp_btn.setMinimumWidth(68)
         stamp_btn.setMenu(self._stamp_menu)
         redact_btn = self._make_mode_btn(ViewerMode.REDACT)
         configure_large_ribbon_button(redact_btn, icon_size=22)
@@ -937,8 +941,10 @@ class PdfViewerTab(QWidget):
         self._doc_tab_bar.setExpanding(False)
         self._doc_tab_bar.setElideMode(Qt.TextElideMode.ElideMiddle)
         self._new_doc_tab_btn = QToolButton()
+        self._new_doc_tab_btn.setText("+")
         self._new_doc_tab_btn.setIconSize(QSize(14, 14))
-        self._new_doc_tab_btn.setFixedSize(22, 22)
+        self._new_doc_tab_btn.setFixedSize(24, 24)
+        self._new_doc_tab_btn.setStyleSheet("padding: 0px; font-weight: 700; font-size: 14px;")
         self._new_doc_tab_btn.setAutoRaise(True)
         doc_tabs_row.addWidget(self._doc_tab_bar)
         doc_tabs_row.addWidget(self._new_doc_tab_btn)
@@ -985,11 +991,11 @@ class PdfViewerTab(QWidget):
         self._thumbs_dock.setWidget(self._left_tabs)
 
         self._properties_panel = self._build_properties_panel()
-        self._properties_panel.setMinimumSize(260, 220)
+        self._properties_panel.setMinimumSize(316, 220)
         self._properties_panel.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        self._props_dock = _SmartDockWidget(QSize(320, 480), self._workspace)
+        self._props_dock = _SmartDockWidget(QSize(348, 520), self._workspace)
         self._props_dock.setObjectName("props_dock")
         self._props_dock.setAllowedAreas(dock_areas)
         self._props_dock.setFeatures(dock_features)
@@ -1001,7 +1007,7 @@ class PdfViewerTab(QWidget):
             self._thumbs_dock, self._props_dock, Qt.Orientation.Horizontal
         )
         self._workspace.resizeDocks(
-            [self._thumbs_dock, self._props_dock], [200, 332], Qt.Orientation.Horizontal
+            [self._thumbs_dock, self._props_dock], [200, 348], Qt.Orientation.Horizontal
         )
 
         self._props_dock.setVisible(False)
@@ -1129,6 +1135,7 @@ class PdfViewerTab(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setMinimumWidth(0)
 
@@ -1406,9 +1413,14 @@ class PdfViewerTab(QWidget):
         self._redact_edit_group.setVisible(False)
         layout.addWidget(self._redact_edit_group)
 
-        # Stamp builder / live editor
+        # Stamp builder / live editor (with Recolor & Replace Color like PDF-XChange)
         self._stamp_group = QGroupBox()
+        self._stamp_group.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
         stamp_form = QFormLayout(self._stamp_group)
+        stamp_form.setContentsMargins(6, 6, 8, 6)
+        stamp_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self._stamp_kind_lbl = QLabel()
         self._stamp_kind_combo = QComboBox()
         self._stamp_kind_combo.addItem("", StampKind.PRESET)
@@ -1436,6 +1448,44 @@ class PdfViewerTab(QWidget):
         img_layout.addWidget(self._stamp_image_browse_btn)
         stamp_form.addRow(self._stamp_image_lbl, img_row)
 
+        self._stamp_color_lbl = QLabel()
+        self._stamp_color_btn = QPushButton()
+        stamp_form.addRow(self._stamp_color_lbl, self._stamp_color_btn)
+
+        self._stamp_recolor_cb = QCheckBox()
+        self._stamp_recolor_btn = QPushButton()
+        self._stamp_recolor_rgb: tuple[float, float, float] = (0.12, 0.35, 0.78)
+        self._style_color_button(self._stamp_recolor_btn, self._stamp_recolor_rgb)
+        stamp_form.addRow(self._stamp_recolor_cb, self._stamp_recolor_btn)
+
+        self._stamp_replace_cb = QCheckBox()
+        rep_row_w = QWidget()
+        rep_row_l = QGridLayout(rep_row_w)
+        rep_row_l.setContentsMargins(0, 0, 0, 0)
+        rep_row_l.setHorizontalSpacing(4)
+        rep_row_l.setVerticalSpacing(3)
+        self._stamp_replace_from_rgb: tuple[float, float, float] = (0.85, 0.12, 0.12)
+        self._stamp_replace_to_rgb: tuple[float, float, float] = (0.12, 0.35, 0.85)
+        self._stamp_replace_from_btn = QPushButton()
+        self._stamp_replace_to_btn = QPushButton()
+        self._style_color_button(self._stamp_replace_from_btn, self._stamp_replace_from_rgb)
+        self._style_color_button(self._stamp_replace_to_btn, self._stamp_replace_to_rgb)
+        self._stamp_replace_from_lbl = QLabel()
+        self._stamp_replace_to_lbl = QLabel()
+        rep_row_l.addWidget(self._stamp_replace_from_lbl, 0, 0)
+        rep_row_l.addWidget(self._stamp_replace_from_btn, 0, 1)
+        rep_row_l.addWidget(self._stamp_replace_to_lbl, 1, 0)
+        rep_row_l.addWidget(self._stamp_replace_to_btn, 1, 1)
+        rep_row_l.setColumnStretch(1, 1)
+        stamp_form.addRow(self._stamp_replace_cb, rep_row_w)
+
+        self._stamp_replace_tol_lbl = QLabel()
+        self._stamp_replace_tol_spin = QSpinBox()
+        self._stamp_replace_tol_spin.setRange(5, 80)
+        self._stamp_replace_tol_spin.setValue(25)
+        self._stamp_replace_tol_spin.setSuffix("%")
+        stamp_form.addRow(self._stamp_replace_tol_lbl, self._stamp_replace_tol_spin)
+
         self._stamp_date_cb = QCheckBox()
         self._stamp_date_cb.setChecked(True)
         stamp_form.addRow("", self._stamp_date_cb)
@@ -1445,15 +1495,22 @@ class PdfViewerTab(QWidget):
         stamp_form.addRow(self._stamp_signer_lbl, self._stamp_signer_edit)
 
         size_row = QWidget()
-        size_layout = QHBoxLayout(size_row)
+        size_layout = QVBoxLayout(size_row)
         size_layout.setContentsMargins(0, 0, 0, 0)
+        size_layout.setSpacing(3)
         self._stamp_width_spin = QDoubleSpinBox()
         self._stamp_width_spin.setRange(16.0, 1200.0)
+        self._stamp_width_spin.setDecimals(0)
+        self._stamp_width_spin.setMinimumWidth(0)
         self._stamp_width_spin.setValue(180.0)
+        self._stamp_width_spin.setPrefix("S: ")
         self._stamp_width_spin.setSuffix(" pt")
         self._stamp_height_spin = QDoubleSpinBox()
         self._stamp_height_spin.setRange(12.0, 800.0)
+        self._stamp_height_spin.setDecimals(0)
+        self._stamp_height_spin.setMinimumWidth(0)
         self._stamp_height_spin.setValue(72.0)
+        self._stamp_height_spin.setPrefix("W: ")
         self._stamp_height_spin.setSuffix(" pt")
         size_layout.addWidget(self._stamp_width_spin)
         size_layout.addWidget(self._stamp_height_spin)
@@ -1476,16 +1533,20 @@ class PdfViewerTab(QWidget):
 
         self._stamp_as_annot_cb = QCheckBox()
         self._stamp_as_annot_cb.setChecked(True)
-        stamp_form.addRow("", self._stamp_as_annot_cb)
+        stamp_form.addRow(self._stamp_as_annot_cb)
 
         custom_stamp_row = QWidget()
-        cs_layout = QHBoxLayout(custom_stamp_row)
+        cs_layout = QVBoxLayout(custom_stamp_row)
         cs_layout.setContentsMargins(0, 2, 0, 0)
+        cs_layout.setSpacing(3)
         self._stamp_from_sel_btn = QPushButton()
         self._stamp_from_file_btn = QPushButton()
         cs_layout.addWidget(self._stamp_from_sel_btn)
         cs_layout.addWidget(self._stamp_from_file_btn)
-        stamp_form.addRow("", custom_stamp_row)
+        stamp_form.addRow(custom_stamp_row)
+
+        self._stamp_manage_btn = QPushButton()
+        stamp_form.addRow(self._stamp_manage_btn)
         layout.addWidget(self._stamp_group)
 
         # Overlays list + Group / Lock / Z-order controls
@@ -1736,8 +1797,18 @@ class PdfViewerTab(QWidget):
         self._stamp_rot_spin.valueChanged.connect(self._on_stamp_control_changed)
         self._stamp_opacity_spin.valueChanged.connect(self._on_stamp_control_changed)
         self._stamp_as_annot_cb.toggled.connect(self._on_stamp_control_changed)
+        self._stamp_color_btn.clicked.connect(self._on_pick_stamp_color)
+        self._stamp_recolor_cb.toggled.connect(self._on_stamp_control_changed)
+        self._stamp_recolor_btn.clicked.connect(lambda: self._on_pick_stamp_effect_color("recolor"))
+        self._stamp_replace_cb.toggled.connect(self._on_stamp_control_changed)
+        self._stamp_replace_from_btn.clicked.connect(
+            lambda: self._on_pick_stamp_effect_color("from")
+        )
+        self._stamp_replace_to_btn.clicked.connect(lambda: self._on_pick_stamp_effect_color("to"))
+        self._stamp_replace_tol_spin.valueChanged.connect(self._on_stamp_control_changed)
         self._stamp_from_sel_btn.clicked.connect(lambda: self.create_stamp_from_selection())
         self._stamp_from_file_btn.clicked.connect(lambda: self.create_stamp_from_file())
+        self._stamp_manage_btn.clicked.connect(self.open_stamp_manager)
 
         self._group_btn.clicked.connect(self.group_selected)
         self._ungroup_btn.clicked.connect(self.ungroup_selected)
@@ -2064,6 +2135,13 @@ class PdfViewerTab(QWidget):
         self._stamp_as_annot_cb.setText(self._t("viewer_stamp_as_annot"))
         self._stamp_from_sel_btn.setText(self._t("viewer_stamp_from_selection"))
         self._stamp_from_file_btn.setText(self._t("viewer_stamp_from_file"))
+        self._stamp_manage_btn.setText(self._t("viewer_stamp_manage"))
+        self._stamp_color_lbl.setText(self._t("viewer_stamp_color"))
+        self._stamp_recolor_cb.setText(self._t("viewer_stamp_recolor"))
+        self._stamp_replace_cb.setText(self._t("viewer_stamp_replace_color"))
+        self._stamp_replace_from_lbl.setText(self._t("viewer_stamp_replace_from"))
+        self._stamp_replace_to_lbl.setText(self._t("viewer_stamp_replace_to"))
+        self._stamp_replace_tol_lbl.setText(self._t("viewer_stamp_replace_tol"))
 
         self._overlays_group.setTitle(self._t("viewer_overlays_group"))
         self._group_btn.setText(self._t("viewer_group_btn"))
@@ -2311,6 +2389,43 @@ class PdfViewerTab(QWidget):
         act_file = menu.addAction(self._t("viewer_stamp_from_file"))
         act_file.setIcon(get_icon("folder", dark=self._dark_theme, size=16))
         act_file.triggered.connect(lambda: self.create_stamp_from_file())
+
+        menu.addSeparator()
+        act_mgr = menu.addAction(self._t("viewer_stamp_manage"))
+        act_mgr.setIcon(get_icon("stamp", dark=self._dark_theme, size=16))
+        act_mgr.triggered.connect(self.open_stamp_manager)
+
+    def open_stamp_manager(self) -> None:
+        """Open the PDF-XChange-style Stamp Manager & Builder dialog."""
+        def _place_spec(spec: StampSpec) -> None:
+            page_item = self._canvas.page_item
+            cx, cy = 200.0, 200.0
+            if page_item is not None:
+                c = page_item.boundingRect().center()
+                cx, cy = float(c.x()), float(c.y())
+            placed = replace(
+                spec,
+                placement=replace(
+                    spec.placement,
+                    page_number=self._current_page_index + 1,
+                    x=cx - spec.placement.width * 0.5,
+                    y=cy - spec.placement.height * 0.5,
+                ),
+            )
+            uid = self.add_stamp(placed)
+            self._canvas.select_overlays([("stamp", uid)])
+
+        dlg = StampManagerDialog(
+            self._stamp_library,
+            self._lang,
+            has_selection=bool(self._active_selected_keys()),
+            on_create_from_selection=self.create_stamp_from_selection,
+            on_activate_preset=self._activate_preset_stamp,
+            on_activate_custom=self._activate_custom_stamp,
+            on_place_spec=_place_spec,
+            parent=self,
+        )
+        dlg.exec()
 
     def _activate_preset_stamp(self, preset: StampPreset) -> None:
         self._syncing_controls = True
@@ -2691,10 +2806,30 @@ class PdfViewerTab(QWidget):
         return bytes(self._workspace.saveState())
 
     def restore_workspace_state(self, data: bytes) -> bool:
-        """Restore a previously saved embedded dock workspace layout."""
+        """Restore a previously saved embedded dock workspace layout safely."""
         if not data:
             return False
-        return bool(self._workspace.restoreState(data))
+        ok = bool(self._workspace.restoreState(data))
+        # Guard against stale floating/collapsed ghost docks from older layouts
+        for dock, inner in (
+            (self._objects_dock, self._objects_panel),
+            (self._props_dock, self._properties_panel),
+            (self._thumbs_dock, self._left_tabs),
+        ):
+            if dock.isVisible() and (dock.width() < 90 or dock.height() < 60):
+                dock.setVisible(False)
+            inner.setVisible(dock.isVisible())
+        for btn, visible in (
+            (self._toggle_thumbs_btn, self._thumbs_dock.isVisible()),
+            (self._v_thumbs_btn, self._thumbs_dock.isVisible()),
+            (self._toggle_props_btn, self._props_dock.isVisible()),
+            (self._v_props_btn, self._props_dock.isVisible()),
+            (self._v_objects_btn, self._objects_dock.isVisible()),
+        ):
+            btn.blockSignals(True)
+            btn.setChecked(visible)
+            btn.blockSignals(False)
+        return ok
 
     # ------------------------------------------------------------------
     # Public API
@@ -3153,7 +3288,7 @@ class PdfViewerTab(QWidget):
             self._props_dock.setVisible(visible)
             if visible:
                 self._ensure_dock_reachable(
-                    self._props_dock, Qt.DockWidgetArea.LeftDockWidgetArea, 300
+                    self._props_dock, Qt.DockWidgetArea.LeftDockWidgetArea, 348
                 )
             self._toggle_props_btn.blockSignals(True)
             self._toggle_props_btn.setChecked(visible)
@@ -4169,13 +4304,21 @@ class PdfViewerTab(QWidget):
             title = self._t("viewer_props_edit_measurement")
             self._meas_edit_group.setVisible(True)
             m_entry = self._session.get_measurement(uid)
-            m_lbl = m_entry.spec.kind.value if m_entry is not None else "measure"
+            m_lbl = (
+                self._t(f"viewer_kind_{m_entry.spec.kind.value}")
+                if m_entry is not None
+                else "measure"
+            )
             badge = f"#{uid} • {m_lbl}"
         elif kind == "annotation":
             title = self._t("viewer_annot_group")
             self._annot_edit_group.setVisible(True)
             a_entry = self._session.get_annotation(uid)
-            a_lbl = a_entry.spec.kind.value if a_entry is not None else "annot"
+            a_lbl = (
+                self._t(f"viewer_kind_{a_entry.spec.kind.value}")
+                if a_entry is not None
+                else "annot"
+            )
             badge = f"#{uid} • {a_lbl}"
         else:
             title = self._t("viewer_redact_group")
@@ -4189,6 +4332,18 @@ class PdfViewerTab(QWidget):
         self._editing_target = None
         self._update_edit_mode_ui()
 
+    @staticmethod
+    def _style_color_button(btn: QPushButton, rgb: tuple[float, float, float]) -> None:
+        c = QColor.fromRgbF(rgb[0], rgb[1], rgb[2])
+        lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+        fg = "#0F172A" if lum > 155 else "#FFFFFF"
+        hx = c.name().upper()
+        btn.setText(hx)
+        btn.setStyleSheet(
+            f"background-color: {hx}; color: {fg}; border: 1px solid #64748B; "
+            f"border-radius: 4px; padding: 3px 8px; font-weight: 600;"
+        )
+
     def _update_stamp_kind_ui(self) -> None:
         kind = self._stamp_kind_combo.currentData()
         is_preset = kind == StampKind.PRESET
@@ -4201,6 +4356,8 @@ class PdfViewerTab(QWidget):
         self._stamp_image_lbl.setVisible(is_image)
         self._stamp_image_edit.setVisible(is_image)
         self._stamp_image_browse_btn.setVisible(is_image)
+        self._stamp_color_lbl.setVisible(not is_image)
+        self._stamp_color_btn.setVisible(not is_image)
         self._stamp_date_cb.setVisible(not is_image)
         self._stamp_signer_lbl.setVisible(not is_image)
         self._stamp_signer_edit.setVisible(not is_image)
@@ -4215,6 +4372,25 @@ class PdfViewerTab(QWidget):
                 p_idx = self._stamp_preset_combo.findData(spec.preset)
                 if p_idx >= 0:
                     self._stamp_preset_combo.setCurrentIndex(p_idx)
+            base_color = spec.color
+            if base_color is None and spec.preset is not None:
+                base_color = get_preset_stamp_color(spec.preset)
+            if base_color is None:
+                base_color = (0.10, 0.25, 0.55)
+            self._style_color_button(self._stamp_color_btn, base_color)
+            self._stamp_recolor_cb.setChecked(spec.recolor is not None)
+            if spec.recolor is not None:
+                self._stamp_recolor_rgb = spec.recolor
+            self._style_color_button(self._stamp_recolor_btn, self._stamp_recolor_rgb)
+            has_rep = spec.replace_from_color is not None and spec.replace_to_color is not None
+            self._stamp_replace_cb.setChecked(has_rep)
+            if spec.replace_from_color is not None:
+                self._stamp_replace_from_rgb = spec.replace_from_color
+            if spec.replace_to_color is not None:
+                self._stamp_replace_to_rgb = spec.replace_to_color
+            self._style_color_button(self._stamp_replace_from_btn, self._stamp_replace_from_rgb)
+            self._style_color_button(self._stamp_replace_to_btn, self._stamp_replace_to_rgb)
+            self._stamp_replace_tol_spin.setValue(round(spec.replace_tolerance * 100))
             self._stamp_text_edit.setText(spec.text or "")
             self._stamp_image_edit.setText(str(spec.image_path) if spec.image_path else "")
             self._stamp_date_cb.setChecked(spec.include_date)
@@ -4250,6 +4426,7 @@ class PdfViewerTab(QWidget):
                 self._meas_scale_combo.setCurrentIndex(self._meas_scale_combo.count() - 1)
 
             self._meas_comment_edit.setText(spec.comment or "")
+            self._style_color_button(self._meas_color_btn, spec.color)
             self._meas_width_spin.setValue(float(spec.line_width))
             self._meas_opacity_spin.setValue(round(spec.opacity * 100))
             ls_idx = self._meas_line_style_combo.findData(spec.line_style)
@@ -4311,6 +4488,12 @@ class PdfViewerTab(QWidget):
             self._annot_bold_btn.parentWidget().setVisible(is_text)
             self._annot_align_lbl.setVisible(is_text)
             self._annot_align_combo.setVisible(is_text)
+            self._annot_text_color_lbl.setText(
+                self._t("viewer_annot_text_color" if is_text else "viewer_annot_line_color")
+            )
+            self._style_color_button(self._annot_text_color_btn, spec.color)
+            if spec.fill_color is not None:
+                self._style_color_button(self._annot_bg_color_btn, spec.fill_color)
             self._annot_text_color_lbl.setVisible(not is_highlight)
             self._annot_text_color_btn.setVisible(not is_highlight)
             self._annot_bg_color_lbl.setVisible(
@@ -4368,6 +4551,7 @@ class PdfViewerTab(QWidget):
         self._syncing_controls = True
         try:
             self._redact_overlay_edit.setText(spec.overlay_text or "")
+            self._style_color_button(self._redact_fill_color_btn, spec.fill_color)
         finally:
             self._syncing_controls = False
 
@@ -4381,6 +4565,10 @@ class PdfViewerTab(QWidget):
         for combo in self._synced_zoom_combos:
             combo.blockSignals(True)
             combo.setCurrentText(f"{pct}%")
+            le = combo.lineEdit()
+            if le is not None:
+                le.setCursorPosition(0)
+                le.deselect()
             combo.blockSignals(False)
 
     def _on_zoom_slider_changed(self, value: int) -> None:
@@ -4904,6 +5092,7 @@ class PdfViewerTab(QWidget):
             return
         updated = replace(entry.spec, color=rgb)
         self._session.update_measurement(uid, updated)
+        self._style_color_button(self._meas_color_btn, rgb)
         if entry.page_uid == self._current_page_uid():
             self._canvas.update_measurement_overlay(uid, updated)
         self._update_save_button_label()
@@ -4951,6 +5140,10 @@ class PdfViewerTab(QWidget):
             fill_color=fill_color if fill_color is not None else entry.spec.fill_color,
         )
         self._session.update_annotation(uid, updated)
+        if color is not None:
+            self._style_color_button(self._annot_text_color_btn, color)
+        if fill_color is not None:
+            self._style_color_button(self._annot_bg_color_btn, fill_color)
         if updated.kind is AnnotationKind.HIGHLIGHT:
             self._canvas.set_highlight_defaults(
                 color=updated.fill_color,
@@ -4977,6 +5170,9 @@ class PdfViewerTab(QWidget):
                 entry.spec, fill_color=(chosen.redF(), chosen.greenF(), chosen.blueF())
             )
             self._session.update_redaction(self._editing_target[1], updated)
+            self._style_color_button(
+                self._redact_fill_color_btn, (chosen.redF(), chosen.greenF(), chosen.blueF())
+            )
             if entry.page_uid == self._current_page_uid():
                 self._canvas.update_redaction_overlay(self._editing_target[1], updated)
             self._update_save_button_label()
@@ -5246,6 +5442,57 @@ class PdfViewerTab(QWidget):
         self._update_stamp_kind_ui()
         self._on_stamp_control_changed()
 
+    def _on_pick_stamp_color(self) -> None:
+        if self._editing_target is None or self._editing_target[0] != "stamp":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_stamp(uid)
+        if entry is None:
+            return
+        cur = entry.spec.color
+        if cur is None and entry.spec.preset is not None:
+            cur = get_preset_stamp_color(entry.spec.preset)
+        if cur is None:
+            cur = (0.10, 0.25, 0.55)
+        chosen = QColorDialog.getColor(QColor.fromRgbF(*cur), self, self._t("viewer_choose_color"))
+        if not chosen.isValid():
+            return
+        rgb = (chosen.redF(), chosen.greenF(), chosen.blueF())
+        updated = replace(entry.spec, color=rgb)
+        self._session.update_stamp(uid, updated)
+        self._style_color_button(self._stamp_color_btn, rgb)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_stamp_overlay(uid, updated)
+        self._update_save_button_label()
+
+    def _on_pick_stamp_effect_color(self, slot: str) -> None:
+        cur = (
+            self._stamp_recolor_rgb
+            if slot == "recolor"
+            else (
+                self._stamp_replace_from_rgb
+                if slot == "from"
+                else self._stamp_replace_to_rgb
+            )
+        )
+        chosen = QColorDialog.getColor(QColor.fromRgbF(*cur), self, self._t("viewer_choose_color"))
+        if not chosen.isValid():
+            return
+        rgb = (chosen.redF(), chosen.greenF(), chosen.blueF())
+        if slot == "recolor":
+            self._stamp_recolor_rgb = rgb
+            self._style_color_button(self._stamp_recolor_btn, rgb)
+            self._stamp_recolor_cb.setChecked(True)
+        elif slot == "from":
+            self._stamp_replace_from_rgb = rgb
+            self._style_color_button(self._stamp_replace_from_btn, rgb)
+            self._stamp_replace_cb.setChecked(True)
+        else:
+            self._stamp_replace_to_rgb = rgb
+            self._style_color_button(self._stamp_replace_to_btn, rgb)
+            self._stamp_replace_cb.setChecked(True)
+        self._on_stamp_control_changed()
+
     def _on_stamp_control_changed(self, *_args: object) -> None:
         if self._syncing_controls:
             return
@@ -5265,6 +5512,12 @@ class PdfViewerTab(QWidget):
             rotation=float(self._stamp_rot_spin.value()),
             opacity=self._stamp_opacity_spin.value() / 100.0,
         )
+        recolor = self._stamp_recolor_rgb if self._stamp_recolor_cb.isChecked() else None
+        rep_from = (
+            self._stamp_replace_from_rgb if self._stamp_replace_cb.isChecked() else None
+        )
+        rep_to = self._stamp_replace_to_rgb if self._stamp_replace_cb.isChecked() else None
+        rep_tol = self._stamp_replace_tol_spin.value() / 100.0
 
         if kind is StampKind.PRESET:
             pd = self._stamp_preset_combo.currentData()
@@ -5279,6 +5532,10 @@ class PdfViewerTab(QWidget):
                 signer=self._stamp_signer_edit.text().strip() or None,
                 as_annotation=self._stamp_as_annot_cb.isChecked(),
                 color=entry.spec.color,
+                recolor=recolor,
+                replace_from_color=rep_from,
+                replace_to_color=rep_to,
+                replace_tolerance=rep_tol,
             )
         elif kind is StampKind.TEXT:
             text = self._stamp_text_edit.text().strip()
@@ -5294,6 +5551,10 @@ class PdfViewerTab(QWidget):
                 signer=self._stamp_signer_edit.text().strip() or None,
                 as_annotation=self._stamp_as_annot_cb.isChecked(),
                 color=entry.spec.color,
+                recolor=recolor,
+                replace_from_color=rep_from,
+                replace_to_color=rep_to,
+                replace_tolerance=rep_tol,
             )
         else:
             img_text = self._stamp_image_edit.text().strip()
@@ -5306,6 +5567,10 @@ class PdfViewerTab(QWidget):
                 lang=self._lang,
                 as_annotation=self._stamp_as_annot_cb.isChecked(),
                 color=entry.spec.color,
+                recolor=recolor,
+                replace_from_color=rep_from,
+                replace_to_color=rep_to,
+                replace_tolerance=rep_tol,
             )
 
         self._session.update_stamp(uid, updated)
@@ -5734,4 +5999,5 @@ class PdfViewerTab(QWidget):
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self.close_all_documents()
+        self._canvas.shutdown_renderer()
         super().closeEvent(event)

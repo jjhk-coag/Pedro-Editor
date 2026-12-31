@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import math
-import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -190,6 +189,10 @@ class StampSpec:
     image_path: Path | None = None
     as_annotation: bool = True
     author: str = "Pedro-Editor"
+    recolor: tuple[float, float, float] | None = None
+    replace_from_color: tuple[float, float, float] | None = None
+    replace_to_color: tuple[float, float, float] | None = None
+    replace_tolerance: float = 0.25
 
     def __post_init__(self) -> None:
         if self.kind is StampKind.PRESET:
@@ -210,6 +213,17 @@ class StampSpec:
 
         if self.color is not None:
             _validate_color(self.color)
+        if self.recolor is not None:
+            _validate_color(self.recolor)
+        if self.replace_from_color is not None:
+            _validate_color(self.replace_from_color)
+        if self.replace_to_color is not None:
+            _validate_color(self.replace_to_color)
+        tol = _validate_finite_float(self.replace_tolerance, "replace_tolerance")
+        if not (0.01 <= tol <= 1.0):
+            raise InvalidInputError(
+                f"replace_tolerance must be between 0.01 and 1.0, got {tol}"
+            )
 
 
 def _load_font(size: int, *, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -230,6 +244,52 @@ def _rgb_float_to_uint8(color: tuple[float, float, float]) -> tuple[int, int, in
         max(0, min(255, round(color[1] * 255))),
         max(0, min(255, round(color[2] * 255))),
     )
+
+
+def _apply_recolor(img: Image.Image, target_rgb: tuple[float, float, float]) -> Image.Image:
+    """Recolor a stamp image monotonically toward ``target_rgb`` while preserving alpha."""
+    rgba = img.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    gray = ImageOps.grayscale(rgba.convert("RGB"))
+    tint_rgb = _rgb_float_to_uint8(target_rgb)
+    colored = ImageOps.colorize(gray, black=tint_rgb, white=(255, 255, 255))
+    colored.putalpha(alpha)
+    return colored
+
+
+def _apply_color_replace(
+    img: Image.Image,
+    src_rgb: tuple[float, float, float],
+    dst_rgb: tuple[float, float, float],
+    tolerance: float,
+) -> Image.Image:
+    """Replace pixels near ``src_rgb`` with ``dst_rgb`` preserving alpha (C-accelerated Pillow)."""
+    from PIL import ImageChops
+
+    rgba = img.convert("RGBA")
+    rgb = rgba.convert("RGB")
+    alpha = rgba.getchannel("A")
+    sr, sg, sb = _rgb_float_to_uint8(src_rgb)
+    dr, dg, db = _rgb_float_to_uint8(dst_rgb)
+    thr = max(1.0, float(tolerance) * 255.0)
+
+    ref = Image.new("RGB", rgb.size, (sr, sg, sb))
+    diff = ImageChops.difference(rgb, ref)
+    dr_ch, dg_ch, db_ch = diff.split()
+    max_diff = ImageChops.lighter(ImageChops.lighter(dr_ch, dg_ch), db_ch)
+
+    # Soft mask: 255 inside tolerance core, smooth linear falloff to 0 at thr
+    core = thr * 0.65
+    span = max(1.0, thr - core)
+    lut = [
+        255 if v <= core else (0 if v >= thr else round(255.0 * (1.0 - (v - core) / span)))
+        for v in range(256)
+    ]
+    mask = max_diff.point(lut, mode="L")
+    target = Image.new("RGB", rgb.size, (dr, dg, db))
+    replaced = Image.composite(target, rgb, mask)
+    replaced.putalpha(alpha)
+    return replaced
 
 
 def _apply_opacity(img: Image.Image, opacity: float) -> Image.Image:
@@ -471,6 +531,16 @@ def render_stamp_image(spec: StampSpec, *, dpi: int = DEFAULT_STAMP_DPI) -> Imag
     else:
         img = _render_image_stamp(spec, px_w, px_h)
 
+    if spec.replace_from_color is not None and spec.replace_to_color is not None:
+        img = _apply_color_replace(
+            img,
+            spec.replace_from_color,
+            spec.replace_to_color,
+            spec.replace_tolerance,
+        )
+    if spec.recolor is not None:
+        img = _apply_recolor(img, spec.recolor)
+
     img = _apply_opacity(img, spec.placement.opacity)
 
     rotation = spec.placement.rotation % 360.0
@@ -517,25 +587,24 @@ def _attach_custom_appearance(
     """Replace an annotation's ``/AP /N`` with a Form XObject containing ``stamp_img``."""
     rgba = stamp_img.convert("RGBA")
     img_w, img_h = rgba.size
-    rgb_compressed = zlib.compress(rgba.convert("RGB").tobytes())
-    alpha_compressed = zlib.compress(rgba.getchannel("A").tobytes())
+    rgb_raw = rgba.convert("RGB").tobytes()
+    alpha_raw = rgba.getchannel("A").tobytes()
 
     smask_xref = doc.get_new_xref()
     doc.update_object(
         smask_xref,
         f"<< /Type /XObject /Subtype /Image /Width {img_w} /Height {img_h} "
-        f"/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode >>",
+        f"/ColorSpace /DeviceGray /BitsPerComponent 8 >>",
     )
-    doc.update_stream(smask_xref, alpha_compressed, compress=False)
+    doc.update_stream(smask_xref, alpha_raw, compress=True)
 
     img_xref = doc.get_new_xref()
     doc.update_object(
         img_xref,
         f"<< /Type /XObject /Subtype /Image /Width {img_w} /Height {img_h} "
-        f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask {smask_xref} 0 R "
-        f"/Filter /FlateDecode >>",
+        f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask {smask_xref} 0 R >>",
     )
-    doc.update_stream(img_xref, rgb_compressed, compress=False)
+    doc.update_stream(img_xref, rgb_raw, compress=True)
 
     rect_w = target_rect.width
     rect_h = target_rect.height
@@ -597,6 +666,7 @@ def apply_stamps(
 
             if spec.as_annotation:
                 annot = page.add_stamp_annot(target_rect, stamp=0)
+                annot.set_rect(target_rect)
                 annot.set_info(title=spec.author, content=_stamp_description(spec))
                 _attach_custom_appearance(doc, annot, stamp_img, target_rect)
                 annot_count += 1
