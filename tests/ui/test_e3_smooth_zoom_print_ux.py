@@ -181,6 +181,8 @@ def test_print_dialog_preview_and_detect_copy_native_pdf(
         tab.open_document(pdf)
         tab.set_experimental_native_enabled(True)
         tab._native_text_btn.setChecked(True)
+        assert len(tab._detected_native_objs) == 0
+        tab.detect_native_in_area((0.0, 0.0, 595.0, 842.0))
         assert len(tab._detected_native_objs) >= 1
         obj = tab._detected_native_objs[0]
         assert tab.copy_native_object_to_clipboard(obj) is True

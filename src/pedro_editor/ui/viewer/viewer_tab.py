@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QIODevice,
     QPoint,
     QPointF,
+    QRectF,
     QSize,
     Qt,
     QThreadPool,
@@ -26,8 +27,11 @@ from PySide6.QtGui import (
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
+    QImage,
+    QKeyEvent,
     QKeySequence,
     QMouseEvent,
+    QPainter,
     QShortcut,
     QTextCharFormat,
     QUndoCommand,
@@ -61,6 +65,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStyleOptionGraphicsItem,
     QTabBar,
     QTabWidget,
     QTextEdit,
@@ -75,6 +80,8 @@ from pedro_editor.core import (
     BookmarkEntry,
     CustomShapeDefinition,
     CustomShapeLibrary,
+    CustomStampDefinition,
+    CustomStampLibrary,
     InvalidInputError,
     LineStyle,
     MeasurementKind,
@@ -94,6 +101,7 @@ from pedro_editor.core import (
     TextAlign,
     detect_native_page_objects,
     evaluate_measurement,
+    get_preset_stamp_color,
     get_preset_stamp_text,
     instantiate_custom_shape_points,
     normalize_custom_shape_points,
@@ -101,6 +109,7 @@ from pedro_editor.core import (
     regular_polygon_points,
     resize_measurement_to_length,
 )
+from pedro_editor.core.native_objects import extract_native_image_png
 from pedro_editor.ui.color_picker_widget import DualColorControl, show_color_menu_with_recents
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.icons import get_icon
@@ -110,9 +119,15 @@ from pedro_editor.ui.ribbon_widgets import (
     configure_compact_ribbon_button,
     configure_large_ribbon_button,
 )
-from pedro_editor.ui.viewer.canvas import PdfCanvasView, ViewerMode, extract_dropped_pdf
+from pedro_editor.ui.viewer.canvas import (
+    PdfCanvasView,
+    ViewerMode,
+    evict_async_pdf_cache,
+    extract_dropped_pdf,
+)
 from pedro_editor.ui.viewer.document_session import DocumentSession, SessionSnapshot
 from pedro_editor.ui.viewer.shape_dialog import ExactShapeDialog
+from pedro_editor.ui.viewer.stamp_manager_dialog import StampManagerDialog
 from pedro_editor.ui.viewer.thumbnails import ThumbnailSidebar
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
 from pedro_editor.ui.viewer.transform_handles import GridSnapMode
@@ -148,6 +163,64 @@ class _RichAnnotTextEdit(QTextEdit):
 
     def setText(self, value: str) -> None:  # noqa: N802
         self.setPlainText(value)
+
+
+class _DockTitleBar(QWidget):
+    """Custom crisp dock title bar with large 24x24 Float/Dock and Close buttons."""
+
+    def __init__(
+        self, dock: QDockWidget, *, dark: bool = False, lang: str = DEFAULT_LANGUAGE
+    ) -> None:
+        super().__init__(dock)
+        self._dock = dock
+        self.setObjectName("dockTitleBar")
+        self.setFixedHeight(32)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 3, 6, 3)
+        layout.setSpacing(4)
+
+        self._title_lbl = QLabel(dock.windowTitle(), self)
+        self._title_lbl.setObjectName("dockTitleLabel")
+        self._title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self._title_lbl, stretch=1)
+
+        self._float_btn = QToolButton(self)
+        self._float_btn.setProperty("dockTitleBtn", True)
+        self._float_btn.setFixedSize(24, 24)
+        self._float_btn.setIconSize(QSize(14, 14))
+        self._float_btn.setAutoRaise(True)
+        self._float_btn.clicked.connect(lambda: dock.setFloating(not dock.isFloating()))
+        layout.addWidget(self._float_btn)
+
+        self._close_btn = QToolButton(self)
+        self._close_btn.setProperty("dockTitleBtn", True)
+        self._close_btn.setProperty("dockCloseBtn", True)
+        self._close_btn.setFixedSize(24, 24)
+        self._close_btn.setIconSize(QSize(14, 14))
+        self._close_btn.setAutoRaise(True)
+        self._close_btn.clicked.connect(dock.close)
+        layout.addWidget(self._close_btn)
+
+        dock.windowTitleChanged.connect(self._title_lbl.setText)
+        self.set_theme(dark)
+        self.retranslate_ui(lang)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dock.setFloating(not self._dock.isFloating())
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def set_theme(self, dark: bool) -> None:
+        self._float_btn.setIcon(get_icon("dock_float", dark=dark, size=14))
+        self._close_btn.setIcon(get_icon("dock_close", dark=dark, size=14))
+
+    def retranslate_ui(self, lang: str) -> None:
+        self._float_btn.setToolTip(tr("viewer_float_panel", lang))
+        self._close_btn.setToolTip(tr("viewer_close_panel", lang))
 
 
 class _SmartDockWidget(QDockWidget):
@@ -262,6 +335,7 @@ class PdfViewerTab(QWidget):
         self._on_error = on_error
         self._prefs = preferences
         self._shape_library = custom_shapes if custom_shapes is not None else CustomShapeLibrary()
+        self._stamp_library = CustomStampLibrary()
         self._show_internal_ribbon = show_internal_ribbon
         self._dark_theme: bool = False
         self._thread_pool = QThreadPool.globalInstance()
@@ -283,6 +357,7 @@ class PdfViewerTab(QWidget):
         self._native_objects_mode: bool = False
         self._selected_native_obj: NativePdfObject | None = None
         self._detected_native_objs: list[NativePdfObject] = []
+        self._last_native_clip_rect: tuple[float, float, float, float] | None = None
         self._quick_mode_buttons: dict[ViewerMode, QToolButton] = {}
         self._synced_mode_buttons: dict[ViewerMode, list[QToolButton]] = {}
         self._synced_action_buttons: list[tuple[QToolButton, str, str]] = []
@@ -345,9 +420,10 @@ class PdfViewerTab(QWidget):
         if pages_changed or new_uid != prev_uid or self._canvas.page_item is None:
             self._load_current_page()
         else:
+            new_strokes = self._session.get_paint_strokes(new_uid)
             new_paint = self._session.get_paint_layer(new_uid)
-            if new_paint != prev_paint:
-                self._canvas.load_paint_layer(new_paint)
+            if new_strokes != self._canvas.get_paint_strokes() or new_paint != prev_paint:
+                self._canvas.load_paint_strokes(new_strokes, legacy_png=new_paint)
             self._reload_current_page_overlays()
 
         self._update_doc_controls()
@@ -491,13 +567,20 @@ class PdfViewerTab(QWidget):
             z_out.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
             z_out.clicked.connect(lambda: self._canvas.zoom_out())
             z_combo = QComboBox()
-            z_combo.setFixedWidth(72)
-            for pct in (25, 50, 75, 100, 125, 150, 200, 300, 400):
+            z_combo.setEditable(True)
+            z_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            z_combo.setFixedWidth(90)
+            for pct in (10, 25, 50, 75, 100, 150, 200, 400, 800, 1600, 3200, 6400):
                 z_combo.addItem(f"{pct}%", pct / 100.0)
-            z_combo.setCurrentIndex(3)
+            z_combo.setCurrentIndex(4)
             z_combo.currentIndexChanged.connect(
                 lambda _i, c=z_combo: self._on_synced_zoom_combo_changed(c)
             )
+            line_edit = z_combo.lineEdit()
+            if line_edit is not None:
+                line_edit.returnPressed.connect(
+                    lambda c=z_combo: self._on_zoom_combo_text_entered(c)
+                )
             self._synced_zoom_combos.append(z_combo)
             z_in = QToolButton()
             z_in.setIconSize(QSize(16, 16))
@@ -614,7 +697,14 @@ class PdfViewerTab(QWidget):
         hc_col2.addWidget(_make_quick_mode_btn(ViewerMode.LINE))
         g_hcomm_l.addLayout(hc_col1)
         g_hcomm_l.addLayout(hc_col2)
-        g_hcomm_l.addWidget(_make_quick_mode_btn(ViewerMode.STAMP, large=True))
+        quick_stamp_btn = _make_quick_mode_btn(ViewerMode.STAMP, large=True)
+        self._stamp_menu = QMenu(self)
+        self._stamp_menu.setToolTipsVisible(True)
+        self._stamp_menu.aboutToShow.connect(self._rebuild_stamp_menu)
+        quick_stamp_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        quick_stamp_btn.setMinimumWidth(68)
+        quick_stamp_btn.setMenu(self._stamp_menu)
+        g_hcomm_l.addWidget(quick_stamp_btn)
         g_hcomm.set_content_layout(g_hcomm_l)
         home_l.addWidget(g_hcomm)
         home_l.addStretch(1)
@@ -771,6 +861,8 @@ class PdfViewerTab(QWidget):
             ViewerMode.PEN,
             ViewerMode.FINELINER,
             ViewerMode.BRUSH,
+            ViewerMode.CRAYON,
+            ViewerMode.WATERCOLOR,
             ViewerMode.MARKER,
             ViewerMode.SPRAY,
             ViewerMode.ERASER,
@@ -785,12 +877,13 @@ class PdfViewerTab(QWidget):
         )
         self._brush_color_btn = self._brush_dual_color._slot_btns[0]
         self._brush_size_lbl = QLabel()
-        self._brush_size_spin = QSpinBox()
-        self._brush_size_spin.setRange(1, 120)
-        self._brush_size_spin.setSingleStep(1)
-        self._brush_size_spin.setValue(3)
+        self._brush_size_spin = QDoubleSpinBox()
+        self._brush_size_spin.setRange(0.2, 100.0)
+        self._brush_size_spin.setDecimals(1)
+        self._brush_size_spin.setSingleStep(0.5)
+        self._brush_size_spin.setValue(2.0)
         self._brush_size_spin.setSuffix(" px")
-        self._brush_size_spin.setFixedWidth(82)
+        self._brush_size_spin.setFixedWidth(84)
         self._brush_opacity_lbl = QLabel()
         self._brush_opacity_spin = QSpinBox()
         self._brush_opacity_spin.setRange(5, 100)
@@ -811,6 +904,9 @@ class PdfViewerTab(QWidget):
         gc_st_l.setSpacing(2)
         stamp_btn = self._make_mode_btn(ViewerMode.STAMP)
         configure_large_ribbon_button(stamp_btn, icon_size=22)
+        stamp_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        stamp_btn.setMinimumWidth(68)
+        stamp_btn.setMenu(self._stamp_menu)
         redact_btn = self._make_mode_btn(ViewerMode.REDACT)
         configure_large_ribbon_button(redact_btn, icon_size=22)
         gc_st_l.addWidget(stamp_btn)
@@ -905,8 +1001,10 @@ class PdfViewerTab(QWidget):
         self._doc_tab_bar.setExpanding(False)
         self._doc_tab_bar.setElideMode(Qt.TextElideMode.ElideMiddle)
         self._new_doc_tab_btn = QToolButton()
+        self._new_doc_tab_btn.setText("+")
         self._new_doc_tab_btn.setIconSize(QSize(14, 14))
-        self._new_doc_tab_btn.setFixedSize(22, 22)
+        self._new_doc_tab_btn.setFixedSize(24, 24)
+        self._new_doc_tab_btn.setStyleSheet("padding: 0px; font-weight: 700; font-size: 14px;")
         self._new_doc_tab_btn.setAutoRaise(True)
         doc_tabs_row.addWidget(self._doc_tab_bar)
         doc_tabs_row.addWidget(self._new_doc_tab_btn)
@@ -953,11 +1051,11 @@ class PdfViewerTab(QWidget):
         self._thumbs_dock.setWidget(self._left_tabs)
 
         self._properties_panel = self._build_properties_panel()
-        self._properties_panel.setMinimumSize(260, 220)
+        self._properties_panel.setMinimumSize(316, 220)
         self._properties_panel.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        self._props_dock = _SmartDockWidget(QSize(320, 480), self._workspace)
+        self._props_dock = _SmartDockWidget(QSize(348, 520), self._workspace)
         self._props_dock.setObjectName("props_dock")
         self._props_dock.setAllowedAreas(dock_areas)
         self._props_dock.setFeatures(dock_features)
@@ -969,7 +1067,7 @@ class PdfViewerTab(QWidget):
             self._thumbs_dock, self._props_dock, Qt.Orientation.Horizontal
         )
         self._workspace.resizeDocks(
-            [self._thumbs_dock, self._props_dock], [200, 332], Qt.Orientation.Horizontal
+            [self._thumbs_dock, self._props_dock], [200, 348], Qt.Orientation.Horizontal
         )
 
         self._props_dock.setVisible(False)
@@ -986,6 +1084,12 @@ class PdfViewerTab(QWidget):
         self._objects_dock.setVisible(False)
         self._objects_panel.setVisible(False)
 
+        self._dock_titlebars: list[_DockTitleBar] = []
+        for dock in (self._thumbs_dock, self._props_dock, self._objects_dock):
+            tb = _DockTitleBar(dock, dark=self._dark_theme, lang=self._lang)
+            dock.setTitleBarWidget(tb)
+            self._dock_titlebars.append(tb)
+
         root.addWidget(self._workspace, stretch=1)
 
         # PDF-XChange style bottom Document Status Bar
@@ -998,6 +1102,16 @@ class PdfViewerTab(QWidget):
         self._cursor_coords_lbl = QLabel("X: —  Y: —")
         self._cursor_coords_lbl.setProperty("muted", True)
         ds_l.addWidget(self._cursor_coords_lbl)
+        self._native_hint_lbl = QLabel("")
+        self._native_hint_lbl.setObjectName("nativeAreaHintLabel")
+        self._native_hint_lbl.setStyleSheet(
+            "QLabel#nativeAreaHintLabel {"
+            " color: #0891B2; font-weight: 600; padding: 1px 8px;"
+            " border: 1px solid rgba(8, 145, 178, 0.45); border-radius: 4px;"
+            " background: rgba(8, 145, 178, 0.10); }"
+        )
+        self._native_hint_lbl.setVisible(False)
+        ds_l.addWidget(self._native_hint_lbl)
         ds_l.addStretch(1)
 
         self._first_page_btn = QToolButton()
@@ -1030,8 +1144,8 @@ class PdfViewerTab(QWidget):
         self._status_zoom_out_btn.setAutoRaise(True)
         self._status_zoom_out_btn.setIconSize(QSize(14, 14))
         self._zoom_slider = QSlider(Qt.Orientation.Horizontal)
-        self._zoom_slider.setRange(10, 400)
-        self._zoom_slider.setValue(100)
+        self._zoom_slider.setRange(0, 1000)
+        self._zoom_slider.setValue(round(1000.0 * math.log(1.0 / 0.1) / math.log(640.0)))
         self._zoom_slider.setFixedWidth(100)
         self._status_zoom_in_btn = QToolButton()
         self._status_zoom_in_btn.setAutoRaise(True)
@@ -1097,6 +1211,7 @@ class PdfViewerTab(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setMinimumWidth(0)
 
@@ -1374,9 +1489,14 @@ class PdfViewerTab(QWidget):
         self._redact_edit_group.setVisible(False)
         layout.addWidget(self._redact_edit_group)
 
-        # Stamp builder / live editor
+        # Stamp builder / live editor (with Recolor & Replace Color like PDF-XChange)
         self._stamp_group = QGroupBox()
+        self._stamp_group.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
         stamp_form = QFormLayout(self._stamp_group)
+        stamp_form.setContentsMargins(6, 6, 8, 6)
+        stamp_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self._stamp_kind_lbl = QLabel()
         self._stamp_kind_combo = QComboBox()
         self._stamp_kind_combo.addItem("", StampKind.PRESET)
@@ -1404,6 +1524,44 @@ class PdfViewerTab(QWidget):
         img_layout.addWidget(self._stamp_image_browse_btn)
         stamp_form.addRow(self._stamp_image_lbl, img_row)
 
+        self._stamp_color_lbl = QLabel()
+        self._stamp_color_btn = QPushButton()
+        stamp_form.addRow(self._stamp_color_lbl, self._stamp_color_btn)
+
+        self._stamp_recolor_cb = QCheckBox()
+        self._stamp_recolor_btn = QPushButton()
+        self._stamp_recolor_rgb: tuple[float, float, float] = (0.12, 0.35, 0.78)
+        self._style_color_button(self._stamp_recolor_btn, self._stamp_recolor_rgb)
+        stamp_form.addRow(self._stamp_recolor_cb, self._stamp_recolor_btn)
+
+        self._stamp_replace_cb = QCheckBox()
+        rep_row_w = QWidget()
+        rep_row_l = QGridLayout(rep_row_w)
+        rep_row_l.setContentsMargins(0, 0, 0, 0)
+        rep_row_l.setHorizontalSpacing(4)
+        rep_row_l.setVerticalSpacing(3)
+        self._stamp_replace_from_rgb: tuple[float, float, float] = (0.85, 0.12, 0.12)
+        self._stamp_replace_to_rgb: tuple[float, float, float] = (0.12, 0.35, 0.85)
+        self._stamp_replace_from_btn = QPushButton()
+        self._stamp_replace_to_btn = QPushButton()
+        self._style_color_button(self._stamp_replace_from_btn, self._stamp_replace_from_rgb)
+        self._style_color_button(self._stamp_replace_to_btn, self._stamp_replace_to_rgb)
+        self._stamp_replace_from_lbl = QLabel()
+        self._stamp_replace_to_lbl = QLabel()
+        rep_row_l.addWidget(self._stamp_replace_from_lbl, 0, 0)
+        rep_row_l.addWidget(self._stamp_replace_from_btn, 0, 1)
+        rep_row_l.addWidget(self._stamp_replace_to_lbl, 1, 0)
+        rep_row_l.addWidget(self._stamp_replace_to_btn, 1, 1)
+        rep_row_l.setColumnStretch(1, 1)
+        stamp_form.addRow(self._stamp_replace_cb, rep_row_w)
+
+        self._stamp_replace_tol_lbl = QLabel()
+        self._stamp_replace_tol_spin = QSpinBox()
+        self._stamp_replace_tol_spin.setRange(5, 80)
+        self._stamp_replace_tol_spin.setValue(25)
+        self._stamp_replace_tol_spin.setSuffix("%")
+        stamp_form.addRow(self._stamp_replace_tol_lbl, self._stamp_replace_tol_spin)
+
         self._stamp_date_cb = QCheckBox()
         self._stamp_date_cb.setChecked(True)
         stamp_form.addRow("", self._stamp_date_cb)
@@ -1413,15 +1571,22 @@ class PdfViewerTab(QWidget):
         stamp_form.addRow(self._stamp_signer_lbl, self._stamp_signer_edit)
 
         size_row = QWidget()
-        size_layout = QHBoxLayout(size_row)
+        size_layout = QVBoxLayout(size_row)
         size_layout.setContentsMargins(0, 0, 0, 0)
+        size_layout.setSpacing(3)
         self._stamp_width_spin = QDoubleSpinBox()
         self._stamp_width_spin.setRange(16.0, 1200.0)
+        self._stamp_width_spin.setDecimals(0)
+        self._stamp_width_spin.setMinimumWidth(0)
         self._stamp_width_spin.setValue(180.0)
+        self._stamp_width_spin.setPrefix("S: ")
         self._stamp_width_spin.setSuffix(" pt")
         self._stamp_height_spin = QDoubleSpinBox()
         self._stamp_height_spin.setRange(12.0, 800.0)
+        self._stamp_height_spin.setDecimals(0)
+        self._stamp_height_spin.setMinimumWidth(0)
         self._stamp_height_spin.setValue(72.0)
+        self._stamp_height_spin.setPrefix("W: ")
         self._stamp_height_spin.setSuffix(" pt")
         size_layout.addWidget(self._stamp_width_spin)
         size_layout.addWidget(self._stamp_height_spin)
@@ -1444,7 +1609,20 @@ class PdfViewerTab(QWidget):
 
         self._stamp_as_annot_cb = QCheckBox()
         self._stamp_as_annot_cb.setChecked(True)
-        stamp_form.addRow("", self._stamp_as_annot_cb)
+        stamp_form.addRow(self._stamp_as_annot_cb)
+
+        custom_stamp_row = QWidget()
+        cs_layout = QVBoxLayout(custom_stamp_row)
+        cs_layout.setContentsMargins(0, 2, 0, 0)
+        cs_layout.setSpacing(3)
+        self._stamp_from_sel_btn = QPushButton()
+        self._stamp_from_file_btn = QPushButton()
+        cs_layout.addWidget(self._stamp_from_sel_btn)
+        cs_layout.addWidget(self._stamp_from_file_btn)
+        stamp_form.addRow(custom_stamp_row)
+
+        self._stamp_manage_btn = QPushButton()
+        stamp_form.addRow(self._stamp_manage_btn)
         layout.addWidget(self._stamp_group)
 
         # Overlays list + Group / Lock / Z-order controls
@@ -1482,35 +1660,47 @@ class PdfViewerTab(QWidget):
         ov_layout.addLayout(ov_btns)
         layout.addWidget(self._overlays_group)
 
-        # Detect & Copy Native PDF Object Inspector (read-only Beta)
+        # Detect & Convert Native PDF Object Inspector (area selection)
         self._native_edit_group = QGroupBox()
-        nat_form = QFormLayout(self._native_edit_group)
+        nat_v = QVBoxLayout(self._native_edit_group)
+        nat_v.setSpacing(6)
+        nat_form = QFormLayout()
+        nat_form.setSpacing(4)
+        self._native_count_title_lbl = QLabel()
+        self._native_count_lbl = QLabel("0")
+        self._native_kind_title_lbl = QLabel()
         self._native_kind_lbl = QLabel("—")
+        self._native_text_title_lbl = QLabel()
         self._native_text_edit = QPlainTextEdit()
         self._native_text_edit.setReadOnly(True)
-        self._native_text_edit.setFixedHeight(74)
+        self._native_text_edit.setFixedHeight(68)
+        self._native_font_title_lbl = QLabel()
         self._native_font_spin = QDoubleSpinBox()
         self._native_font_spin.setRange(5.0, 96.0)
         self._native_font_spin.setValue(11.0)
         self._native_font_spin.setSuffix(" pt")
         self._native_font_spin.setEnabled(False)
-        self._native_apply_btn = QPushButton()
-        self._native_apply_btn.setProperty("primary", True)
-        self._native_delete_btn = QPushButton()
-        self._native_restore_btn = QPushButton()
-        self._native_kind_title_lbl = QLabel()
-        self._native_text_title_lbl = QLabel()
-        self._native_font_title_lbl = QLabel()
+        nat_form.addRow(self._native_count_title_lbl, self._native_count_lbl)
         nat_form.addRow(self._native_kind_title_lbl, self._native_kind_lbl)
         nat_form.addRow(self._native_text_title_lbl, self._native_text_edit)
         nat_form.addRow(self._native_font_title_lbl, self._native_font_spin)
+        nat_v.addLayout(nat_form)
+
+        self._native_convert_all_btn = QPushButton()
+        self._native_convert_all_btn.setProperty("primary", True)
+        self._native_delete_btn = QPushButton()
+        self._native_convert_selected_btn = self._native_delete_btn
+        self._native_apply_btn = QPushButton()
+        self._native_restore_btn = QPushButton()
+        nat_v.addWidget(self._native_convert_all_btn)
+        nat_v.addWidget(self._native_delete_btn)
         nat_btns = QHBoxLayout()
+        nat_btns.setSpacing(6)
         nat_btns.addWidget(self._native_apply_btn)
-        nat_btns.addWidget(self._native_delete_btn)
         nat_btns.addWidget(self._native_restore_btn)
-        nat_form.addRow("", nat_btns)
+        nat_v.addLayout(nat_btns)
         self._native_edit_group.setVisible(False)
-        layout.addWidget(self._native_edit_group)
+        layout.insertWidget(0, self._native_edit_group)
 
         layout.addStretch(1)
         scroll.setWidget(container)
@@ -1529,6 +1719,7 @@ class PdfViewerTab(QWidget):
         self._brush_size_spin.valueChanged.connect(self._on_brush_controls_changed)
         self._brush_opacity_spin.valueChanged.connect(self._on_brush_controls_changed)
         self._canvas.paint_layer_changed.connect(self._on_paint_layer_changed)
+        self._canvas.paint_strokes_changed.connect(self._on_paint_strokes_changed)
 
         self._undo_btn.clicked.connect(lambda: self._undo_stack.undo())
         self._redo_btn.clicked.connect(lambda: self._undo_stack.redo())
@@ -1568,6 +1759,9 @@ class PdfViewerTab(QWidget):
         self._flatten_item_comment_btn.clicked.connect(self.flatten_selected_element)
         self._flatten_item_measure_btn.clicked.connect(self.flatten_selected_element)
         self._flatten_selected_props_btn.clicked.connect(self.flatten_selected_element)
+        self._native_convert_all_btn.clicked.connect(
+            lambda: self.convert_native_objects_to_editable()
+        )
         self._native_apply_btn.clicked.connect(self._on_apply_native_edit)
         self._native_delete_btn.clicked.connect(self._on_delete_native_object)
         self._native_restore_btn.clicked.connect(self._on_restore_native_object)
@@ -1584,6 +1778,12 @@ class PdfViewerTab(QWidget):
         self._canvas.native_object_selected.connect(self._on_native_object_selected)
         self._canvas.native_object_changed.connect(self._on_native_object_changed)
         self._canvas.native_object_copy_requested.connect(self.copy_native_object_to_clipboard)
+        self._canvas.native_object_convert_requested.connect(self._on_native_object_convert)
+        self._canvas.native_object_context_menu_requested.connect(
+            self._on_native_object_context_menu
+        )
+        self._canvas.native_area_selected.connect(self._on_native_area_selected)
+        self._canvas.native_area_cancelled.connect(self._on_native_area_cancelled)
         self._recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
         self._send_to_menu.aboutToShow.connect(self._rebuild_send_to_menu)
         self._shapes_menu.aboutToShow.connect(self._rebuild_shapes_menu)
@@ -1597,9 +1797,6 @@ class PdfViewerTab(QWidget):
         self._undo_stack.canUndoChanged.connect(self._undo_btn.setEnabled)
         self._undo_stack.canRedoChanged.connect(self._redo_btn.setEnabled)
 
-        esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        esc_shortcut.activated.connect(self._canvas.cancel_active_interactions)
         QShortcut(QKeySequence.StandardKey.Open, self, self._on_open_clicked)
         QShortcut(QKeySequence.StandardKey.Save, self, self._on_save_clicked)
         QShortcut(QKeySequence("Ctrl+0"), self, self._canvas.fit_page)
@@ -1697,6 +1894,18 @@ class PdfViewerTab(QWidget):
         self._stamp_rot_spin.valueChanged.connect(self._on_stamp_control_changed)
         self._stamp_opacity_spin.valueChanged.connect(self._on_stamp_control_changed)
         self._stamp_as_annot_cb.toggled.connect(self._on_stamp_control_changed)
+        self._stamp_color_btn.clicked.connect(self._on_pick_stamp_color)
+        self._stamp_recolor_cb.toggled.connect(self._on_stamp_control_changed)
+        self._stamp_recolor_btn.clicked.connect(lambda: self._on_pick_stamp_effect_color("recolor"))
+        self._stamp_replace_cb.toggled.connect(self._on_stamp_control_changed)
+        self._stamp_replace_from_btn.clicked.connect(
+            lambda: self._on_pick_stamp_effect_color("from")
+        )
+        self._stamp_replace_to_btn.clicked.connect(lambda: self._on_pick_stamp_effect_color("to"))
+        self._stamp_replace_tol_spin.valueChanged.connect(self._on_stamp_control_changed)
+        self._stamp_from_sel_btn.clicked.connect(lambda: self.create_stamp_from_selection())
+        self._stamp_from_file_btn.clicked.connect(lambda: self.create_stamp_from_file())
+        self._stamp_manage_btn.clicked.connect(self.open_stamp_manager)
 
         self._group_btn.clicked.connect(self.group_selected)
         self._ungroup_btn.clicked.connect(self.ungroup_selected)
@@ -1818,12 +2027,15 @@ class PdfViewerTab(QWidget):
         self._flatten_item_measure_btn.setToolTip(self._t("viewer_flatten_item_tip"))
         self._flatten_selected_props_btn.setText(self._t("viewer_flatten_item"))
         self._native_edit_group.setTitle(self._t("native_edit_group"))
+        self._native_count_title_lbl.setText(self._t("native_field_count"))
         self._native_kind_title_lbl.setText(self._t("native_field_kind"))
         self._native_text_title_lbl.setText(self._t("native_field_text"))
         self._native_font_title_lbl.setText(self._t("native_field_font"))
+        self._native_convert_all_btn.setText(self._t("native_convert_all_btn"))
         self._native_apply_btn.setText(self._t("native_apply_btn"))
-        self._native_delete_btn.setText(self._t("native_delete_btn"))
-        self._native_restore_btn.setText(self._t("native_restore_btn"))
+        self._native_delete_btn.setText(self._t("native_convert_selected_btn"))
+        self._native_restore_btn.setText(self._t("native_clear_detected_btn"))
+        self._refresh_native_area_hint()
         for grp, key in self._ribbon_groups:
             grp.set_title(self._t(key))
         self._new_doc_tab_btn.setToolTip(self._t("viewer_new_doc_tab"))
@@ -1854,6 +2066,8 @@ class PdfViewerTab(QWidget):
             ViewerMode.PEN: "viewer_mode_pen",
             ViewerMode.FINELINER: "viewer_mode_fineliner",
             ViewerMode.BRUSH: "viewer_mode_brush",
+            ViewerMode.CRAYON: "viewer_mode_crayon",
+            ViewerMode.WATERCOLOR: "viewer_mode_watercolor",
             ViewerMode.MARKER: "viewer_mode_marker",
             ViewerMode.SPRAY: "viewer_mode_spray",
             ViewerMode.ERASER: "viewer_mode_eraser",
@@ -2019,6 +2233,15 @@ class PdfViewerTab(QWidget):
         self._stamp_rot_lbl.setText(self._t("viewer_stamp_rotation"))
         self._stamp_opacity_lbl.setText(self._t("viewer_stamp_opacity"))
         self._stamp_as_annot_cb.setText(self._t("viewer_stamp_as_annot"))
+        self._stamp_from_sel_btn.setText(self._t("viewer_stamp_from_selection"))
+        self._stamp_from_file_btn.setText(self._t("viewer_stamp_from_file"))
+        self._stamp_manage_btn.setText(self._t("viewer_stamp_manage"))
+        self._stamp_color_lbl.setText(self._t("viewer_stamp_color"))
+        self._stamp_recolor_cb.setText(self._t("viewer_stamp_recolor"))
+        self._stamp_replace_cb.setText(self._t("viewer_stamp_replace_color"))
+        self._stamp_replace_from_lbl.setText(self._t("viewer_stamp_replace_from"))
+        self._stamp_replace_to_lbl.setText(self._t("viewer_stamp_replace_to"))
+        self._stamp_replace_tol_lbl.setText(self._t("viewer_stamp_replace_tol"))
 
         self._overlays_group.setTitle(self._t("viewer_overlays_group"))
         self._group_btn.setText(self._t("viewer_group_btn"))
@@ -2032,6 +2255,9 @@ class PdfViewerTab(QWidget):
         self._clear_overlays_btn.setText(self._t("viewer_clear_overlays"))
 
         self._update_edit_mode_ui()
+        if hasattr(self, "_dock_titlebars"):
+            for tb in self._dock_titlebars:
+                tb.retranslate_ui(self._lang)
         self._refresh_doc_info()
         self._refresh_overlays_list()
 
@@ -2112,6 +2338,8 @@ class PdfViewerTab(QWidget):
             ViewerMode.PEN: "pen",
             ViewerMode.FINELINER: "fineliner",
             ViewerMode.BRUSH: "brush",
+            ViewerMode.CRAYON: "crayon",
+            ViewerMode.WATERCOLOR: "watercolor",
             ViewerMode.MARKER: "marker",
             ViewerMode.SPRAY: "spray",
             ViewerMode.ERASER: "eraser",
@@ -2139,6 +2367,9 @@ class PdfViewerTab(QWidget):
                 sz = 24 if qbtn.property("ribbonLarge") else 15
                 qbtn.setIcon(get_icon(mode_icons[mode], dark=dark, size=sz))
         self._sync_brush_controls()
+        if hasattr(self, "_dock_titlebars"):
+            for tb in self._dock_titlebars:
+                tb.set_theme(dark)
 
     def _rebuild_recent_menu(self) -> None:
         self._recent_menu.clear()
@@ -2214,6 +2445,244 @@ class PdfViewerTab(QWidget):
     def shape_library(self) -> CustomShapeLibrary:
         """Custom shape library backing this viewer tab."""
         return self._shape_library
+
+    @property
+    def stamp_library(self) -> CustomStampLibrary:
+        """Custom stamp library backing this viewer tab."""
+        return self._stamp_library
+
+    def _rebuild_stamp_menu(self) -> None:
+        menu = self._stamp_menu
+        menu.clear()
+        preset_header = menu.addAction(self._t("viewer_stamp_preset_section"))
+        preset_header.setEnabled(False)
+        for preset in StampPreset:
+            act = menu.addAction(get_preset_stamp_text(preset, self._lang))
+            act.triggered.connect(
+                lambda _checked=False, p=preset: self._activate_preset_stamp(p)
+            )
+
+        menu.addSeparator()
+        custom_header = menu.addAction(self._t("viewer_stamp_custom_section"))
+        custom_header.setEnabled(False)
+        custom_stamps = self._stamp_library.list_stamps()
+        if not custom_stamps:
+            empty = menu.addAction(self._t("viewer_stamp_custom_empty"))
+            empty.setEnabled(False)
+        else:
+            for cs in custom_stamps:
+                act = menu.addAction(cs.name)
+                act.setIcon(get_icon("stamp", dark=self._dark_theme, size=16))
+                act.triggered.connect(
+                    lambda _checked=False, s=cs: self._activate_custom_stamp(s)
+                )
+            del_menu = menu.addMenu(self._t("viewer_stamp_delete_custom"))
+            for cs in custom_stamps:
+                d_act = del_menu.addAction(cs.name)
+                d_act.triggered.connect(
+                    lambda _checked=False, n=cs.name: self._delete_custom_stamp(n)
+                )
+
+        menu.addSeparator()
+        has_sel = bool(self._active_selected_keys())
+        act_sel = menu.addAction(self._t("viewer_stamp_from_selection"))
+        act_sel.setIcon(get_icon("stamp", dark=self._dark_theme, size=16))
+        self._set_enabled_with_reason(
+            act_sel, has_sel, self._t("viewer_stamp_from_selection"), "reason_no_selection"
+        )
+        act_sel.triggered.connect(lambda: self.create_stamp_from_selection())
+
+        act_file = menu.addAction(self._t("viewer_stamp_from_file"))
+        act_file.setIcon(get_icon("folder", dark=self._dark_theme, size=16))
+        act_file.triggered.connect(lambda: self.create_stamp_from_file())
+
+        menu.addSeparator()
+        act_mgr = menu.addAction(self._t("viewer_stamp_manage"))
+        act_mgr.setIcon(get_icon("stamp", dark=self._dark_theme, size=16))
+        act_mgr.triggered.connect(self.open_stamp_manager)
+
+    def open_stamp_manager(self) -> None:
+        """Open the PDF-XChange-style Stamp Manager & Builder dialog."""
+        def _place_spec(spec: StampSpec) -> None:
+            page_item = self._canvas.page_item
+            cx, cy = 200.0, 200.0
+            if page_item is not None:
+                c = page_item.boundingRect().center()
+                cx, cy = float(c.x()), float(c.y())
+            placed = replace(
+                spec,
+                placement=replace(
+                    spec.placement,
+                    page_number=self._current_page_index + 1,
+                    x=cx - spec.placement.width * 0.5,
+                    y=cy - spec.placement.height * 0.5,
+                ),
+            )
+            uid = self.add_stamp(placed)
+            self._canvas.select_overlays([("stamp", uid)])
+
+        dlg = StampManagerDialog(
+            self._stamp_library,
+            self._lang,
+            has_selection=bool(self._active_selected_keys()),
+            on_create_from_selection=self.create_stamp_from_selection,
+            on_activate_preset=self._activate_preset_stamp,
+            on_activate_custom=self._activate_custom_stamp,
+            on_place_spec=_place_spec,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _activate_preset_stamp(self, preset: StampPreset) -> None:
+        self._syncing_controls = True
+        try:
+            k_idx = self._stamp_kind_combo.findData(StampKind.PRESET)
+            if k_idx >= 0:
+                self._stamp_kind_combo.setCurrentIndex(k_idx)
+            p_idx = self._stamp_preset_combo.findData(preset)
+            if p_idx >= 0:
+                self._stamp_preset_combo.setCurrentIndex(p_idx)
+            self._update_stamp_kind_ui()
+        finally:
+            self._syncing_controls = False
+        self.set_mode(ViewerMode.STAMP)
+
+    def _activate_custom_stamp(self, stamp_def: CustomStampDefinition) -> None:
+        self._syncing_controls = True
+        try:
+            k_idx = self._stamp_kind_combo.findData(StampKind.IMAGE)
+            if k_idx >= 0:
+                self._stamp_kind_combo.setCurrentIndex(k_idx)
+            self._stamp_image_edit.setText(str(stamp_def.image_path))
+            self._stamp_width_spin.setValue(stamp_def.default_width_pt)
+            self._stamp_height_spin.setValue(stamp_def.default_height_pt)
+            self._update_stamp_kind_ui()
+        finally:
+            self._syncing_controls = False
+        self.set_mode(ViewerMode.STAMP)
+
+    def _delete_custom_stamp(self, name: str) -> None:
+        self._stamp_library.delete_stamp(name)
+        self._rebuild_stamp_menu()
+
+    def create_stamp_from_selection(
+        self, name: str | None = None
+    ) -> CustomStampDefinition | None:
+        """Render currently selected overlay item(s) to transparent PNG and save as a stamp."""
+        keys = self._active_selected_keys()
+        if not keys:
+            return None
+        items = [
+            it
+            for kind, uid in keys
+            if (it := self._canvas._get_overlay_item(kind, uid)) is not None
+        ]
+        if not items:
+            return None
+
+        union_rect = QRectF()
+        for it in items:
+            fn = getattr(it, "scene_content_rect", None)
+            r = fn() if callable(fn) else it.sceneBoundingRect()
+            union_rect = r if union_rect.isNull() else union_rect.united(r)
+        union_rect = union_rect.adjusted(-4.0, -4.0, 4.0, 4.0)
+        if union_rect.width() <= 1.0 or union_rect.height() <= 1.0:
+            return None
+
+        if name is None:
+            chosen, ok = QInputDialog.getText(
+                self,
+                self._t("viewer_stamp_prompt_title"),
+                self._t("viewer_stamp_prompt_label"),
+            )
+            if not ok or not chosen.strip():
+                return None
+            name = chosen.strip()
+
+        max_side = max(1.0, union_rect.width(), union_rect.height())
+        scale = min(240.0 / 72.0, 2000.0 / max_side)
+        img_w = max(8, round(union_rect.width() * scale))
+        img_h = max(8, round(union_rect.height() * scale))
+        img = QImage(img_w, img_h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+
+        items_sorted = sorted(items, key=lambda obj: obj.zValue())
+        prev_selected = {it: it.isSelected() for it in items_sorted}
+        prev_sync = self._canvas._syncing_selection
+        self._canvas._syncing_selection = True
+        try:
+            for it in items_sorted:
+                it.setSelected(False)
+            painter = QPainter(img)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            try:
+                painter.scale(scale, scale)
+                painter.translate(-union_rect.left(), -union_rect.top())
+                opt = QStyleOptionGraphicsItem()
+                for it in items_sorted:
+                    painter.save()
+                    painter.setTransform(it.sceneTransform(), combine=True)
+                    it.paint(painter, opt, None)
+                    painter.restore()
+            finally:
+                painter.end()
+        finally:
+            for it, was_sel in prev_selected.items():
+                it.setSelected(was_sel)
+            self._canvas._syncing_selection = prev_sync
+
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "PNG")
+        png_bytes = bytes(buf.data())
+        if not png_bytes:
+            return None
+
+        definition = self._stamp_library.save_stamp_from_png_bytes(
+            name,
+            png_bytes,
+            default_width_pt=union_rect.width(),
+            default_height_pt=union_rect.height(),
+        )
+        self._rebuild_stamp_menu()
+        self._activate_custom_stamp(definition)
+        return definition
+
+    def create_stamp_from_file(
+        self,
+        file_path: Path | None = None,
+        name: str | None = None,
+    ) -> CustomStampDefinition | None:
+        """Import a local raster/SVG image file into the custom stamp library and activate it."""
+        if file_path is None:
+            chosen_path, _ = QFileDialog.getOpenFileName(
+                self, self._t("dialog_open_images"), "", self._t("filter_stamp_images")
+            )
+            if not chosen_path:
+                return None
+            file_path = Path(chosen_path)
+
+        if name is None:
+            chosen_name, ok = QInputDialog.getText(
+                self,
+                self._t("viewer_stamp_prompt_title"),
+                self._t("viewer_stamp_prompt_label"),
+                text=file_path.stem,
+            )
+            if not ok or not chosen_name.strip():
+                return None
+            name = chosen_name.strip()
+
+        try:
+            definition = self._stamp_library.save_stamp_from_file(name, file_path)
+        except Exception as exc:
+            self._emit_error(str(exc))
+            return None
+
+        self._rebuild_stamp_menu()
+        self._activate_custom_stamp(definition)
+        return definition
 
     def _rebuild_shapes_menu(self) -> None:
         self._shapes_menu.clear()
@@ -2443,10 +2912,30 @@ class PdfViewerTab(QWidget):
         return bytes(self._workspace.saveState())
 
     def restore_workspace_state(self, data: bytes) -> bool:
-        """Restore a previously saved embedded dock workspace layout."""
+        """Restore a previously saved embedded dock workspace layout safely."""
         if not data:
             return False
-        return bool(self._workspace.restoreState(data))
+        ok = bool(self._workspace.restoreState(data))
+        # Guard against stale floating/collapsed ghost docks from older layouts
+        for dock, inner in (
+            (self._objects_dock, self._objects_panel),
+            (self._props_dock, self._properties_panel),
+            (self._thumbs_dock, self._left_tabs),
+        ):
+            if dock.isVisible() and (dock.width() < 90 or dock.height() < 60):
+                dock.setVisible(False)
+            inner.setVisible(dock.isVisible())
+        for btn, visible in (
+            (self._toggle_thumbs_btn, self._thumbs_dock.isVisible()),
+            (self._v_thumbs_btn, self._thumbs_dock.isVisible()),
+            (self._toggle_props_btn, self._props_dock.isVisible()),
+            (self._v_props_btn, self._props_dock.isVisible()),
+            (self._v_objects_btn, self._objects_dock.isVisible()),
+        ):
+            btn.blockSignals(True)
+            btn.setChecked(visible)
+            btn.blockSignals(False)
+        return ok
 
     # ------------------------------------------------------------------
     # Public API
@@ -2651,6 +3140,7 @@ class PdfViewerTab(QWidget):
         return self._session.page_count
 
     def close_document(self) -> None:
+        evict_async_pdf_cache(self._doc_key())
         self._canvas.clear_page()
         self._thumbnails.clear()
         self._bookmarks_list.clear()
@@ -2660,6 +3150,7 @@ class PdfViewerTab(QWidget):
         self._session.close()
         self._current_page_index = 0
         self._editing_target = None
+        self.clear_detected_native_objects()
         self._update_doc_controls()
         self._update_edit_mode_ui()
         self._refresh_doc_info()
@@ -2667,7 +3158,10 @@ class PdfViewerTab(QWidget):
 
     def close_all_documents(self) -> None:
         """Close every open document tab session cleanly to release all PDF handles."""
+        self._canvas.shutdown_renderer()
         for st in self._doc_tabs:
+            if st.session.path is not None:
+                evict_async_pdf_cache(str(st.session.path))
             st.session.close()
             st.undo_stack.clear()
         self._doc_tabs = [_DocTabState(session=DocumentSession(), undo_stack=QUndoStack(self))]
@@ -2692,7 +3186,7 @@ class PdfViewerTab(QWidget):
                 (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]))  # type: ignore[index]
             )
         self._brush_size_spin.blockSignals(True)
-        self._brush_size_spin.setValue(max(1, round(float(st["width"]))))  # type: ignore[arg-type]
+        self._brush_size_spin.setValue(max(0.2, float(st["width"])))  # type: ignore[arg-type]
         self._brush_size_spin.blockSignals(False)
         self._brush_opacity_spin.blockSignals(True)
         self._brush_opacity_spin.setValue(round(float(st["opacity"]) * 100))  # type: ignore[arg-type]
@@ -2728,6 +3222,19 @@ class PdfViewerTab(QWidget):
         before = self._session.capture_snapshot()
         page_uid = self._session.page_uid_at(self._current_page_index)
         self._session.set_paint_layer(page_uid, data)
+        self._push_snapshot(before, "Freehand paint")
+        self._update_save_button_label()
+        self._sync_doc_tab_bar_labels()
+        self._refresh_doc_info()
+
+    def _on_paint_strokes_changed(self, strokes: object, png_bytes: object) -> None:
+        if self._session.page_count == 0:
+            return
+        stroke_list = list(strokes) if isinstance(strokes, (list, tuple)) else []
+        data = png_bytes if isinstance(png_bytes, bytes) else None
+        before = self._session.capture_snapshot()
+        page_uid = self._session.page_uid_at(self._current_page_index)
+        self._session.set_paint_strokes(page_uid, stroke_list, rendered_png=data)
         self._push_snapshot(before, "Freehand paint")
         self._update_save_button_label()
         self._sync_doc_tab_bar_labels()
@@ -2888,7 +3395,7 @@ class PdfViewerTab(QWidget):
             self._props_dock.setVisible(visible)
             if visible:
                 self._ensure_dock_reachable(
-                    self._props_dock, Qt.DockWidgetArea.LeftDockWidgetArea, 300
+                    self._props_dock, Qt.DockWidgetArea.LeftDockWidgetArea, 348
                 )
             self._toggle_props_btn.blockSignals(True)
             self._toggle_props_btn.setChecked(visible)
@@ -2913,6 +3420,17 @@ class PdfViewerTab(QWidget):
             qbtn.blockSignals(True)
             qbtn.setChecked(qm is mode)
             qbtn.blockSignals(False)
+        is_nat_text = mode is ViewerMode.DETECT_TEXT_AREA
+        is_nat_obj = mode is ViewerMode.DETECT_OBJECTS_AREA
+        self._native_text_mode = is_nat_text
+        self._native_objects_mode = is_nat_obj
+        self._native_text_btn.blockSignals(True)
+        self._native_objects_btn.blockSignals(True)
+        self._native_text_btn.setChecked(is_nat_text)
+        self._native_objects_btn.setChecked(is_nat_obj)
+        self._native_text_btn.blockSignals(False)
+        self._native_objects_btn.blockSignals(False)
+        self._refresh_native_area_hint()
         if self._canvas._is_paint_mode(mode):
             self._sync_brush_controls()
 
@@ -3552,8 +4070,12 @@ class PdfViewerTab(QWidget):
             doc_path=self._session.path,
             source_page_index=entry.source_index,
             page_rotation=entry.effective_rotation,
+            page_rotation_delta=entry.rotation_delta,
         )
-        self._canvas.load_paint_layer(self._session.get_paint_layer(page_uid))
+        self._canvas.load_paint_strokes(
+            self._session.get_paint_strokes(page_uid),
+            legacy_png=self._session.get_paint_layer(page_uid),
+        )
         self._reload_current_page_overlays()
 
     def _reload_current_page_overlays(self) -> None:
@@ -3594,9 +4116,21 @@ class PdfViewerTab(QWidget):
                 group_id=red.group_id,
             )
         self._canvas.set_flattened_overlays(self._session.flattened_overlays_for_page(page_uid))
-        if self._native_text_mode or self._native_objects_mode:
-            self._refresh_native_objects()
+        cur_page_num = self._current_page_index + 1
+        if (
+            self._detected_native_objs
+            and self._detected_native_objs[0].page_number == cur_page_num
+        ):
+            self._canvas.set_native_objects(
+                self._detected_native_objs,
+                self._session.native_edits_for_page(page_uid),
+                region_rect=self._last_native_clip_rect,
+            )
         else:
+            self._detected_native_objs = []
+            self._selected_native_obj = None
+            self._last_native_clip_rect = None
+            self._native_edit_group.setVisible(False)
             self._canvas.clear_native_objects()
 
     def _sync_scale_controls(self, calibration: ScaleCalibration) -> None:
@@ -3900,13 +4434,21 @@ class PdfViewerTab(QWidget):
             title = self._t("viewer_props_edit_measurement")
             self._meas_edit_group.setVisible(True)
             m_entry = self._session.get_measurement(uid)
-            m_lbl = m_entry.spec.kind.value if m_entry is not None else "measure"
+            m_lbl = (
+                self._t(f"viewer_kind_{m_entry.spec.kind.value}")
+                if m_entry is not None
+                else "measure"
+            )
             badge = f"#{uid} • {m_lbl}"
         elif kind == "annotation":
             title = self._t("viewer_annot_group")
             self._annot_edit_group.setVisible(True)
             a_entry = self._session.get_annotation(uid)
-            a_lbl = a_entry.spec.kind.value if a_entry is not None else "annot"
+            a_lbl = (
+                self._t(f"viewer_kind_{a_entry.spec.kind.value}")
+                if a_entry is not None
+                else "annot"
+            )
             badge = f"#{uid} • {a_lbl}"
         else:
             title = self._t("viewer_redact_group")
@@ -3920,6 +4462,18 @@ class PdfViewerTab(QWidget):
         self._editing_target = None
         self._update_edit_mode_ui()
 
+    @staticmethod
+    def _style_color_button(btn: QPushButton, rgb: tuple[float, float, float]) -> None:
+        c = QColor.fromRgbF(rgb[0], rgb[1], rgb[2])
+        lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+        fg = "#0F172A" if lum > 155 else "#FFFFFF"
+        hx = c.name().upper()
+        btn.setText(hx)
+        btn.setStyleSheet(
+            f"background-color: {hx}; color: {fg}; border: 1px solid #64748B; "
+            f"border-radius: 4px; padding: 3px 8px; font-weight: 600;"
+        )
+
     def _update_stamp_kind_ui(self) -> None:
         kind = self._stamp_kind_combo.currentData()
         is_preset = kind == StampKind.PRESET
@@ -3932,6 +4486,8 @@ class PdfViewerTab(QWidget):
         self._stamp_image_lbl.setVisible(is_image)
         self._stamp_image_edit.setVisible(is_image)
         self._stamp_image_browse_btn.setVisible(is_image)
+        self._stamp_color_lbl.setVisible(not is_image)
+        self._stamp_color_btn.setVisible(not is_image)
         self._stamp_date_cb.setVisible(not is_image)
         self._stamp_signer_lbl.setVisible(not is_image)
         self._stamp_signer_edit.setVisible(not is_image)
@@ -3946,6 +4502,25 @@ class PdfViewerTab(QWidget):
                 p_idx = self._stamp_preset_combo.findData(spec.preset)
                 if p_idx >= 0:
                     self._stamp_preset_combo.setCurrentIndex(p_idx)
+            base_color = spec.color
+            if base_color is None and spec.preset is not None:
+                base_color = get_preset_stamp_color(spec.preset)
+            if base_color is None:
+                base_color = (0.10, 0.25, 0.55)
+            self._style_color_button(self._stamp_color_btn, base_color)
+            self._stamp_recolor_cb.setChecked(spec.recolor is not None)
+            if spec.recolor is not None:
+                self._stamp_recolor_rgb = spec.recolor
+            self._style_color_button(self._stamp_recolor_btn, self._stamp_recolor_rgb)
+            has_rep = spec.replace_from_color is not None and spec.replace_to_color is not None
+            self._stamp_replace_cb.setChecked(has_rep)
+            if spec.replace_from_color is not None:
+                self._stamp_replace_from_rgb = spec.replace_from_color
+            if spec.replace_to_color is not None:
+                self._stamp_replace_to_rgb = spec.replace_to_color
+            self._style_color_button(self._stamp_replace_from_btn, self._stamp_replace_from_rgb)
+            self._style_color_button(self._stamp_replace_to_btn, self._stamp_replace_to_rgb)
+            self._stamp_replace_tol_spin.setValue(round(spec.replace_tolerance * 100))
             self._stamp_text_edit.setText(spec.text or "")
             self._stamp_image_edit.setText(str(spec.image_path) if spec.image_path else "")
             self._stamp_date_cb.setChecked(spec.include_date)
@@ -3981,6 +4556,7 @@ class PdfViewerTab(QWidget):
                 self._meas_scale_combo.setCurrentIndex(self._meas_scale_combo.count() - 1)
 
             self._meas_comment_edit.setText(spec.comment or "")
+            self._style_color_button(self._meas_color_btn, spec.color)
             self._meas_width_spin.setValue(float(spec.line_width))
             self._meas_opacity_spin.setValue(round(spec.opacity * 100))
             ls_idx = self._meas_line_style_combo.findData(spec.line_style)
@@ -4042,6 +4618,12 @@ class PdfViewerTab(QWidget):
             self._annot_bold_btn.parentWidget().setVisible(is_text)
             self._annot_align_lbl.setVisible(is_text)
             self._annot_align_combo.setVisible(is_text)
+            self._annot_text_color_lbl.setText(
+                self._t("viewer_annot_text_color" if is_text else "viewer_annot_line_color")
+            )
+            self._style_color_button(self._annot_text_color_btn, spec.color)
+            if spec.fill_color is not None:
+                self._style_color_button(self._annot_bg_color_btn, spec.fill_color)
             self._annot_text_color_lbl.setVisible(not is_highlight)
             self._annot_text_color_btn.setVisible(not is_highlight)
             self._annot_bg_color_lbl.setVisible(
@@ -4099,23 +4681,39 @@ class PdfViewerTab(QWidget):
         self._syncing_controls = True
         try:
             self._redact_overlay_edit.setText(spec.overlay_text or "")
+            self._style_color_button(self._redact_fill_color_btn, spec.fill_color)
         finally:
             self._syncing_controls = False
 
     def _on_zoom_changed(self, factor: float) -> None:
         pct = round(factor * 100)
         self._zoom_label.setText(f"{pct}%")
+        slider_pos = round(1000.0 * math.log(max(0.1, min(64.0, factor)) / 0.1) / math.log(640.0))
         self._zoom_slider.blockSignals(True)
-        self._zoom_slider.setValue(max(10, min(400, pct)))
+        self._zoom_slider.setValue(max(0, min(1000, slider_pos)))
         self._zoom_slider.blockSignals(False)
         for combo in self._synced_zoom_combos:
             combo.blockSignals(True)
             combo.setCurrentText(f"{pct}%")
+            le = combo.lineEdit()
+            if le is not None:
+                le.setCursorPosition(0)
+                le.deselect()
             combo.blockSignals(False)
 
     def _on_zoom_slider_changed(self, value: int) -> None:
         interactive = self._zoom_slider.isSliderDown()
-        self._canvas.zoom_at(max(0.1, value / 100.0), None, interactive=interactive)
+        factor = 0.1 * (640.0 ** (max(0, min(1000, value)) / 1000.0))
+        self._canvas.zoom_at(factor, None, interactive=interactive)
+
+    def _on_zoom_combo_text_entered(self, combo: QComboBox) -> None:
+        raw = combo.currentText().strip().replace("%", "").replace(",", ".")
+        try:
+            pct = float(raw)
+        except ValueError:
+            return
+        if pct > 0.0:
+            self._canvas.set_zoom(max(0.05, min(64.0, pct / 100.0)))
 
     def _on_synced_zoom_combo_changed(self, combo: QComboBox) -> None:
         data = combo.currentData()
@@ -4162,47 +4760,165 @@ class PdfViewerTab(QWidget):
         """Enable or disable experimental native PDF object detection/editing."""
         self._experimental_native_enabled = bool(enabled)
         if not self._experimental_native_enabled:
-            self._native_text_mode = False
-            self._native_objects_mode = False
-            self._native_text_btn.blockSignals(True)
-            self._native_objects_btn.blockSignals(True)
-            self._native_text_btn.setChecked(False)
-            self._native_objects_btn.setChecked(False)
-            self._native_text_btn.blockSignals(False)
-            self._native_objects_btn.blockSignals(False)
-            self._selected_native_obj = None
-            self._native_edit_group.setVisible(False)
-            self._canvas.clear_native_objects()
+            self.clear_detected_native_objects()
+            if self._canvas.mode in (
+                ViewerMode.DETECT_TEXT_AREA,
+                ViewerMode.DETECT_OBJECTS_AREA,
+            ):
+                self.set_mode(ViewerMode.SELECT)
+
+    def _refresh_native_area_hint(self) -> None:
+        if not hasattr(self, "_native_hint_lbl"):
+            return
+        mode = self._canvas.mode
+        if mode is ViewerMode.DETECT_TEXT_AREA:
+            self._native_hint_lbl.setText(self._t("native_area_text_hint"))
+            self._native_hint_lbl.setVisible(True)
+        elif mode is ViewerMode.DETECT_OBJECTS_AREA:
+            self._native_hint_lbl.setText(self._t("native_area_objects_hint"))
+            self._native_hint_lbl.setVisible(True)
+        else:
+            self._native_hint_lbl.setVisible(False)
+
+    def clear_detected_native_objects(self) -> None:
+        """Clear detected area overlays, selection, and hide the native inspector."""
+        self._native_text_mode = False
+        self._native_objects_mode = False
+        self._native_text_btn.blockSignals(True)
+        self._native_objects_btn.blockSignals(True)
+        self._native_text_btn.setChecked(False)
+        self._native_objects_btn.setChecked(False)
+        self._native_text_btn.blockSignals(False)
+        self._native_objects_btn.blockSignals(False)
+        self._detected_native_objs = []
+        self._selected_native_obj = None
+        self._last_native_clip_rect = None
+        self._native_count_lbl.setText("0")
+        self._native_edit_group.setVisible(False)
+        self._canvas.clear_native_objects()
+        self._refresh_native_area_hint()
 
     def _on_native_mode_toggled(self, which: str, checked: bool) -> None:
         if checked and not self._experimental_native_enabled:
             self._experimental_native_enabled = True
-        if which == "text":
-            self._native_text_mode = checked
-        else:
-            self._native_objects_mode = checked
-        self._refresh_native_objects()
-
-    def _refresh_native_objects(self) -> None:
-        if (
-            self._session.page_count == 0
-            or (not self._native_text_mode and not self._native_objects_mode)
-        ):
+        if checked:
+            if which == "text":
+                self._native_text_mode = True
+                self._native_objects_mode = False
+                self._native_objects_btn.blockSignals(True)
+                self._native_objects_btn.setChecked(False)
+                self._native_objects_btn.blockSignals(False)
+                self.set_mode(ViewerMode.DETECT_TEXT_AREA)
+            else:
+                self._native_objects_mode = True
+                self._native_text_mode = False
+                self._native_text_btn.blockSignals(True)
+                self._native_text_btn.setChecked(False)
+                self._native_text_btn.blockSignals(False)
+                self.set_mode(ViewerMode.DETECT_OBJECTS_AREA)
+            # Do NOT dump whole-page overlays; wait for user to drag a rectangle.
             self._detected_native_objs = []
+            self._selected_native_obj = None
+            self._last_native_clip_rect = None
+            self._native_edit_group.setVisible(False)
             self._canvas.clear_native_objects()
-            return
+            self._refresh_native_area_hint()
+        else:
+            if which == "text":
+                self._native_text_mode = False
+            else:
+                self._native_objects_mode = False
+            if self._canvas.mode in (
+                ViewerMode.DETECT_TEXT_AREA,
+                ViewerMode.DETECT_OBJECTS_AREA,
+            ):
+                self.set_mode(ViewerMode.SELECT)
+            self._refresh_native_area_hint()
+
+    def _on_native_area_cancelled(self) -> None:
+        self._native_text_mode = False
+        self._native_objects_mode = False
+        self._native_text_btn.blockSignals(True)
+        self._native_objects_btn.blockSignals(True)
+        self._native_text_btn.setChecked(False)
+        self._native_objects_btn.setChecked(False)
+        self._native_text_btn.blockSignals(False)
+        self._native_objects_btn.blockSignals(False)
+        self.set_mode(ViewerMode.SELECT)
+
+    def detect_native_in_area(
+        self,
+        clip_rect: tuple[float, float, float, float],
+        *,
+        mode: ViewerMode | None = None,
+    ) -> list[NativePdfObject]:
+        """Detect native PDF text or objects strictly within ``clip_rect`` on the active page."""
+        if self._session.page_count == 0:
+            return []
+        active_mode = mode or self._canvas.mode
+        include_text = active_mode is ViewerMode.DETECT_TEXT_AREA
+        include_objects = active_mode is ViewerMode.DETECT_OBJECTS_AREA
+        if not include_text and not include_objects:
+            include_text = True
+            include_objects = True
         page = self._session.get_pymupdf_page(self._current_page_index)
         page_uid = self._session.page_uid_at(self._current_page_index)
         objs = detect_native_page_objects(
             page,
             page_number=self._current_page_index + 1,
-            include_text=self._native_text_mode,
-            include_annotations=self._native_objects_mode,
-            include_images=self._native_objects_mode,
-            include_vectors=self._native_objects_mode,
+            include_text=include_text,
+            include_annotations=include_objects,
+            include_images=include_objects,
+            include_vectors=include_objects,
+            clip_rect=clip_rect,
         )
+        self._last_native_clip_rect = clip_rect
         self._detected_native_objs = objs
-        self._canvas.set_native_objects(objs, self._session.native_edits_for_page(page_uid))
+        self._canvas.set_native_objects(
+            objs,
+            self._session.native_edits_for_page(page_uid),
+            region_rect=clip_rect,
+        )
+        self.set_mode(ViewerMode.SELECT)
+        if objs:
+            self._native_count_lbl.setText(self._format_native_summary(objs))
+            self._native_convert_all_btn.setEnabled(True)
+            self._on_native_object_selected(objs[0])
+            first_item = self._canvas._native_items.get(objs[0].obj_id)
+            if first_item is not None:
+                first_item.setSelected(True)
+            self._canvas.show_hud(
+                QPointF(clip_rect[0], clip_rect[1]),
+                self._t("native_area_found_hud").format(count=len(objs)),
+            )
+        else:
+            self._selected_native_obj = None
+            self._native_count_lbl.setText("0")
+            self._native_edit_group.setVisible(False)
+            self._canvas.show_hud(
+                QPointF(
+                    0.5 * (clip_rect[0] + clip_rect[2]),
+                    0.5 * (clip_rect[1] + clip_rect[3]),
+                ),
+                self._t("native_area_empty_hud"),
+            )
+        return objs
+
+    def _on_native_area_selected(self, mode: object, rect: object) -> None:
+        if not isinstance(rect, tuple) or len(rect) != 4:
+            return
+        clip = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+        vm = mode if isinstance(mode, ViewerMode) else None
+        self.detect_native_in_area(clip, mode=vm)
+
+    @staticmethod
+    def _format_native_summary(objs: Sequence[NativePdfObject]) -> str:
+        counts: dict[str, int] = {}
+        for o in objs:
+            key = o.kind.value.upper()
+            counts[key] = counts.get(key, 0) + 1
+        parts = ", ".join(f"{n} {k}" for k, n in counts.items())
+        return f"{len(objs)} ({parts})"
 
     def _on_native_object_selected(self, obj: object) -> None:
         if not isinstance(obj, NativePdfObject):
@@ -4210,7 +4926,14 @@ class PdfViewerTab(QWidget):
         self._selected_native_obj = obj
         page_uid = self._current_page_uid()
         existing = self._session.native_edits_for_page(page_uid).get(obj.obj_id)
-        self._native_kind_lbl.setText(obj.kind.value.upper())
+        if obj.kind is NativeObjectKind.VECTOR and obj.shape_kind:
+            self._native_kind_lbl.setText(f"{obj.kind.value.upper()} ({obj.shape_kind.upper()})")
+        elif obj.kind is NativeObjectKind.ANNOTATION and obj.annot_subtype:
+            self._native_kind_lbl.setText(f"{obj.kind.value.upper()} ({obj.annot_subtype})")
+        else:
+            self._native_kind_lbl.setText(obj.kind.value.upper())
+        if self._detected_native_objs:
+            self._native_count_lbl.setText(self._format_native_summary(self._detected_native_objs))
         shown_text = (
             existing.new_text
             if (existing is not None and existing.new_text is not None)
@@ -4223,6 +4946,8 @@ class PdfViewerTab(QWidget):
         is_text_like = obj.kind in (NativeObjectKind.TEXT, NativeObjectKind.ANNOTATION)
         self._native_text_edit.setEnabled(is_text_like)
         self._native_font_spin.setEnabled(obj.kind is NativeObjectKind.TEXT)
+        self._native_convert_all_btn.setEnabled(bool(self._detected_native_objs))
+        self._native_delete_btn.setEnabled(True)
         self._native_edit_group.setVisible(True)
         self.set_properties_visible(True)
 
@@ -4233,6 +4958,26 @@ class PdfViewerTab(QWidget):
         self._session.set_native_edit(self._current_page_uid(), edit)
         self._push_snapshot(before, "Move native object")
         self._update_save_button_label()
+
+    def _on_native_object_convert(self, obj: object) -> None:
+        if isinstance(obj, NativePdfObject):
+            self.clone_native_object_as_overlay(obj)
+
+    def _on_native_object_context_menu(self, global_pos: object, obj: object) -> None:
+        if not isinstance(global_pos, QPoint) or not isinstance(obj, NativePdfObject):
+            return
+        menu = QMenu(self)
+        act_one = menu.addAction(self._t("native_convert_selected_btn"))
+        act_one.triggered.connect(lambda: self.clone_native_object_as_overlay(obj))
+        if len(self._detected_native_objs) > 1:
+            act_all = menu.addAction(self._t("native_convert_all_btn"))
+            act_all.triggered.connect(lambda: self.convert_native_objects_to_editable())
+        act_clip = menu.addAction(self._t("native_apply_btn"))
+        act_clip.triggered.connect(lambda: self.copy_native_object_to_clipboard(obj))
+        menu.addSeparator()
+        act_clear = menu.addAction(self._t("native_clear_detected_btn"))
+        act_clear.triggered.connect(self.clear_detected_native_objects)
+        menu.exec(global_pos)
 
     def copy_native_object_to_clipboard(self, obj: NativePdfObject | None = None) -> bool:
         """Copy detected native PDF text or extracted image to the system clipboard."""
@@ -4247,12 +4992,21 @@ class PdfViewerTab(QWidget):
             if not txt:
                 return False
             cb.setText(txt)
-        elif target.kind is NativeObjectKind.IMAGE and target.image_xref and self._session.doc:
+        elif target.kind is NativeObjectKind.IMAGE and self._session.doc:
             try:
                 from PySide6.QtGui import QImage as _QImg
 
-                img_dict = self._session.doc.extract_image(target.image_xref)
-                raw = img_dict.get("image") if img_dict else None
+                page = (
+                    self._session.get_pymupdf_page(self._current_page_index)
+                    if self._session.page_count > 0
+                    else None
+                )
+                raw = extract_native_image_png(
+                    self._session.doc,
+                    target.image_xref,
+                    page=page,
+                    fallback_rect=target.rect,
+                )
                 if not raw:
                     return False
                 qimg = _QImg.fromData(raw)
@@ -4270,65 +5024,240 @@ class PdfViewerTab(QWidget):
         )
         return True
 
-    def clone_native_object_as_overlay(self, obj: NativePdfObject | None = None) -> int | None:
-        """Clone a detected native PDF object into an editable Pedro-Editor overlay."""
-        target = obj if obj is not None else self._selected_native_obj
-        if target is None or self._session.page_count == 0:
+    def _build_editable_from_native(
+        self,
+        target: NativePdfObject,
+    ) -> tuple[str, AnnotationSpec | StampSpec] | None:
+        """Convert a detected ``NativePdfObject`` into an editable AnnotationSpec or StampSpec."""
+        if self._session.page_count == 0:
             return None
         x0, y0, x1, y1 = target.rect
-        w, h = max(24.0, x1 - x0), max(18.0, y1 - y0)
         page_num = self._current_page_index + 1
-        uid: int | None = None
-        if target.kind in (NativeObjectKind.TEXT, NativeObjectKind.ANNOTATION):
-            uid = self.add_annotation(
+
+        if target.kind is NativeObjectKind.TEXT:
+            w = max(12.0, x1 - x0)
+            h = max(10.0, y1 - y0)
+            return (
+                "annotation",
                 AnnotationSpec(
                     page_number=page_num,
                     kind=AnnotationKind.TEXT,
-                    x=x0 + 8.0,
-                    y=y0 + 8.0,
+                    x=x0,
+                    y=y0,
                     width=w,
                     height=h,
                     text=target.text or "",
-                    font_size=max(8.0, target.font_size),
+                    font_size=max(5.0, float(target.font_size)),
+                    bold=bool(target.bold),
+                    italic=bool(target.italic),
                     color=target.color,
-                )
+                    bg_opacity=0.0,
+                ),
             )
-        elif target.kind is NativeObjectKind.IMAGE and target.image_xref and self._session.doc:
-            try:
-                img_dict = self._session.doc.extract_image(target.image_xref)
-                raw = img_dict.get("image") if img_dict else None
-                if raw:
-                    img_path = self._session.store_clipboard_image(bytes(raw))
-                    uid = self.add_stamp(
-                        StampSpec(
-                            kind=StampKind.IMAGE,
-                            image_path=img_path,
-                            placement=StampPlacement(
-                                page_number=page_num, x=x0 + 8.0, y=y0 + 8.0, width=w, height=h
-                            ),
-                        )
-                    )
-            except Exception:
-                return None
-        else:
-            uid = self.add_annotation(
+
+        if target.kind is NativeObjectKind.ANNOTATION:
+            is_sticky = target.annot_subtype.lower() == "text"
+            w = max(120.0 if is_sticky else 16.0, x1 - x0)
+            h = max(32.0 if is_sticky else 14.0, y1 - y0)
+            if target.text:
+                text_color = (0.12, 0.12, 0.15) if is_sticky else target.color
+                fill_col = (
+                    (target.fill_color or target.color) if is_sticky else target.fill_color
+                )
+                return (
+                    "annotation",
+                    AnnotationSpec(
+                        page_number=page_num,
+                        kind=AnnotationKind.TEXT,
+                        x=x0,
+                        y=y0,
+                        width=w,
+                        height=h,
+                        text=target.text,
+                        font_size=max(8.0, float(target.font_size)),
+                        color=text_color,
+                        fill_color=fill_col,
+                        bg_opacity=0.88 if fill_col is not None else 0.0,
+                    ),
+                )
+            return (
+                "annotation",
                 AnnotationSpec(
                     page_number=page_num,
                     kind=AnnotationKind.RECT,
-                    x=x0 + 8.0,
-                    y=y0 + 8.0,
+                    x=x0,
+                    y=y0,
+                    width=w,
+                    height=h,
+                    text="",
+                    color=target.color,
+                    fill_color=target.fill_color,
+                    bg_opacity=0.35 if target.fill_color is not None else 0.0,
+                    line_width=max(1.0, float(target.line_width)),
+                ),
+            )
+
+        if target.kind is NativeObjectKind.IMAGE and self._session.doc is not None:
+            page = self._session.get_pymupdf_page(self._current_page_index)
+            png_bytes = extract_native_image_png(
+                self._session.doc,
+                target.image_xref,
+                page=page,
+                fallback_rect=target.rect,
+            )
+            if not png_bytes:
+                return None
+            img_path = self._session.store_clipboard_image(png_bytes)
+            w = max(8.0, x1 - x0)
+            h = max(8.0, y1 - y0)
+            return (
+                "stamp",
+                StampSpec(
+                    kind=StampKind.IMAGE,
+                    image_path=img_path,
+                    placement=StampPlacement(
+                        page_number=page_num,
+                        x=x0,
+                        y=y0,
+                        width=w,
+                        height=h,
+                        opacity=1.0,
+                    ),
+                ),
+            )
+
+        if target.kind is NativeObjectKind.VECTOR:
+            w = max(4.0, x1 - x0)
+            h = max(4.0, y1 - y0)
+            lw = max(0.5, float(target.line_width))
+            pts = tuple(Point2D(float(px), float(py)) for px, py in target.points)
+            fill_bg_op = (
+                (float(target.fill_opacity) if target.fill_opacity is not None else 1.0)
+                if target.fill_color is not None
+                else 0.0
+            )
+            if target.shape_kind == "line" and len(pts) == 2:
+                return (
+                    "annotation",
+                    AnnotationSpec(
+                        page_number=page_num,
+                        kind=AnnotationKind.LINE,
+                        x=x0,
+                        y=y0,
+                        width=w,
+                        height=h,
+                        points=pts,
+                        color=target.color,
+                        line_width=lw,
+                    ),
+                )
+            if target.shape_kind == "polyline" and len(pts) >= 2:
+                return (
+                    "annotation",
+                    AnnotationSpec(
+                        page_number=page_num,
+                        kind=AnnotationKind.POLYLINE,
+                        x=x0,
+                        y=y0,
+                        width=w,
+                        height=h,
+                        points=pts,
+                        color=target.color,
+                        line_width=lw,
+                    ),
+                )
+            if target.shape_kind == "polygon" and len(pts) >= 3:
+                return (
+                    "annotation",
+                    AnnotationSpec(
+                        page_number=page_num,
+                        kind=AnnotationKind.POLYGON,
+                        x=x0,
+                        y=y0,
+                        width=w,
+                        height=h,
+                        points=pts,
+                        color=target.color,
+                        fill_color=target.fill_color,
+                        bg_opacity=fill_bg_op,
+                        line_width=lw,
+                    ),
+                )
+            return (
+                "annotation",
+                AnnotationSpec(
+                    page_number=page_num,
+                    kind=AnnotationKind.RECT,
+                    x=x0,
+                    y=y0,
                     width=w,
                     height=h,
                     color=target.color,
-                    line_width=1.5,
-                )
+                    fill_color=target.fill_color,
+                    bg_opacity=fill_bg_op,
+                    line_width=lw,
+                ),
             )
-        if uid is not None:
-            self._canvas.show_hud(
-                QPointF(x0 + 8.0, y0 + 8.0),
-                self._t("native_cloned_hud"),
-            )
-        return uid
+        return None
+
+    def convert_native_objects_to_editable(
+        self,
+        objects: Sequence[NativePdfObject] | None = None,
+        *,
+        clear_detected: bool = True,
+    ) -> list[tuple[str, int]]:
+        """Convert detected native PDF objects into real editable Pedro-Editor overlays."""
+        targets = list(objects) if objects is not None else list(self._detected_native_objs)
+        if not targets or self._session.page_count == 0:
+            return []
+        built: list[tuple[str, AnnotationSpec | StampSpec]] = []
+        for obj in targets:
+            spec_pair = self._build_editable_from_native(obj)
+            if spec_pair is not None:
+                built.append(spec_pair)
+        if not built:
+            return []
+
+        before = self._session.capture_snapshot()
+        page_uid = self._session.page_uid_at(self._current_page_index)
+        created_keys: list[tuple[str, int]] = []
+        for kind, spec in built:
+            if kind == "annotation" and isinstance(spec, AnnotationSpec):
+                entry_a = self._session.add_annotation(page_uid, spec)
+                created_keys.append(("annotation", entry_a.uid))
+            elif kind == "stamp" and isinstance(spec, StampSpec):
+                entry_s = self._session.add_stamp(page_uid, spec)
+                created_keys.append(("stamp", entry_s.uid))
+        if not created_keys:
+            return []
+
+        self._push_snapshot(before, "Convert detected PDF objects")
+        if clear_detected:
+            self.clear_detected_native_objects()
+        self._reload_current_page_overlays()
+        self.set_mode(ViewerMode.SELECT)
+        self._canvas.select_overlays(created_keys)
+        self._sync_properties_target(created_keys[0][0], created_keys[0][1], open_dock=True)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+
+        first_rect = targets[0].rect
+        hud_msg = (
+            self._t("native_cloned_hud")
+            if len(created_keys) == 1
+            else self._t("native_cloned_many_hud").format(count=len(created_keys))
+        )
+        self._canvas.show_hud(QPointF(first_rect[0], first_rect[1]), hud_msg)
+        return created_keys
+
+    def clone_native_object_as_overlay(self, obj: NativePdfObject | None = None) -> int | None:
+        """Clone a single detected native PDF object into an editable Pedro-Editor overlay."""
+        target = obj if obj is not None else self._selected_native_obj
+        if target is None or self._session.page_count == 0:
+            return None
+        created = self.convert_native_objects_to_editable([target], clear_detected=True)
+        return created[0][1] if created else None
 
     def _on_apply_native_edit(self) -> None:
         self.copy_native_object_to_clipboard()
@@ -4337,8 +5266,7 @@ class PdfViewerTab(QWidget):
         self.clone_native_object_as_overlay()
 
     def _on_restore_native_object(self) -> None:
-        self._selected_native_obj = None
-        self._native_edit_group.setVisible(False)
+        self.clear_detected_native_objects()
 
     def new_blank_document(
         self,
@@ -4624,6 +5552,7 @@ class PdfViewerTab(QWidget):
             return
         updated = replace(entry.spec, color=rgb)
         self._session.update_measurement(uid, updated)
+        self._style_color_button(self._meas_color_btn, rgb)
         if entry.page_uid == self._current_page_uid():
             self._canvas.update_measurement_overlay(uid, updated)
         self._update_save_button_label()
@@ -4671,6 +5600,10 @@ class PdfViewerTab(QWidget):
             fill_color=fill_color if fill_color is not None else entry.spec.fill_color,
         )
         self._session.update_annotation(uid, updated)
+        if color is not None:
+            self._style_color_button(self._annot_text_color_btn, color)
+        if fill_color is not None:
+            self._style_color_button(self._annot_bg_color_btn, fill_color)
         if updated.kind is AnnotationKind.HIGHLIGHT:
             self._canvas.set_highlight_defaults(
                 color=updated.fill_color,
@@ -4697,6 +5630,9 @@ class PdfViewerTab(QWidget):
                 entry.spec, fill_color=(chosen.redF(), chosen.greenF(), chosen.blueF())
             )
             self._session.update_redaction(self._editing_target[1], updated)
+            self._style_color_button(
+                self._redact_fill_color_btn, (chosen.redF(), chosen.greenF(), chosen.blueF())
+            )
             if entry.page_uid == self._current_page_uid():
                 self._canvas.update_redaction_overlay(self._editing_target[1], updated)
             self._update_save_button_label()
@@ -4774,6 +5710,16 @@ class PdfViewerTab(QWidget):
             act.triggered.connect(
                 lambda _checked=False, a=z_action: self.change_selected_z_order(a)
             )
+
+        act_save_stamp = menu.addAction(self._t("viewer_stamp_save_ctx"))
+        act_save_stamp.setIcon(get_icon("stamp", dark=self._dark_theme, size=16))
+        self._set_enabled_with_reason(
+            act_save_stamp,
+            bool(keys),
+            self._t("viewer_stamp_save_ctx"),
+            "reason_no_selection",
+        )
+        act_save_stamp.triggered.connect(lambda: self.create_stamp_from_selection())
 
         menu.addSeparator()
         can_del = any(not self._session.is_locked(k, u) for k, u in keys)
@@ -4956,6 +5902,57 @@ class PdfViewerTab(QWidget):
         self._update_stamp_kind_ui()
         self._on_stamp_control_changed()
 
+    def _on_pick_stamp_color(self) -> None:
+        if self._editing_target is None or self._editing_target[0] != "stamp":
+            return
+        uid = self._editing_target[1]
+        entry = self._session.get_stamp(uid)
+        if entry is None:
+            return
+        cur = entry.spec.color
+        if cur is None and entry.spec.preset is not None:
+            cur = get_preset_stamp_color(entry.spec.preset)
+        if cur is None:
+            cur = (0.10, 0.25, 0.55)
+        chosen = QColorDialog.getColor(QColor.fromRgbF(*cur), self, self._t("viewer_choose_color"))
+        if not chosen.isValid():
+            return
+        rgb = (chosen.redF(), chosen.greenF(), chosen.blueF())
+        updated = replace(entry.spec, color=rgb)
+        self._session.update_stamp(uid, updated)
+        self._style_color_button(self._stamp_color_btn, rgb)
+        if entry.page_uid == self._current_page_uid():
+            self._canvas.update_stamp_overlay(uid, updated)
+        self._update_save_button_label()
+
+    def _on_pick_stamp_effect_color(self, slot: str) -> None:
+        cur = (
+            self._stamp_recolor_rgb
+            if slot == "recolor"
+            else (
+                self._stamp_replace_from_rgb
+                if slot == "from"
+                else self._stamp_replace_to_rgb
+            )
+        )
+        chosen = QColorDialog.getColor(QColor.fromRgbF(*cur), self, self._t("viewer_choose_color"))
+        if not chosen.isValid():
+            return
+        rgb = (chosen.redF(), chosen.greenF(), chosen.blueF())
+        if slot == "recolor":
+            self._stamp_recolor_rgb = rgb
+            self._style_color_button(self._stamp_recolor_btn, rgb)
+            self._stamp_recolor_cb.setChecked(True)
+        elif slot == "from":
+            self._stamp_replace_from_rgb = rgb
+            self._style_color_button(self._stamp_replace_from_btn, rgb)
+            self._stamp_replace_cb.setChecked(True)
+        else:
+            self._stamp_replace_to_rgb = rgb
+            self._style_color_button(self._stamp_replace_to_btn, rgb)
+            self._stamp_replace_cb.setChecked(True)
+        self._on_stamp_control_changed()
+
     def _on_stamp_control_changed(self, *_args: object) -> None:
         if self._syncing_controls:
             return
@@ -4975,6 +5972,12 @@ class PdfViewerTab(QWidget):
             rotation=float(self._stamp_rot_spin.value()),
             opacity=self._stamp_opacity_spin.value() / 100.0,
         )
+        recolor = self._stamp_recolor_rgb if self._stamp_recolor_cb.isChecked() else None
+        rep_from = (
+            self._stamp_replace_from_rgb if self._stamp_replace_cb.isChecked() else None
+        )
+        rep_to = self._stamp_replace_to_rgb if self._stamp_replace_cb.isChecked() else None
+        rep_tol = self._stamp_replace_tol_spin.value() / 100.0
 
         if kind is StampKind.PRESET:
             pd = self._stamp_preset_combo.currentData()
@@ -4989,6 +5992,10 @@ class PdfViewerTab(QWidget):
                 signer=self._stamp_signer_edit.text().strip() or None,
                 as_annotation=self._stamp_as_annot_cb.isChecked(),
                 color=entry.spec.color,
+                recolor=recolor,
+                replace_from_color=rep_from,
+                replace_to_color=rep_to,
+                replace_tolerance=rep_tol,
             )
         elif kind is StampKind.TEXT:
             text = self._stamp_text_edit.text().strip()
@@ -5004,6 +6011,10 @@ class PdfViewerTab(QWidget):
                 signer=self._stamp_signer_edit.text().strip() or None,
                 as_annotation=self._stamp_as_annot_cb.isChecked(),
                 color=entry.spec.color,
+                recolor=recolor,
+                replace_from_color=rep_from,
+                replace_to_color=rep_to,
+                replace_tolerance=rep_tol,
             )
         else:
             img_text = self._stamp_image_edit.text().strip()
@@ -5016,6 +6027,10 @@ class PdfViewerTab(QWidget):
                 lang=self._lang,
                 as_annotation=self._stamp_as_annot_cb.isChecked(),
                 color=entry.spec.color,
+                recolor=recolor,
+                replace_from_color=rep_from,
+                replace_to_color=rep_to,
+                replace_tolerance=rep_tol,
             )
 
         self._session.update_stamp(uid, updated)
@@ -5240,16 +6255,19 @@ class PdfViewerTab(QWidget):
         old_s = entry.spec
         dx = dy = 0.0
         if (
-            old_s.kind is AnnotationKind.ARROW
-            and len(old_s.points) == 2
-            and len(updated_spec.points) == 2
+            len(old_s.points) >= 2
+            and len(old_s.points) == len(updated_spec.points)
         ):
-            d0x = updated_spec.points[0].x - old_s.points[0].x
-            d0y = updated_spec.points[0].y - old_s.points[0].y
-            d1x = updated_spec.points[1].x - old_s.points[1].x
-            d1y = updated_spec.points[1].y - old_s.points[1].y
-            if abs(d0x - d1x) < 1e-4 and abs(d0y - d1y) < 1e-4:
-                dx, dy = d0x, d0y
+            deltas_x = [
+                np.x - op.x for op, np in zip(old_s.points, updated_spec.points, strict=True)
+            ]
+            deltas_y = [
+                np.y - op.y for op, np in zip(old_s.points, updated_spec.points, strict=True)
+            ]
+            if all(abs(d - deltas_x[0]) < 1e-4 for d in deltas_x) and all(
+                abs(d - deltas_y[0]) < 1e-4 for d in deltas_y
+            ):
+                dx, dy = deltas_x[0], deltas_y[0]
         elif abs(old_s.width - updated_spec.width) < 1e-4 and (
             abs(old_s.height - updated_spec.height) < 1e-4
         ):
@@ -5431,6 +6449,15 @@ class PdfViewerTab(QWidget):
         else:
             QMessageBox.warning(self, self._t("error_title"), message)
 
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self._canvas.finish_inline_text_edit()
+            if self._canvas.cancel_active_interactions():
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self.close_all_documents()
+        self._canvas.shutdown_renderer()
         super().closeEvent(event)

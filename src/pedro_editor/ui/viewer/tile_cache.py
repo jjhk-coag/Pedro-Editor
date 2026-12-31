@@ -121,6 +121,28 @@ class PdfTileCache:
             return cached[0]
         return None
 
+    def put_tile(
+        self,
+        doc_key: str,
+        page_index: int,
+        zoom_milli: int,
+        tile_col: int,
+        tile_row: int,
+        img: QImage,
+    ) -> None:
+        """Store an externally rasterized tile (e.g. from an async worker) in the LRU cache."""
+        if tile_col < 0 or tile_row < 0 or zoom_milli <= 0 or img.isNull():
+            return
+        key: TileKey = (doc_key, page_index, zoom_milli, tile_col, tile_row)
+        existing = self._tiles.pop(key, None)
+        if existing is not None:
+            self._current_bytes -= existing[1]
+        nbytes = img.sizeInBytes()
+        self._tiles[key] = (img, nbytes)
+        self._tiles.move_to_end(key)
+        self._current_bytes += nbytes
+        self._evict_tiles_for_limit()
+
     def get_overview_image(
         self,
         page: pymupdf.Page,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
@@ -16,15 +16,16 @@ _SVG_HEADER = (
 _SVG_FOOTER = "</svg>"
 
 # Category palettes: (accent_light, tint_light, accent_dark, tint_dark)
+# Muted Office / PDF-XChange / CAD tones (non-neon).
 _PALETTES: dict[str, tuple[str, str, str, str]] = {
-    "file": ("#C27803", "#FEF3C7", "#F59E0B", "#451A03"),
-    "view": ("#2563EB", "#DBEAFE", "#60A5FA", "#1E3A5F"),
-    "comment": ("#D97706", "#FEF3C7", "#FBBF24", "#451A03"),
-    "measure": ("#059669", "#D1FAE5", "#34D399", "#064E3B"),
-    "brush": ("#7C3AED", "#EDE9FE", "#A78BFA", "#2E1065"),
-    "danger": ("#DC2626", "#FEE2E2", "#F87171", "#450A0A"),
-    "native": ("#0891B2", "#CFFAFE", "#22D3EE", "#164E63"),
-    "neutral": ("#475569", "#E2E8F0", "#94A3B8", "#334155"),
+    "file": ("#9A5B13", "#F6EBD8", "#D49B4B", "#3A2C18"),
+    "view": ("#1E528E", "#E1ECF7", "#6CA0DC", "#1C2E45"),
+    "comment": ("#A6631B", "#F7EBD9", "#D9A05B", "#3B2B17"),
+    "measure": ("#1B6B4F", "#DFEFE8", "#5BA88A", "#173329"),
+    "brush": ("#5B438C", "#EAE5F5", "#9B86C4", "#29213B"),
+    "danger": ("#A82C2C", "#F6E2E2", "#D46A6A", "#3D1D1D"),
+    "native": ("#1D6B7A", "#DFEFF2", "#5EA8B8", "#173138"),
+    "neutral": ("#3B4758", "#E6EBF0", "#9AA6B5", "#2B3442"),
 }
 
 _ICON_CATEGORY: dict[str, str] = {
@@ -98,6 +99,8 @@ _ICON_CATEGORY: dict[str, str] = {
     "pen": "view",
     "fineliner": "neutral",
     "brush": "danger",
+    "crayon": "brush",
+    "watercolor": "view",
     "marker": "comment",
     "spray": "brush",
     "eraser": "danger",
@@ -127,6 +130,8 @@ _ICON_CATEGORY: dict[str, str] = {
     "prev_page": "neutral",
     "next_page": "neutral",
     "last_page": "neutral",
+    "dock_float": "neutral",
+    "dock_close": "neutral",
 }
 
 _ICON_PATHS: dict[str, str] = {
@@ -449,6 +454,15 @@ _ICON_PATHS: dict[str, str] = {
         '<path d="M10 14c-2 0-3 1.5-3 3 0 1.5-1.5 2-3 2 1.5 1.5 4 2 6 1s3-3 2-5l-2-1z" '
         'fill="{accent}" stroke="{accent}"/>'
     ),
+    "crayon": (
+        '<path d="M16 3l5 5-11 11-5-1-1-5L16 3z" fill="{tint}" stroke="{accent}"/>'
+        '<path d="M13 6l5 5M9 10l5 5" stroke="{ink}"/>'
+    ),
+    "watercolor": (
+        '<path d="M12 3s6 6.8 6 11a6 6 0 1 1-12 0c0-4.2 6-11 6-11z" '
+        'fill="{tint}" stroke="{accent}"/>'
+        '<path d="M9.5 14.5a2.5 2.5 0 0 0 2.5 2.5" stroke="{accent}"/>'
+    ),
     "marker": (
         '<path d="M4 20h4l11-11-4-4L4 16v4z" fill="{tint}" stroke="{accent}"/>'
         '<path d="M13 7l4 4"/><path d="M4 20l-1 1h10" stroke="{accent}"/>'
@@ -549,46 +563,49 @@ _ICON_PATHS: dict[str, str] = {
     "prev_page": '<path d="M15 6l-6 6 6 6" stroke="{accent}"/>',
     "next_page": '<path d="M9 6l6 6-6 6" stroke="{accent}"/>',
     "last_page": '<path d="M18 6v12"/><path d="M6 6l6 6-6 6" stroke="{accent}"/>',
+    "dock_float": (
+        '<rect x="7.5" y="3.5" width="13" height="12" rx="1.8" fill="{tint}" '
+        'stroke="{ink}" stroke-width="2.0"/>'
+        '<rect x="3.5" y="8.5" width="13" height="12" rx="1.8" fill="{tint}" '
+        'stroke="{ink}" stroke-width="2.0"/>'
+    ),
+    "dock_close": (
+        '<path d="M6 6l12 12M18 6l-12 12" stroke="{ink}" stroke-width="2.4"/>'
+    ),
 }
 
 
 @lru_cache(maxsize=256)
 def _render_icon_pixmap(
-    name: str, ink: str, accent: str, tint: str, halo: str, size: int
+    name: str, ink: str, accent: str, tint: str, size: int
 ) -> QPixmap:
     body = _ICON_PATHS.get(name, _ICON_PATHS["viewer"])
-    # Subtle contrasting outer halo pass makes thin vector strokes pop on light & dark toolbars.
-    halo_svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-        f'fill="none" stroke="{halo}" stroke-width="3.2" '
-        'stroke-linecap="round" stroke-linejoin="round">'
-        f"{body}</svg>"
-    )
-    halo_svg = (
-        halo_svg.replace("{ink}", halo).replace("{accent}", halo).replace("{tint}", "none")
-    )
     fg_svg = (
         f"{_SVG_HEADER}{body}{_SVG_FOOTER}"
-        .replace('stroke-width="1.75"', 'stroke-width="1.9"')
+        .replace('stroke-width="1.75"', 'stroke-width="1.65"')
         .replace("{ink}", ink)
         .replace("{accent}", accent)
         .replace("{tint}", tint)
     )
-    pixmap = QPixmap(size, size)
+    dpr = 2
+    pixmap = QPixmap(size * dpr, size * dpr)
+    pixmap.setDevicePixelRatio(float(dpr))
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
-    QSvgRenderer(QByteArray(halo_svg.encode("utf-8"))).render(painter)
-    QSvgRenderer(QByteArray(fg_svg.encode("utf-8"))).render(painter)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    QSvgRenderer(QByteArray(fg_svg.encode("utf-8"))).render(
+        painter, QRectF(0.0, 0.0, float(size), float(size))
+    )
     painter.end()
     return pixmap
 
 
 def get_icon(name: str, *, dark: bool = False, size: int = 18) -> QIcon:
-    """Return a cached 3-color vector SVG ``QIcon`` with a high-contrast outer outline."""
-    ink = "#F8FAFC" if dark else "#0F172A"
-    halo = "#0B1120" if dark else "#FFFFFF"
+    """Return a cached crisp 2x HiDPI 3-color vector SVG ``QIcon``."""
+    ink = "#E2E8F0" if dark else "#1E293B"
     cat = _ICON_CATEGORY.get(name, "neutral")
     acc_l, tint_l, acc_d, tint_d = _PALETTES[cat]
     accent = acc_d if dark else acc_l
     tint = tint_d if dark else tint_l
-    return QIcon(_render_icon_pixmap(name, ink, accent, tint, halo, max(12, size)))
+    return QIcon(_render_icon_pixmap(name, ink, accent, tint, max(12, size)))

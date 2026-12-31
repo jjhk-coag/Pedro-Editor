@@ -165,6 +165,9 @@ def test_compress_slider_live_estimate_and_experimental_native_toggle(
         tab.open_document(img_pdf)
         tab.set_experimental_native_enabled(True)
         tab._native_objects_btn.setChecked(True)
+        # Area-detection mode does NOT dump overlays across the whole page before drag
+        assert len(tab._canvas._native_items) == 0
+        tab.detect_native_in_area((0.0, 0.0, 595.0, 842.0))
         assert len(tab._canvas._native_items) >= 1
         tab.set_experimental_native_enabled(False)
         assert len(tab._canvas._native_items) == 0
