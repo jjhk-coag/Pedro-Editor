@@ -581,6 +581,35 @@ QDockWidget::title {{
     font-weight: 600;
 }}
 
+QWidget#dockTitleBar {{
+    background-color: {p["dock_title"]};
+    border-bottom: 1px solid {p["border"]};
+}}
+
+QLabel#dockTitleLabel {{
+    color: {p["text"]};
+    font-weight: 600;
+    font-size: 9.5pt;
+    background-color: transparent;
+}}
+
+QToolButton[dockTitleBtn="true"] {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 0px;
+}}
+
+QToolButton[dockTitleBtn="true"]:hover {{
+    background-color: {p["selection_bg"]};
+    border-color: {p["border_strong"]};
+}}
+
+QToolButton[dockCloseBtn="true"]:hover {{
+    background-color: #C42B1C;
+    border-color: #C42B1C;
+}}
+
 QMenu {{
     background-color: {p["surface"]};
     color: {p["text"]};

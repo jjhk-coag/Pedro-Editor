@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,6 +52,22 @@ class ViewportRenderRequest:
     clip_scene_rect: QRectF
 
 
+@dataclass(frozen=True)
+class FullPageRenderRequest:
+    """Immutable request describing one full-page Hi-Res (L1 mipmap) render."""
+
+    generation: int
+    doc_key: str
+    pdf_bytes: bytes | None
+    doc_path: Path | None
+    source_page_index: int
+    rotation_delta: int
+    page_width_pt: float
+    page_height_pt: float
+    max_dim: int = 6144
+    max_pixels: int = 28_000_000
+
+
 def _qtpdf_rotation(rotation_delta: int) -> object:
     r = rotation_delta % 360
     if r == 90:
@@ -66,6 +83,7 @@ class _PdfViewportWorker(QObject):
     """Worker running in a dedicated QThread using latest-wins coalescing."""
 
     rendered = Signal(int, str, int, float, object, object)
+    full_page_rendered = Signal(int, str, int, float, object)
 
     def __init__(
         self,
@@ -101,26 +119,51 @@ class _PdfViewportWorker(QObject):
 
     def process_pending(self) -> None:
         while True:
+            req: ViewportRenderRequest | None = None
+            full_req: FullPageRenderRequest | None = None
             with self._lock:
-                req: ViewportRenderRequest | None = self._state.get("pending")  # type: ignore[assignment]
-                self._state["pending"] = None
-                if req is None:
-                    self._state["busy"] = False
-                    return
-            try:
-                result = self._render_one(req)
-            except Exception:
-                result = None
-            if result is not None:
-                actual_rect, img = result
-                self.rendered.emit(
-                    req.generation,
-                    req.doc_key,
-                    req.source_page_index,
-                    req.zoom,
-                    actual_rect,
-                    img,
-                )
+                # Viewport HD requests always preempt background full-page pre-baking
+                pending_vp: ViewportRenderRequest | None = self._state.get("pending")  # type: ignore[assignment]
+                if pending_vp is not None:
+                    req = pending_vp
+                    self._state["pending"] = None
+                else:
+                    pending_full: FullPageRenderRequest | None = self._state.get("pending_full")  # type: ignore[assignment]
+                    if pending_full is not None:
+                        full_req = pending_full
+                        self._state["pending_full"] = None
+                    else:
+                        self._state["busy"] = False
+                        return
+            if req is not None:
+                try:
+                    result = self._render_one(req)
+                except Exception:
+                    result = None
+                if result is not None:
+                    actual_rect, img = result
+                    self.rendered.emit(
+                        req.generation,
+                        req.doc_key,
+                        req.source_page_index,
+                        req.zoom,
+                        actual_rect,
+                        img,
+                    )
+            elif full_req is not None:
+                try:
+                    full_result = self._render_full_page(full_req)
+                except Exception:
+                    full_result = None
+                if full_result is not None:
+                    actual_scale, img = full_result
+                    self.full_page_rendered.emit(
+                        full_req.generation,
+                        full_req.doc_key,
+                        full_req.source_page_index,
+                        actual_scale,
+                        img,
+                    )
 
     def _get_or_open_qtpdf(self, doc_key: str, pdf_bytes: bytes) -> object | None:
         if not HAS_QTPDF:
@@ -224,11 +267,71 @@ class _PdfViewportWorker(QObject):
         ).convertToFormat(QImage.Format.Format_RGB32)
         return (actual_rect, img)
 
+    def _render_full_page(self, req: FullPageRenderRequest) -> tuple[float, QImage] | None:
+        w_pt = max(1.0, float(req.page_width_pt))
+        h_pt = max(1.0, float(req.page_height_pt))
+        scale = min(
+            req.max_dim / max(w_pt, h_pt),
+            math.sqrt(max(1, req.max_pixels) / (w_pt * h_pt)),
+        )
+        scale = max(0.25, min(8.0, scale))
+        pw = max(1, round(w_pt * scale))
+        ph = max(1, round(h_pt * scale))
+        actual_scale = pw / w_pt
+
+        # Primary engine: native C++ Google PDFium
+        if HAS_QTPDF and req.pdf_bytes is not None:
+            qdoc = self._get_or_open_qtpdf(req.doc_key, req.pdf_bytes)
+            if qdoc is not None:
+                opts = QPdfDocumentRenderOptions()
+                opts.setRotation(_qtpdf_rotation(req.rotation_delta))  # type: ignore[arg-type]
+                opts.setRenderFlags(
+                    QPdfDocumentRenderOptions.RenderFlag.Annotations
+                    | QPdfDocumentRenderOptions.RenderFlag.OptimizedForLcd
+                )
+                img = qdoc.render(req.source_page_index, QSize(pw, ph), opts)  # type: ignore[attr-defined]
+                if isinstance(img, QImage) and not img.isNull():
+                    if img.format() != QImage.Format.Format_RGB32:
+                        img = img.convertToFormat(QImage.Format.Format_RGB32)
+                    return (actual_scale, img)
+
+        # Fallback: PyMuPDF DisplayList
+        mu_entry = self._mupdf_docs.get(req.doc_key)
+        if mu_entry is None:
+            if req.pdf_bytes is not None:
+                mu_doc = pymupdf.open(stream=req.pdf_bytes, filetype="pdf")
+            elif req.doc_path is not None:
+                mu_doc = pymupdf.open(req.doc_path)
+            else:
+                return None
+            mu_entry = (mu_doc, {})
+            self._mupdf_docs[req.doc_key] = mu_entry
+        mu_doc, dls = mu_entry
+        if not (0 <= req.source_page_index < mu_doc.page_count):
+            return None
+        page = mu_doc[req.source_page_index]
+        rot = (int(page.rotation) + req.rotation_delta) % 360
+        dl_key = req.source_page_index * 4 + (rot // 90)
+        dl = dls.get(dl_key)
+        if dl is None:
+            page.set_rotation(rot)
+            dl = page.get_displaylist()
+            dls[dl_key] = dl
+        pix = dl.get_pixmap(  # type: ignore[attr-defined]
+            matrix=pymupdf.Matrix(actual_scale, actual_scale),
+            alpha=False,
+        )
+        img = QImage(
+            pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888
+        ).convertToFormat(QImage.Format.Format_RGB32)
+        return (actual_scale, img)
+
 
 class AsyncPdfViewportRenderer(QObject):
     """Thread-safe latest-wins async PDF viewport renderer for silky 60fps zoom."""
 
     viewport_ready = Signal(int, str, int, float, object, object)
+    full_page_ready = Signal(int, str, int, float, object)
     _trigger_worker = Signal()
     _invalidate_signal = Signal(str)
     _close_all_signal = Signal()
@@ -236,7 +339,7 @@ class AsyncPdfViewportRenderer(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._lock = threading.Lock()
-        self._state: dict[str, object] = {"pending": None, "busy": False}
+        self._state: dict[str, object] = {"pending": None, "pending_full": None, "busy": False}
         self._thread = QThread(self)
         self._worker = _PdfViewportWorker(self._lock, self._state)
         self._worker.moveToThread(self._thread)
@@ -246,6 +349,9 @@ class AsyncPdfViewportRenderer(QObject):
         self._invalidate_signal.connect(self._worker.invalidate, Qt.ConnectionType.QueuedConnection)
         self._close_all_signal.connect(self._worker.close_all, Qt.ConnectionType.QueuedConnection)
         self._worker.rendered.connect(self.viewport_ready.emit, Qt.ConnectionType.QueuedConnection)
+        self._worker.full_page_rendered.connect(
+            self.full_page_ready.emit, Qt.ConnectionType.QueuedConnection
+        )
         self._thread.start()
         self._shut_down = False
 
@@ -255,6 +361,17 @@ class AsyncPdfViewportRenderer(QObject):
             return
         with self._lock:
             self._state["pending"] = req
+            if self._state["busy"]:
+                return
+            self._state["busy"] = True
+        self._trigger_worker.emit()
+
+    def submit_full_page(self, req: FullPageRenderRequest) -> None:
+        """Submit a background full-page Hi-Res (L1 mipmap) render request."""
+        if self._shut_down:
+            return
+        with self._lock:
+            self._state["pending_full"] = req
             if self._state["busy"]:
                 return
             self._state["busy"] = True
@@ -272,6 +389,7 @@ class AsyncPdfViewportRenderer(QObject):
         self._shut_down = True
         with self._lock:
             self._state["pending"] = None
+            self._state["pending_full"] = None
         if self._thread.isRunning():
             self._close_all_signal.emit()
             self._thread.quit()
