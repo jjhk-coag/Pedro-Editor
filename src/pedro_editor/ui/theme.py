@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, Qt
-from PySide6.QtGui import QGuiApplication, QPainter, QPixmap, QWheelEvent
+from PySide6.QtGui import QGuiApplication, QIcon, QPainter, QPixmap, QWheelEvent
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -115,7 +115,8 @@ def _ensure_chevron_icons(effective: EffectiveTheme) -> dict[str, str]:
     """Render crisp cached 12x12 SVG icons for chevrons, close ×, and checkbox ✓."""
     _THEME_ICON_DIR.mkdir(parents=True, exist_ok=True)
     color = "#E6EAF2" if effective == "dark" else "#1E293B"
-    close_color = "#E6EAF2" if effective == "dark" else "#334155"
+    close_color = "#E6EAF2" if effective == "dark" else "#1E293B"
+    float_fill = "#1E222B" if effective == "dark" else "#FFFFFF"
     specs = {
         "up": (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
@@ -129,8 +130,15 @@ def _ensure_chevron_icons(effective: EffectiveTheme) -> dict[str, str]:
         ),
         "close": (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
-            f'<path d="M3 3l6 6M9 3l-6 6" fill="none" stroke="{close_color}" '
-            f'stroke-width="1.8" stroke-linecap="round"/></svg>'
+            f'<path d="M2.8 2.8l6.4 6.4M9.2 2.8l-6.4 6.4" fill="none" stroke="{close_color}" '
+            f'stroke-width="1.9" stroke-linecap="round"/></svg>'
+        ),
+        "float": (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
+            f'<rect x="3.5" y="1.8" width="6.7" height="6.2" rx="1" fill="none" '
+            f'stroke="{close_color}" stroke-width="1.3"/>'
+            f'<rect x="1.8" y="4" width="6.7" height="6.2" rx="1" fill="{float_fill}" '
+            f'stroke="{close_color}" stroke-width="1.3"/></svg>'
         ),
         "check": (
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
@@ -154,7 +162,33 @@ def _ensure_chevron_icons(effective: EffectiveTheme) -> dict[str, str]:
 
 
 class FastTooltipProxyStyle(QProxyStyle):
-    """QProxyStyle showing tooltips after 0.25 s (or custom ``tooltipDelayMs`` per widget)."""
+    """QProxyStyle for fast tooltips and crisp dock close/float titlebar icons."""
+
+    def standardIcon(  # noqa: N802
+        self,
+        standard_icon: QStyle.StandardPixmap,
+        option: QStyleOption | None = None,
+        widget: QWidget | None = None,
+    ) -> QIcon:
+        if standard_icon in (
+            QStyle.StandardPixmap.SP_TitleBarCloseButton,
+            QStyle.StandardPixmap.SP_TitleBarNormalButton,
+        ):
+            app = QApplication.instance()
+            dark = False
+            if app is not None:
+                ss = getattr(app, "styleSheet", lambda: "")()
+                dark = "#1E222B" in ss or "#262A33" in ss
+            key = (
+                "close"
+                if standard_icon is QStyle.StandardPixmap.SP_TitleBarCloseButton
+                else "float"
+            )
+            urls = _ensure_chevron_icons("dark" if dark else "light")
+            path = Path(urls[key])
+            if path.is_file():
+                return QIcon(str(path))
+        return super().standardIcon(standard_icon, option, widget)
 
     def styleHint(  # noqa: N802
         self,
@@ -508,14 +542,40 @@ QListWidget::item:selected, QTableWidget::item:selected {{
 }}
 
 QDockWidget {{
-    titlebar-close-icon: none;
-    titlebar-normal-icon: none;
+    titlebar-close-icon: url("{chev["close"]}");
+    titlebar-normal-icon: url("{chev["float"]}");
+}}
+
+QDockWidget::close-button, QDockWidget::float-button {{
+    subcontrol-origin: margin;
+    subcontrol-position: center right;
+    border: 1px solid {p["border"]};
+    border-radius: 4px;
+    background-color: {p["surface_alt"]};
+    width: 18px;
+    height: 18px;
+    padding: 0px;
+    icon-size: 12px;
+}}
+
+QDockWidget::close-button {{
+    right: 4px;
+}}
+
+QDockWidget::float-button {{
+    right: 25px;
+}}
+
+QDockWidget::close-button:hover, QDockWidget::float-button:hover {{
+    background-color: {p["selection_bg"]};
+    border-color: {p["border_strong"]};
 }}
 
 QDockWidget::title {{
     background-color: {p["dock_title"]};
     color: {p["text"]};
-    padding: 5px 8px;
+    padding: 6px 50px 6px 8px;
+    min-height: 22px;
     border: 1px solid {p["border"]};
     border-radius: 4px;
     font-weight: 600;
