@@ -130,6 +130,8 @@ _ICON_CATEGORY: dict[str, str] = {
     "prev_page": "neutral",
     "next_page": "neutral",
     "last_page": "neutral",
+    "dock_float": "neutral",
+    "dock_close": "neutral",
 }
 
 _ICON_PATHS: dict[str, str] = {
@@ -561,6 +563,15 @@ _ICON_PATHS: dict[str, str] = {
     "prev_page": '<path d="M15 6l-6 6 6 6" stroke="{accent}"/>',
     "next_page": '<path d="M9 6l6 6-6 6" stroke="{accent}"/>',
     "last_page": '<path d="M18 6v12"/><path d="M6 6l6 6-6 6" stroke="{accent}"/>',
+    "dock_float": (
+        '<rect x="7.5" y="3.5" width="13" height="12" rx="1.8" fill="{tint}" '
+        'stroke="{ink}" stroke-width="2.0"/>'
+        '<rect x="3.5" y="8.5" width="13" height="12" rx="1.8" fill="{tint}" '
+        'stroke="{ink}" stroke-width="2.0"/>'
+    ),
+    "dock_close": (
+        '<path d="M6 6l12 12M18 6l-12 12" stroke="{ink}" stroke-width="2.4"/>'
+    ),
 }
 
 

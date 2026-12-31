@@ -164,6 +164,64 @@ class _RichAnnotTextEdit(QTextEdit):
         self.setPlainText(value)
 
 
+class _DockTitleBar(QWidget):
+    """Custom crisp dock title bar with large 24x24 Float/Dock and Close buttons."""
+
+    def __init__(
+        self, dock: QDockWidget, *, dark: bool = False, lang: str = DEFAULT_LANGUAGE
+    ) -> None:
+        super().__init__(dock)
+        self._dock = dock
+        self.setObjectName("dockTitleBar")
+        self.setFixedHeight(32)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 3, 6, 3)
+        layout.setSpacing(4)
+
+        self._title_lbl = QLabel(dock.windowTitle(), self)
+        self._title_lbl.setObjectName("dockTitleLabel")
+        self._title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self._title_lbl, stretch=1)
+
+        self._float_btn = QToolButton(self)
+        self._float_btn.setProperty("dockTitleBtn", True)
+        self._float_btn.setFixedSize(24, 24)
+        self._float_btn.setIconSize(QSize(14, 14))
+        self._float_btn.setAutoRaise(True)
+        self._float_btn.clicked.connect(lambda: dock.setFloating(not dock.isFloating()))
+        layout.addWidget(self._float_btn)
+
+        self._close_btn = QToolButton(self)
+        self._close_btn.setProperty("dockTitleBtn", True)
+        self._close_btn.setProperty("dockCloseBtn", True)
+        self._close_btn.setFixedSize(24, 24)
+        self._close_btn.setIconSize(QSize(14, 14))
+        self._close_btn.setAutoRaise(True)
+        self._close_btn.clicked.connect(dock.close)
+        layout.addWidget(self._close_btn)
+
+        dock.windowTitleChanged.connect(self._title_lbl.setText)
+        self.set_theme(dark)
+        self.retranslate_ui(lang)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dock.setFloating(not self._dock.isFloating())
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def set_theme(self, dark: bool) -> None:
+        self._float_btn.setIcon(get_icon("dock_float", dark=dark, size=14))
+        self._close_btn.setIcon(get_icon("dock_close", dark=dark, size=14))
+
+    def retranslate_ui(self, lang: str) -> None:
+        self._float_btn.setToolTip(tr("viewer_float_panel", lang))
+        self._close_btn.setToolTip(tr("viewer_close_panel", lang))
+
+
 class _SmartDockWidget(QDockWidget):
     """QDockWidget that centers its title-bar drag anchor on the cursor when dragging."""
 
@@ -1023,6 +1081,12 @@ class PdfViewerTab(QWidget):
         self._workspace.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._objects_dock)
         self._objects_dock.setVisible(False)
         self._objects_panel.setVisible(False)
+
+        self._dock_titlebars: list[_DockTitleBar] = []
+        for dock in (self._thumbs_dock, self._props_dock, self._objects_dock):
+            tb = _DockTitleBar(dock, dark=self._dark_theme, lang=self._lang)
+            dock.setTitleBarWidget(tb)
+            self._dock_titlebars.append(tb)
 
         root.addWidget(self._workspace, stretch=1)
 
@@ -2155,6 +2219,9 @@ class PdfViewerTab(QWidget):
         self._clear_overlays_btn.setText(self._t("viewer_clear_overlays"))
 
         self._update_edit_mode_ui()
+        if hasattr(self, "_dock_titlebars"):
+            for tb in self._dock_titlebars:
+                tb.retranslate_ui(self._lang)
         self._refresh_doc_info()
         self._refresh_overlays_list()
 
@@ -2264,6 +2331,9 @@ class PdfViewerTab(QWidget):
                 sz = 24 if qbtn.property("ribbonLarge") else 15
                 qbtn.setIcon(get_icon(mode_icons[mode], dark=dark, size=sz))
         self._sync_brush_controls()
+        if hasattr(self, "_dock_titlebars"):
+            for tb in self._dock_titlebars:
+                tb.set_theme(dark)
 
     def _rebuild_recent_menu(self) -> None:
         self._recent_menu.clear()

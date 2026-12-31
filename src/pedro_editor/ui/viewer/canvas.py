@@ -96,6 +96,7 @@ from pedro_editor.ui.viewer.brush_engine import (
 )
 from pedro_editor.ui.viewer.pdf_renderer import (
     AsyncPdfViewportRenderer,
+    FullPageRenderRequest,
     ViewportRenderRequest,
 )
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
@@ -132,6 +133,7 @@ TILE_ZOOM_TIERS: tuple[float, ...] = (
     64.0,
 )
 _MAX_TILE_PIXMAPS = 128
+_MAX_HD_CACHE_ENTRIES = 6
 _MAX_PDF_BYTES_CACHE_SIZE = 64 * 1024 * 1024
 _PDF_BYTES_CACHE_LOCK = threading.Lock()
 _PDF_BYTES_CACHE: OrderedDict[str, bytes] = OrderedDict()
@@ -434,13 +436,26 @@ class TiledPageItem(QGraphicsItem):
         if not overview_img.isNull() and overview_img.format() != QImage.Format.Format_RGB32:
             overview_img = overview_img.convertToFormat(QImage.Format.Format_RGB32)
         self._base_pixmap: QPixmap = QPixmap.fromImage(overview_img)
+        self._base_scale: float = (
+            self._base_pixmap.width() / max(1.0, float(self._page_rect.width))
+            if not self._base_pixmap.isNull()
+            else 0.0
+        )
+        # Tier L1: async full-page Hi-Res mipmap (up to 6144 px, <= 28M px) -> 0 ms reload!
+        self._hires_pixmap: QPixmap | None = None
+        self._hires_scale: float = 0.0
+        self._hires_generation: int = 0
+        self._deferred_hires: tuple[int, float, QImage] | None = None
         self._tile_pixmaps: OrderedDict[tuple[int, int, int], QPixmap] = OrderedDict()
-        # Two-layer HD viewport buffers prevent flash-of-blur during zoom & pan
+        # Tier L2: HD viewport buffer + 6-entry LRU cache for deep zoom (> L1)
         self._prev_hd_pixmap: QPixmap | None = None
         self._prev_hd_rect: QRectF = QRectF()
         self._hd_pixmap: QPixmap | None = None
         self._hd_rect: QRectF = QRectF()
         self._hd_zoom: float = 0.0
+        self._hd_cache: OrderedDict[tuple[int, int, int], tuple[float, QRectF, QPixmap]] = (
+            OrderedDict()
+        )
         self._applied_generation: int = 0
         self._deferred_hd: tuple[int, float, QRectF, QImage] | None = None
         self._last_hd_swap_time: float = 0.0
@@ -454,6 +469,85 @@ class TiledPageItem(QGraphicsItem):
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
         self.setZValue(0.0)
 
+    def hires_covers_zoom(self, zoom: float, dpr: float = 1.0) -> bool:
+        """Return True when the pre-baked L1 Hi-Res page bitmap covers ``zoom * dpr``."""
+        if self._hires_pixmap is None or self._hires_pixmap.isNull() or self._hires_scale <= 0.0:
+            return False
+        return float(zoom) * max(1.0, float(dpr)) <= self._hires_scale * 1.12
+
+    def request_full_page_hires(self) -> None:
+        """Kick off a one-shot background PDFium full-page Hi-Res render (Tier L1)."""
+        if self._renderer is None:
+            return
+        if self._pdf_bytes is None and self._doc_path is None:
+            return
+        bounds = self.boundingRect()
+        self._hires_generation += 1
+        req = FullPageRenderRequest(
+            generation=self._hires_generation,
+            doc_key=self._doc_key,
+            pdf_bytes=self._pdf_bytes,
+            doc_path=self._doc_path,
+            source_page_index=self._source_page_index,
+            rotation_delta=self._page_rotation_delta,
+            page_width_pt=float(bounds.width()),
+            page_height_pt=float(bounds.height()),
+        )
+        self._renderer.submit_full_page(req)
+
+    def _promote_hires(self, scale: float, img: QImage) -> None:
+        self._hires_pixmap = QPixmap.fromImage(img)
+        self._hires_scale = float(scale)
+        self.update()
+
+    def apply_full_page_hires(
+        self,
+        gen: int,
+        doc_key: str,
+        source_page_index: int,
+        scale: float,
+        img: QImage,
+    ) -> None:
+        """Accept background-rendered L1 full-page Hi-Res bitmap."""
+        if (
+            doc_key != self._doc_key
+            or source_page_index != self._source_page_index
+            or gen < self._hires_generation
+            or img.isNull()
+        ):
+            return
+        if self._interactive_zooming:
+            self._deferred_hires = (gen, float(scale), img)
+            return
+        self._deferred_hires = None
+        self._promote_hires(scale, img)
+
+    def _store_hd_cache(self, zoom: float, rect: QRectF, pm: QPixmap) -> None:
+        key = (
+            round(zoom * 100.0),
+            round(rect.center().x() / 32.0),
+            round(rect.center().y() / 32.0),
+        )
+        self._hd_cache[key] = (float(zoom), QRectF(rect), pm)
+        self._hd_cache.move_to_end(key)
+        while len(self._hd_cache) > _MAX_HD_CACHE_ENTRIES:
+            self._hd_cache.popitem(last=False)
+
+    def _find_cached_hd(
+        self, target_zoom: float, visible_rect: QRectF
+    ) -> tuple[float, QRectF, QPixmap] | None:
+        vis = visible_rect.intersected(self.boundingRect())
+        if vis.isEmpty():
+            return None
+        for key in reversed(self._hd_cache):
+            c_zoom, c_rect, c_pm = self._hd_cache[key]
+            if c_pm.isNull():
+                continue
+            if 0.92 * target_zoom <= c_zoom <= 1.35 * target_zoom and c_rect.contains(vis):
+                self._hd_cache.move_to_end(key)
+                return (c_zoom, c_rect, c_pm)
+        return None
+
     def _promote_hd(self, gen: int, zoom: float, rect: QRectF, img: QImage) -> None:
         new_rect = QRectF(rect)
         if self._hd_pixmap is not None and not self._hd_pixmap.isNull():
@@ -463,23 +557,32 @@ class TiledPageItem(QGraphicsItem):
             else:
                 self._prev_hd_pixmap = self._hd_pixmap
                 self._prev_hd_rect = self._hd_rect
-        self._hd_pixmap = QPixmap.fromImage(img)
+        pm = QPixmap.fromImage(img)
+        self._hd_pixmap = pm
         self._hd_rect = new_rect
         self._hd_zoom = float(zoom)
+        self._store_hd_cache(zoom, new_rect, pm)
         self._applied_generation = max(self._applied_generation, gen)
         self._last_crisp_tier = select_tile_zoom_tier(zoom)
         self._last_hd_swap_time = time.perf_counter()
         self.update()
 
     def flush_deferred_hd(self) -> bool:
-        """Promote any background-rendered HD image deferred during active smooth zoom."""
+        """Promote any background-rendered L1/L2 image deferred during active smooth zoom."""
+        promoted = False
+        pending_hires = self._deferred_hires
+        if pending_hires is not None:
+            self._deferred_hires = None
+            _hgen, hscale, himg = pending_hires
+            self._promote_hires(hscale, himg)
+            promoted = True
         pending = self._deferred_hd
-        if pending is None:
-            return False
-        self._deferred_hd = None
-        gen, zoom, rect, img = pending
-        self._promote_hd(gen, zoom, rect, img)
-        return True
+        if pending is not None:
+            self._deferred_hd = None
+            gen, zoom, rect, img = pending
+            self._promote_hd(gen, zoom, rect, img)
+            promoted = True
+        return promoted
 
     def apply_hd_viewport(
         self,
@@ -515,14 +618,27 @@ class TiledPageItem(QGraphicsItem):
         *,
         dpr: float = 1.0,
     ) -> None:
-        """Request a clipped 1-shot HD viewport render (with 35% overscan) from PDFium."""
+        """Request a clipped 1-shot HD viewport render (with 45% overscan) from PDFium."""
         if self._renderer is None:
             return
         if self._pdf_bytes is None and self._doc_path is None:
             return
+        # Skip L2 viewport render completely when L1 full-page Hi-Res covers this zoom (0 ms!)
+        if self.hires_covers_zoom(target_zoom, dpr):
+            return
+        # Serve revisited deep-zoom levels from the 6-entry LRU cache (0 ms!)
+        cached = self._find_cached_hd(target_zoom, visible_rect)
+        if cached is not None:
+            c_zoom, c_rect, c_pm = cached
+            self._hd_pixmap = c_pm
+            self._hd_rect = QRectF(c_rect)
+            self._hd_zoom = float(c_zoom)
+            if not self._interactive_zooming:
+                self.update()
+            return
         bounds = self.boundingRect()
-        ow = visible_rect.width() * 0.35
-        oh = visible_rect.height() * 0.35
+        ow = visible_rect.width() * 0.45
+        oh = visible_rect.height() * 0.45
         overscan = visible_rect.adjusted(-ow, -oh, ow, oh).intersected(bounds)
         if overscan.isEmpty():
             return
@@ -741,21 +857,31 @@ class TiledPageItem(QGraphicsItem):
         raw_zoom = math.hypot(transform.m11(), transform.m12())
         if raw_zoom <= 1e-6:
             raw_zoom = 1.0
+        dev = painter.device()
+        try:
+            dpr = max(1.0, float(dev.devicePixelRatioF())) if dev is not None else 1.0
+        except Exception:
+            dpr = 1.0
+        eff_zoom = raw_zoom * dpr
 
+        hires_valid = self._hires_pixmap is not None and not self._hires_pixmap.isNull()
         hd_valid = self._hd_pixmap is not None and not self._hd_pixmap.isNull()
         hd_covers = hd_valid and self._hd_rect.contains(exposed)
-        if self._interactive_zooming:
-            # Zero-overdraw single-layer blit during zoom bursts (no seams, no triple draw!)
-            if hd_covers:
-                self._draw_cropped_pixmap(painter, self._hd_rect, self._hd_pixmap, exposed)  # type: ignore[arg-type]
-            elif not self._base_pixmap.isNull():
-                self._draw_cropped_pixmap(painter, bounds, self._base_pixmap, exposed)
-        elif hd_covers:
+        need_l2 = (not hires_valid) or (eff_zoom > self._hires_scale * 1.05)
+        use_l1 = hires_valid and (eff_zoom > self._base_scale * 1.05 or self._base_pixmap.isNull())
+
+        if hd_covers and need_l2:
+            # Zero-overdraw single-layer L2 viewport HD blit
             self._draw_cropped_pixmap(painter, self._hd_rect, self._hd_pixmap, exposed)  # type: ignore[arg-type]
+        elif use_l1:
+            # Zero-overdraw single-layer L1 full-page Hi-Res blit
+            self._draw_cropped_pixmap(painter, bounds, self._hires_pixmap, exposed)  # type: ignore[arg-type]
+            if not self._interactive_zooming and hd_valid and need_l2:
+                self._draw_cropped_pixmap(painter, self._hd_rect, self._hd_pixmap, exposed)  # type: ignore[arg-type]
         else:
             if not self._base_pixmap.isNull():
                 self._draw_cropped_pixmap(painter, bounds, self._base_pixmap, exposed)
-            if hd_valid:
+            if not self._interactive_zooming and hd_valid:
                 self._draw_cropped_pixmap(painter, self._hd_rect, self._hd_pixmap, exposed)  # type: ignore[arg-type]
 
         # Never dispatch partial-exposedRect HD renders from inside paint()!
@@ -851,6 +977,7 @@ class PdfCanvasView(QGraphicsView):
         self._syncing_selection = False
         self._pdf_renderer = AsyncPdfViewportRenderer(self)
         self._pdf_renderer.viewport_ready.connect(self._on_hd_viewport_ready)
+        self._pdf_renderer.full_page_ready.connect(self._on_full_page_hires_ready)
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self.shutdown_renderer)
@@ -872,12 +999,12 @@ class PdfCanvasView(QGraphicsView):
         self._hd_refine_timer.timeout.connect(self._finish_interactive_zoom)
         self._hd_request_timer = QTimer(self)
         self._hd_request_timer.setSingleShot(True)
-        self._hd_request_timer.setInterval(40)
+        self._hd_request_timer.setInterval(15)
         self._hd_request_timer.timeout.connect(self._dispatch_coalesced_hd)
         self._pending_hd_target: tuple[float, QRectF] | None = None
         self._pan_hd_timer = QTimer(self)
         self._pan_hd_timer.setSingleShot(True)
-        self._pan_hd_timer.setInterval(30)
+        self._pan_hd_timer.setInterval(20)
         self._pan_hd_timer.timeout.connect(self._request_hd_for_current_view)
         self.horizontalScrollBar().valueChanged.connect(self._on_viewport_scrolled)
         self.verticalScrollBar().valueChanged.connect(self._on_viewport_scrolled)
@@ -1211,6 +1338,18 @@ class PdfCanvasView(QGraphicsView):
             return
         self._page_item.apply_hd_viewport(gen, doc_key, source_page_index, zoom, rect, img)
 
+    def _on_full_page_hires_ready(
+        self,
+        gen: int,
+        doc_key: str,
+        source_page_index: int,
+        scale: float,
+        img: object,
+    ) -> None:
+        if self._page_item is None or not isinstance(img, QImage):
+            return
+        self._page_item.apply_full_page_hires(gen, doc_key, source_page_index, scale, img)
+
     def set_page(
         self,
         page: pymupdf.Page,
@@ -1249,6 +1388,7 @@ class PdfCanvasView(QGraphicsView):
         margin = max(180.0, 0.35 * max(rect.width(), rect.height()))
         self._scene.setSceneRect(rect.adjusted(-margin, -margin, margin, margin))
         self._init_paint_layer(rect.width(), rect.height())
+        self._page_item.request_full_page_hires()
         self._request_hd_for_current_view()
         self.viewport().update()
 
@@ -1267,6 +1407,8 @@ class PdfCanvasView(QGraphicsView):
         self._paint_page_size = None
         self._paint_pre_stroke_strokes = None
         if self._page_item is not None:
+            self._page_item._hires_pixmap = None
+            self._page_item._hd_cache.clear()
             self._pdf_renderer.invalidate_doc(self._page_item._doc_key)
             self._scene.removeItem(self._page_item)
             self._page_item = None
@@ -1765,22 +1907,24 @@ class PdfCanvasView(QGraphicsView):
             self._page_item.set_interactive_zooming(False)
             self._page_item.flush_deferred_hd()
             if self._page_item._renderer is not None:
-                vis_rect = self.mapToScene(self.viewport().rect()).boundingRect()
-                hd_ok = (
-                    self._page_item._hd_pixmap is not None
-                    and not self._page_item._hd_pixmap.isNull()
-                    and self._page_item._hd_rect.contains(
-                        vis_rect.intersected(self._page_item.boundingRect())
+                dpr = self._viewport_dpr()
+                if not self._page_item.hires_covers_zoom(self._zoom_factor, dpr):
+                    vis_rect = self.mapToScene(self.viewport().rect()).boundingRect()
+                    hd_ok = (
+                        self._page_item._hd_pixmap is not None
+                        and not self._page_item._hd_pixmap.isNull()
+                        and self._page_item._hd_rect.contains(
+                            vis_rect.intersected(self._page_item.boundingRect())
+                        )
+                        and self._page_item._hd_zoom > 0.0
+                        and abs(self._zoom_factor - self._page_item._hd_zoom)
+                        / max(self._page_item._hd_zoom, 0.01)
+                        <= 0.03
                     )
-                    and self._page_item._hd_zoom > 0.0
-                    and abs(self._zoom_factor - self._page_item._hd_zoom)
-                    / max(self._page_item._hd_zoom, 0.01)
-                    <= 0.03
-                )
-                if not hd_ok:
-                    self._request_hd_for_current_view(
-                        target_zoom=self._zoom_factor, visible_rect=vis_rect
-                    )
+                    if not hd_ok:
+                        self._request_hd_for_current_view(
+                            target_zoom=self._zoom_factor, visible_rect=vis_rect
+                        )
             self._page_item.update()
         # Sync handle sizes & UI zoom widgets once smooth animation settles.
         for stamp_item in self._stamp_items.values():
@@ -1810,7 +1954,7 @@ class PdfCanvasView(QGraphicsView):
         diff_ratio = abs(target - cur) / max(cur, 0.01)
         anchor_scene = self._smooth_anchor_scene
         anchor_vp = self._smooth_anchor_vp
-        if diff_ratio < 0.002:
+        if diff_ratio < 0.008:
             self._smooth_zoom_timer.stop()
             self._smooth_target_zoom = None
             self._smooth_last_tick = 0.0
@@ -1820,11 +1964,13 @@ class PdfCanvasView(QGraphicsView):
                 interactive=True,
                 anchor_scene=anchor_scene,
             )
+            self._hd_refine_timer.stop()
             self._smooth_anchor_scene = None
-            self._hd_refine_timer.start()
+            # Immediate 0 ms settle flush (no dead wait after zoom animation ends!)
+            self._finish_interactive_zoom()
             return
         # Interpolate in logarithmic zoom space for uniform perceived speed across 5%-6400%
-        alpha = 1.0 - math.exp(-dt / 0.028)
+        alpha = 1.0 - math.exp(-dt / 0.020)
         log_cur = math.log(max(MIN_ZOOM, cur))
         log_tgt = math.log(max(MIN_ZOOM, target))
         next_zoom = math.exp(log_cur + (log_tgt - log_cur) * alpha)
@@ -2530,7 +2676,7 @@ class PdfCanvasView(QGraphicsView):
                     if self._smooth_target_zoom is not None
                     else self._zoom_factor
                 )
-                target = max(MIN_ZOOM, min(MAX_ZOOM, base * (1.0014**delta_y)))
+                target = max(MIN_ZOOM, min(MAX_ZOOM, base * (1.0018**delta_y)))
                 vp_pos = QPointF(event.position())
                 if (
                     self._smooth_anchor_scene is None
