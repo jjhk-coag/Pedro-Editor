@@ -431,6 +431,8 @@ class TiledPageItem(QGraphicsItem):
         self._page_rect = pymupdf.Rect(page.rect)
         self._renderer = viewport_renderer
         overview_img = cache.get_overview_image(page, doc_key, page_index, max_dim=2400)
+        if not overview_img.isNull() and overview_img.format() != QImage.Format.Format_RGB32:
+            overview_img = overview_img.convertToFormat(QImage.Format.Format_RGB32)
         self._base_pixmap: QPixmap = QPixmap.fromImage(overview_img)
         self._tile_pixmaps: OrderedDict[tuple[int, int, int], QPixmap] = OrderedDict()
         # Two-layer HD viewport buffers prevent flash-of-blur during zoom & pan
@@ -440,6 +442,8 @@ class TiledPageItem(QGraphicsItem):
         self._hd_rect: QRectF = QRectF()
         self._hd_zoom: float = 0.0
         self._applied_generation: int = 0
+        self._deferred_hd: tuple[int, float, QRectF, QImage] | None = None
+        self._last_hd_swap_time: float = 0.0
         self._interactive_zooming = False
         self._last_crisp_tier: float | None = 1.0
         self._prefetch_tier: float | None = None
@@ -449,6 +453,33 @@ class TiledPageItem(QGraphicsItem):
         self._tile_signals.ready.connect(self._on_async_tile_ready)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
         self.setZValue(0.0)
+
+    def _promote_hd(self, gen: int, zoom: float, rect: QRectF, img: QImage) -> None:
+        new_rect = QRectF(rect)
+        if self._hd_pixmap is not None and not self._hd_pixmap.isNull():
+            if new_rect.contains(self._hd_rect):
+                self._prev_hd_pixmap = None
+                self._prev_hd_rect = QRectF()
+            else:
+                self._prev_hd_pixmap = self._hd_pixmap
+                self._prev_hd_rect = self._hd_rect
+        self._hd_pixmap = QPixmap.fromImage(img)
+        self._hd_rect = new_rect
+        self._hd_zoom = float(zoom)
+        self._applied_generation = max(self._applied_generation, gen)
+        self._last_crisp_tier = select_tile_zoom_tier(zoom)
+        self._last_hd_swap_time = time.perf_counter()
+        self.update()
+
+    def flush_deferred_hd(self) -> bool:
+        """Promote any background-rendered HD image deferred during active smooth zoom."""
+        pending = self._deferred_hd
+        if pending is None:
+            return False
+        self._deferred_hd = None
+        gen, zoom, rect, img = pending
+        self._promote_hd(gen, zoom, rect, img)
+        return True
 
     def apply_hd_viewport(
         self,
@@ -467,20 +498,17 @@ class TiledPageItem(QGraphicsItem):
             or img.isNull()
         ):
             return
-        new_rect = QRectF(rect)
-        if self._hd_pixmap is not None and not self._hd_pixmap.isNull():
-            if new_rect.contains(self._hd_rect):
-                self._prev_hd_pixmap = None
-                self._prev_hd_rect = QRectF()
-            else:
-                self._prev_hd_pixmap = self._hd_pixmap
-                self._prev_hd_rect = self._hd_rect
-        self._hd_pixmap = QPixmap.fromImage(img)
-        self._hd_rect = new_rect
-        self._hd_zoom = float(zoom)
-        self._applied_generation = max(self._applied_generation, gen)
-        self._last_crisp_tier = select_tile_zoom_tier(zoom)
-        self.update()
+        # Avoid mid-flight QPixmap upload hitches & text-pop during active smooth zoom
+        if (
+            self._interactive_zooming
+            and self._hd_pixmap is not None
+            and not self._hd_pixmap.isNull()
+            and (time.perf_counter() - self._last_hd_swap_time) < 0.22
+        ):
+            self._deferred_hd = (gen, float(zoom), QRectF(rect), img)
+            return
+        self._deferred_hd = None
+        self._promote_hd(gen, zoom, rect, img)
 
     def request_hd_viewport(
         self,
@@ -827,6 +855,8 @@ class PdfCanvasView(QGraphicsView):
         self._smooth_target_zoom: float | None = None
         self._smooth_anchor_vp: QPointF | None = None
         self._smooth_anchor_scene: QPointF | None = None
+        self._subpixel_tx: float = 0.0
+        self._subpixel_ty: float = 0.0
         self._updating_transform: bool = False
         self._smooth_last_tick: float = 0.0
         self._smooth_last_hd_zoom: float = 0.0
@@ -1207,7 +1237,8 @@ class PdfCanvasView(QGraphicsView):
         )
         self._scene.addItem(self._page_item)
         rect = self._page_item.boundingRect()
-        margin = 24.0
+        # Generous overscroll padding prevents scrollbar clamp jumps when zooming from fit-page
+        margin = max(180.0, 0.35 * max(rect.width(), rect.height()))
         self._scene.setSceneRect(rect.adjusted(-margin, -margin, margin, margin))
         self._init_paint_layer(rect.width(), rect.height())
         self._request_hd_for_current_view()
@@ -1670,6 +1701,18 @@ class PdfCanvasView(QGraphicsView):
         )
         self._page_item.request_hd_viewport(z, rect, dpr=self._viewport_dpr())
 
+    def _refresh_interval_ms(self) -> int:
+        scr = self.screen()
+        hz = float(scr.refreshRate()) if scr is not None else 60.0
+        hz = max(50.0, min(165.0, hz if hz > 10.0 else 60.0))
+        return max(7, min(16, round(1000.0 / hz)))
+
+    def _reset_subpixel_offset(self) -> None:
+        if abs(self._subpixel_tx) > 1e-6 or abs(self._subpixel_ty) > 1e-6:
+            self._subpixel_tx = 0.0
+            self._subpixel_ty = 0.0
+            self.setTransform(QTransform.fromScale(self._zoom_factor, self._zoom_factor))
+
     def _on_viewport_scrolled(self, _value: int) -> None:
         if (
             self._updating_transform
@@ -1677,6 +1720,7 @@ class PdfCanvasView(QGraphicsView):
             or self._smooth_zoom_timer.isActive()
         ):
             return
+        self._reset_subpixel_offset()
         self._pan_hd_timer.start()
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
@@ -1702,6 +1746,7 @@ class PdfCanvasView(QGraphicsView):
     def _finish_interactive_zoom(self) -> None:
         if self._page_item is not None:
             self._page_item.set_interactive_zooming(False)
+            self._page_item.flush_deferred_hd()
             if self._page_item._renderer is not None:
                 vis_rect = self.mapToScene(self.viewport().rect()).boundingRect()
                 hd_ok = (
@@ -1748,7 +1793,7 @@ class PdfCanvasView(QGraphicsView):
         diff_ratio = abs(target - cur) / max(cur, 0.01)
         anchor_scene = self._smooth_anchor_scene
         anchor_vp = self._smooth_anchor_vp
-        if diff_ratio < 0.004:
+        if diff_ratio < 0.002:
             self._smooth_zoom_timer.stop()
             self._smooth_target_zoom = None
             self._smooth_last_tick = 0.0
@@ -1761,8 +1806,11 @@ class PdfCanvasView(QGraphicsView):
             self._smooth_anchor_scene = None
             self._hd_refine_timer.start()
             return
-        alpha = 1.0 - math.exp(-dt / 0.038)
-        next_zoom = cur + (target - cur) * alpha
+        # Interpolate in logarithmic zoom space for uniform perceived speed across 5%-6400%
+        alpha = 1.0 - math.exp(-dt / 0.030)
+        log_cur = math.log(max(MIN_ZOOM, cur))
+        log_tgt = math.log(max(MIN_ZOOM, target))
+        next_zoom = math.exp(log_cur + (log_tgt - log_cur) * alpha)
         self.zoom_at(
             next_zoom,
             anchor_vp,
@@ -1793,7 +1841,7 @@ class PdfCanvasView(QGraphicsView):
         interactive: bool = False,
         anchor_scene: QPointF | None = None,
     ) -> None:
-        """Zoom to ``factor`` keeping the scene point under ``viewport_pos`` pinned."""
+        """Zoom to ``factor`` keeping the scene point under ``viewport_pos`` pinned sub-pixel."""
         clamped = max(MIN_ZOOM, min(MAX_ZOOM, float(factor)))
         if not interactive:
             self._smooth_zoom_timer.stop()
@@ -1824,23 +1872,28 @@ class PdfCanvasView(QGraphicsView):
         prev_anchor = self.transformationAnchor()
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self._updating_transform = True
-        vp.setUpdatesEnabled(False)
+        hsb = self.horizontalScrollBar()
+        vsb = self.verticalScrollBar()
         try:
             self._zoom_factor = clamped
             self.setTransform(QTransform.fromScale(clamped, clamped))
             new_vp_f = self.viewportTransform().map(scene_anchor)
             dx = round(new_vp_f.x() - vp_f.x())
             dy = round(new_vp_f.y() - vp_f.y())
-            hsb = self.horizontalScrollBar()
-            vsb = self.verticalScrollBar()
             if dx != 0:
                 hsb.setValue(hsb.value() + dx)
             if dy != 0:
                 vsb.setValue(vsb.value() + dy)
+            # Absorb fractional sub-pixel residual into camera matrix -> 0.000 px anchor error!
+            after_scroll = self.viewportTransform().map(scene_anchor)
+            sub_x = max(-1.0, min(1.0, vp_f.x() - after_scroll.x()))
+            sub_y = max(-1.0, min(1.0, vp_f.y() - after_scroll.y()))
+            self._subpixel_tx = sub_x
+            self._subpixel_ty = sub_y
+            self.setTransform(QTransform(clamped, 0.0, 0.0, clamped, sub_x, sub_y))
         finally:
             self._updating_transform = False
             self.setTransformationAnchor(prev_anchor)
-            vp.setUpdatesEnabled(True)
 
         if not interactive:
             self.zoom_changed.emit(clamped)
@@ -1876,6 +1929,7 @@ class PdfCanvasView(QGraphicsView):
         if page_w <= 0.0:
             return
         self.set_zoom(vp_w / page_w)
+        self._reset_subpixel_offset()
         self.centerOn(self._page_item.boundingRect().center())
         self._request_hd_for_current_view()
 
@@ -1890,6 +1944,7 @@ class PdfCanvasView(QGraphicsView):
             return
         factor = min(vp_w / rect.width(), vp_h / rect.height())
         self.set_zoom(factor)
+        self._reset_subpixel_offset()
         self.centerOn(rect.center())
         self._request_hd_for_current_view()
 
@@ -2501,6 +2556,7 @@ class PdfCanvasView(QGraphicsView):
                         self._page_item.prefetch_tiles_for_zoom(target, pred_rect)
                 self._hd_refine_timer.stop()
                 if not self._smooth_zoom_timer.isActive():
+                    self._smooth_zoom_timer.setInterval(self._refresh_interval_ms())
                     self._smooth_last_tick = 0.0
                     self._smooth_zoom_timer.start()
                     # Immediate first step keeps response instantaneous even on single notch.

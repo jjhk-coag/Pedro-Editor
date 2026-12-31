@@ -185,6 +185,8 @@ class _PdfViewportWorker(QObject):
                         req.source_page_index, QSize(clip_w, clip_h), opts
                     )
                     if isinstance(img, QImage) and not img.isNull():
+                        if img.format() != QImage.Format.Format_RGB32:
+                            img = img.convertToFormat(QImage.Format.Format_RGB32)
                         return (actual_rect, img)
 
         # Fallback: PyMuPDF DisplayList (for >128MB files or if QtPdf cannot load)
@@ -219,7 +221,7 @@ class _PdfViewportWorker(QObject):
         )
         img = QImage(
             pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888
-        ).copy()
+        ).convertToFormat(QImage.Format.Format_RGB32)
         return (actual_rect, img)
 
 

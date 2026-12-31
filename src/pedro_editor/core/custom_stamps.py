@@ -228,6 +228,51 @@ class CustomStampLibrary:
             self._unlink_if_owned(old.image_path)
         return definition
 
+    def rename_stamp(self, old_name: str, new_name: str) -> CustomStampDefinition:
+        """Rename an existing custom stamp definition without touching its asset file."""
+        clean_old = old_name.strip()
+        clean_new = new_name.strip()
+        if not clean_new:
+            raise InvalidInputError("Custom stamp name must not be empty.")
+        existing = self._stamps.get(clean_old)
+        if existing is None:
+            raise InvalidInputError(f"Custom stamp not found: {clean_old!r}")
+        if clean_new != clean_old and clean_new in self._stamps:
+            raise InvalidInputError(f"Custom stamp already exists: {clean_new!r}")
+        updated = CustomStampDefinition(
+            name=clean_new,
+            image_path=existing.image_path,
+            default_width_pt=existing.default_width_pt,
+            default_height_pt=existing.default_height_pt,
+        )
+        new_map: dict[str, CustomStampDefinition] = {}
+        for k, v in self._stamps.items():
+            if k == clean_old:
+                new_map[clean_new] = updated
+            else:
+                new_map[k] = v
+        self._stamps = new_map
+        self._persist()
+        return updated
+
+    def update_stamp_size(
+        self, name: str, width_pt: float, height_pt: float
+    ) -> CustomStampDefinition:
+        """Update the default placement dimensions for an existing custom stamp."""
+        clean_name = name.strip()
+        existing = self._stamps.get(clean_name)
+        if existing is None:
+            raise InvalidInputError(f"Custom stamp not found: {clean_name!r}")
+        updated = CustomStampDefinition(
+            name=existing.name,
+            image_path=existing.image_path,
+            default_width_pt=max(16.0, float(width_pt)),
+            default_height_pt=max(12.0, float(height_pt)),
+        )
+        self._stamps[clean_name] = updated
+        self._persist()
+        return updated
+
     def delete_stamp(self, name: str) -> bool:
         """Delete a saved custom stamp and remove its owned asset file."""
         removed = self._stamps.pop(name, None)
