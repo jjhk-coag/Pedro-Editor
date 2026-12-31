@@ -334,8 +334,9 @@ def test_paint_scale_precision_and_distinct_brush_physics(qapp: QApplication) ->
     assert _max_alpha(buf_m) == 255
     assert _mean_alpha_nonzero(buf_m, min_alpha=200) > 250.0
 
-    # _PaintLayerItem paints cleanly without full-pixmap rebuild
-    item = _PaintLayerItem(tiny_img, 4.0)
+    # _PaintLayerItem paints cleanly with resolution-independent vector bounds
+    item = _PaintLayerItem(50.0, 30.0)
+    item.set_legacy_raster(tiny_img)
     assert item.boundingRect().width() == pytest.approx(50.0)
     target = QImage(100, 100, QImage.Format.Format_ARGB32)
     p = QPainter(target)

@@ -119,9 +119,9 @@ def test_viewer_tab_navigation_zoom_and_retranslation(
         tab._canvas.zoom_out()
         assert tab._canvas.zoom_factor == pytest.approx(1.5)
         tab._canvas.set_zoom(100.0)
-        assert tab._canvas.zoom_factor == pytest.approx(8.0)
+        assert tab._canvas.zoom_factor == pytest.approx(64.0)
         tab._canvas.set_zoom(0.01)
-        assert tab._canvas.zoom_factor == pytest.approx(0.1)
+        assert tab._canvas.zoom_factor == pytest.approx(0.05)
 
         tab._canvas.fit_width()
         tab._canvas.fit_page()
