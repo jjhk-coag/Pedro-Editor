@@ -1,10 +1,12 @@
-"""High-speed async PDF viewport renderer backed by QtPdf (Google PDFium) in a QThread."""
+"""High-speed async PDF viewport renderer backed by C++ QPdfPageRenderer (PDFium)."""
 
 from __future__ import annotations
 
 import contextlib
 import math
 import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,18 +23,23 @@ from PySide6.QtCore import (
     QThread,
     Signal,
 )
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QImage, QPainter
 
 try:
-    from PySide6.QtPdf import QPdfDocument, QPdfDocumentRenderOptions
+    from PySide6.QtPdf import QPdfDocument, QPdfDocumentRenderOptions, QPdfPageRenderer
 
     HAS_QTPDF = True
 except Exception:  # pragma: no cover - fallback if QtPdf is missing
     QPdfDocument = None  # type: ignore[assignment,misc]
     QPdfDocumentRenderOptions = None  # type: ignore[assignment,misc]
+    QPdfPageRenderer = None  # type: ignore[assignment,misc]
     HAS_QTPDF = False
 
-MAX_VIEWPORT_BITMAP_SIDE = 3072
+MAX_VIEWPORT_BITMAP_SIDE = 4096
+_QTPDF_MAX_SCALED_SIDE = 600_000
+_MAX_OPEN_DOCS = 3
+_SLOW_PAGE_THRESHOLD_MS = 60.0
+_DRAFT_SCALE_FACTOR = 0.5
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,7 @@ class ViewportRenderRequest:
     zoom: float
     dpr: float
     clip_scene_rect: QRectF
+    draft: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,7 +72,7 @@ class FullPageRenderRequest:
     rotation_delta: int
     page_width_pt: float
     page_height_pt: float
-    max_dim: int = 6144
+    max_dim: int = 10240
     max_pixels: int = 28_000_000
 
 
@@ -79,10 +87,145 @@ def _qtpdf_rotation(rotation_delta: int) -> object:
     return QPdfDocumentRenderOptions.Rotation.None_
 
 
-class _PdfViewportWorker(QObject):
-    """Worker running in a dedicated QThread using latest-wins coalescing."""
+def _composite_on_white_rgb32(img: QImage) -> QImage:
+    """Composite transparent-paper PDFium ARGB32 output onto opaque white RGB32.
 
-    rendered = Signal(int, str, int, float, object, object)
+    QtPdf/PDFium renders page paper as transparent ``(0, 0, 0, 0)``. Converting
+    directly to ``Format_RGB32`` turns paper solid black; compositing onto a
+    white ``Format_RGB32`` surface preserves white paper, prevents L2-over-L1
+    ghosting, and enables zero-copy ``0.01 ms`` ``QPixmap.fromImage`` uploads.
+    """
+    if img.isNull() or img.format() == QImage.Format.Format_RGB32:
+        return img
+    if not img.hasAlphaChannel():
+        return img.convertToFormat(QImage.Format.Format_RGB32)
+    out = QImage(img.size(), QImage.Format.Format_RGB32)
+    out.fill(Qt.GlobalColor.white)
+    painter = QPainter(out)
+    painter.drawImage(0, 0, img)
+    painter.end()
+    return out
+
+
+def _compute_viewport_geometry(
+    req: ViewportRenderRequest,
+) -> tuple[QRectF, float, int, int, int, int, int, int] | None:
+    """Compute clipped target rect and pixel geometry for ``req``."""
+    page_bounds = QRectF(0.0, 0.0, max(1.0, req.page_width_pt), max(1.0, req.page_height_pt))
+    clip = req.clip_scene_rect.intersected(page_bounds)
+    if clip.isEmpty() or clip.width() < 0.25 or clip.height() < 0.25:
+        return None
+
+    eff_scale = max(0.05, float(req.zoom) * max(1.0, float(req.dpr)))
+    if req.draft:
+        eff_scale = max(0.05, eff_scale * _DRAFT_SCALE_FACTOR)
+    est_w = clip.width() * eff_scale
+    est_h = clip.height() * eff_scale
+    max_est = max(est_w, est_h, 1.0)
+    if max_est > MAX_VIEWPORT_BITMAP_SIDE:
+        eff_scale *= MAX_VIEWPORT_BITMAP_SIDE / max_est
+
+    clip_x = max(0, round(clip.left() * eff_scale))
+    clip_y = max(0, round(clip.top() * eff_scale))
+    clip_w = max(1, round(clip.width() * eff_scale))
+    clip_h = max(1, round(clip.height() * eff_scale))
+    actual_rect = QRectF(
+        clip_x / eff_scale,
+        clip_y / eff_scale,
+        clip_w / eff_scale,
+        clip_h / eff_scale,
+    )
+    scaled_w = max(clip_x + clip_w, round(req.page_width_pt * eff_scale))
+    scaled_h = max(clip_y + clip_h, round(req.page_height_pt * eff_scale))
+    return (actual_rect, eff_scale, clip_x, clip_y, clip_w, clip_h, scaled_w, scaled_h)
+
+
+def _compute_full_page_geometry(req: FullPageRenderRequest) -> tuple[float, int, int]:
+    """Compute bounded full-page Hi-Res (L1) pixel dimensions and scale."""
+    w_pt = max(1.0, float(req.page_width_pt))
+    h_pt = max(1.0, float(req.page_height_pt))
+    scale = min(
+        req.max_dim / max(w_pt, h_pt),
+        math.sqrt(max(1, req.max_pixels) / (w_pt * h_pt)),
+    )
+    scale = max(0.25, min(4.0, scale))
+    pw = max(1, round(w_pt * scale))
+    ph = max(1, round(h_pt * scale))
+    actual_scale = pw / w_pt
+    return (actual_scale, pw, ph)
+
+
+def _build_qtpdf_viewport_options(
+    req: ViewportRenderRequest,
+    clip_x: int,
+    clip_y: int,
+    clip_w: int,
+    clip_h: int,
+    scaled_w: int,
+    scaled_h: int,
+) -> object:
+    opts = QPdfDocumentRenderOptions()
+    opts.setRotation(_qtpdf_rotation(req.rotation_delta))  # type: ignore[arg-type]
+    if req.draft:
+        opts.setRenderFlags(
+            QPdfDocumentRenderOptions.RenderFlag.Annotations
+            | QPdfDocumentRenderOptions.RenderFlag.PathAliased
+            | QPdfDocumentRenderOptions.RenderFlag.TextAliased
+            | QPdfDocumentRenderOptions.RenderFlag.ImageAliased
+        )
+    else:
+        opts.setRenderFlags(
+            QPdfDocumentRenderOptions.RenderFlag.Annotations
+            | QPdfDocumentRenderOptions.RenderFlag.OptimizedForLcd
+        )
+    opts.setScaledSize(QSize(scaled_w, scaled_h))
+    opts.setScaledClipRect(QRect(clip_x, clip_y, clip_w, clip_h))
+    return opts
+
+
+def _build_qtpdf_full_options(rotation_delta: int) -> object:
+    opts = QPdfDocumentRenderOptions()
+    opts.setRotation(_qtpdf_rotation(rotation_delta))  # type: ignore[arg-type]
+    opts.setRenderFlags(
+        QPdfDocumentRenderOptions.RenderFlag.Annotations
+        | QPdfDocumentRenderOptions.RenderFlag.OptimizedForLcd
+    )
+    return opts
+
+
+def _open_qtpdf_from_bytes(
+    parent: QObject, pdf_bytes: bytes
+) -> tuple[object, QByteArray, QBuffer] | None:
+    """Open an in-memory ``QPdfDocument`` with zero Windows file locks.
+
+    ``QPdfDocument.load(QIODevice*)`` returns ``void`` (``None`` in Python), so
+    readiness MUST be verified via ``status()`` and ``error()``.
+    """
+    if not HAS_QTPDF:
+        return None
+    qdoc = QPdfDocument(parent)
+    ba = QByteArray(pdf_bytes)
+    buf = QBuffer(ba, parent)
+    if not buf.open(QIODevice.OpenModeFlag.ReadOnly):
+        return None
+    qdoc.load(buf)
+    if (
+        qdoc.status() != QPdfDocument.Status.Ready
+        or qdoc.error() != QPdfDocument.Error.None_
+        or qdoc.pageCount() <= 0
+    ):
+        with contextlib.suppress(Exception):
+            qdoc.close()
+        with contextlib.suppress(Exception):
+            buf.close()
+        return None
+    return (qdoc, ba, buf)
+
+
+class _PdfViewportWorker(QObject):
+    """Fallback worker running in a dedicated QThread (for >64MB/PyMuPDF fallback & unit tests)."""
+
+    rendered = Signal(int, str, int, float, object, object, bool)
     full_page_rendered = Signal(int, str, int, float, object)
 
     def __init__(
@@ -93,14 +236,14 @@ class _PdfViewportWorker(QObject):
         super().__init__()
         self._lock = lock
         self._state = state
-        # Keep QByteArray + QBuffer alive alongside QPdfDocument (zero Windows file locks!)
-        self._docs: dict[str, tuple[object, QByteArray, QBuffer]] = {}
+        # Keep (QPdfDocument, QByteArray, QBuffer) alive together (zero Windows file locks!)
+        self._docs: OrderedDict[str, tuple[object, QByteArray, QBuffer]] = OrderedDict()
         self._mupdf_docs: dict[str, tuple[pymupdf.Document, dict[int, object]]] = {}
 
     def invalidate(self, doc_key: str) -> None:
         entry = self._docs.pop(doc_key, None)
         if entry is not None:
-            qdoc, buf, _ba = entry
+            qdoc, _ba, buf = entry
             with contextlib.suppress(Exception):
                 qdoc.close()  # type: ignore[attr-defined]
             with contextlib.suppress(Exception):
@@ -149,6 +292,7 @@ class _PdfViewportWorker(QObject):
                         req.zoom,
                         actual_rect,
                         img,
+                        req.draft,
                     )
             elif full_req is not None:
                 try:
@@ -170,69 +314,42 @@ class _PdfViewportWorker(QObject):
             return None
         existing = self._docs.get(doc_key)
         if existing is not None:
+            self._docs.move_to_end(doc_key)
             return existing[0]
-        if len(self._docs) >= 3:
+        while len(self._docs) >= _MAX_OPEN_DOCS:
             oldest = next(iter(self._docs.keys()))
             self.invalidate(oldest)
-        qdoc = QPdfDocument(self)
-        ba = QByteArray(pdf_bytes)
-        buf = QBuffer(ba, self)
-        buf.open(QIODevice.OpenModeFlag.ReadOnly)
-        err = qdoc.load(buf)
-        if err != QPdfDocument.Error.None_:
-            buf.close()
+        opened = _open_qtpdf_from_bytes(self, pdf_bytes)
+        if opened is None:
             return None
-        self._docs[doc_key] = (qdoc, ba, buf)
-        return qdoc
+        self._docs[doc_key] = opened
+        return opened[0]
 
     def _render_one(self, req: ViewportRenderRequest) -> tuple[QRectF, QImage] | None:
-        page_bounds = QRectF(0.0, 0.0, max(1.0, req.page_width_pt), max(1.0, req.page_height_pt))
-        clip = req.clip_scene_rect.intersected(page_bounds)
-        if clip.isEmpty() or clip.width() < 0.25 or clip.height() < 0.25:
+        geom = _compute_viewport_geometry(req)
+        if geom is None:
             return None
+        actual_rect, eff_scale, clip_x, clip_y, clip_w, clip_h, scaled_w, scaled_h = geom
 
-        eff_scale = max(0.05, float(req.zoom) * max(1.0, float(req.dpr)))
-        est_w = clip.width() * eff_scale
-        est_h = clip.height() * eff_scale
-        max_est = max(est_w, est_h, 1.0)
-        if max_est > MAX_VIEWPORT_BITMAP_SIDE:
-            eff_scale *= MAX_VIEWPORT_BITMAP_SIDE / max_est
-
-        clip_x = max(0, round(clip.left() * eff_scale))
-        clip_y = max(0, round(clip.top() * eff_scale))
-        clip_w = max(1, round(clip.width() * eff_scale))
-        clip_h = max(1, round(clip.height() * eff_scale))
-        actual_rect = QRectF(
-            clip_x / eff_scale,
-            clip_y / eff_scale,
-            clip_w / eff_scale,
-            clip_h / eff_scale,
-        )
-
-        # Primary engine: native C++ Google PDFium (outside Python GIL, ~50x faster on CAD!)
-        if HAS_QTPDF and req.pdf_bytes is not None:
+        # Primary engine: native C++ Google PDFium
+        if (
+            HAS_QTPDF
+            and req.pdf_bytes is not None
+            and scaled_w <= _QTPDF_MAX_SCALED_SIDE
+            and scaled_h <= _QTPDF_MAX_SCALED_SIDE
+        ):
             qdoc = self._get_or_open_qtpdf(req.doc_key, req.pdf_bytes)
-            if qdoc is not None:
-                scaled_w = max(clip_x + clip_w, round(req.page_width_pt * eff_scale))
-                scaled_h = max(clip_y + clip_h, round(req.page_height_pt * eff_scale))
-                if scaled_w <= 300_000 and scaled_h <= 300_000:
-                    opts = QPdfDocumentRenderOptions()
-                    opts.setRotation(_qtpdf_rotation(req.rotation_delta))  # type: ignore[arg-type]
-                    opts.setRenderFlags(
-                        QPdfDocumentRenderOptions.RenderFlag.Annotations
-                        | QPdfDocumentRenderOptions.RenderFlag.OptimizedForLcd
-                    )
-                    opts.setScaledSize(QSize(scaled_w, scaled_h))
-                    opts.setScaledClipRect(QRect(clip_x, clip_y, clip_w, clip_h))
-                    img = qdoc.render(  # type: ignore[attr-defined]
-                        req.source_page_index, QSize(clip_w, clip_h), opts
-                    )
-                    if isinstance(img, QImage) and not img.isNull():
-                        if img.format() != QImage.Format.Format_RGB32:
-                            img = img.convertToFormat(QImage.Format.Format_RGB32)
-                        return (actual_rect, img)
+            if qdoc is not None and 0 <= req.source_page_index < qdoc.pageCount():  # type: ignore[attr-defined]
+                opts = _build_qtpdf_viewport_options(
+                    req, clip_x, clip_y, clip_w, clip_h, scaled_w, scaled_h
+                )
+                img = qdoc.render(  # type: ignore[attr-defined]
+                    req.source_page_index, QSize(clip_w, clip_h), opts
+                )
+                if isinstance(img, QImage) and not img.isNull():
+                    return (actual_rect, _composite_on_white_rgb32(img))
 
-        # Fallback: PyMuPDF DisplayList (for >128MB files or if QtPdf cannot load)
+        # Fallback: PyMuPDF DisplayList (for >64MB files or if QtPdf cannot load)
         mu_entry = self._mupdf_docs.get(req.doc_key)
         if mu_entry is None:
             if req.pdf_bytes is not None:
@@ -268,32 +385,16 @@ class _PdfViewportWorker(QObject):
         return (actual_rect, img)
 
     def _render_full_page(self, req: FullPageRenderRequest) -> tuple[float, QImage] | None:
-        w_pt = max(1.0, float(req.page_width_pt))
-        h_pt = max(1.0, float(req.page_height_pt))
-        scale = min(
-            req.max_dim / max(w_pt, h_pt),
-            math.sqrt(max(1, req.max_pixels) / (w_pt * h_pt)),
-        )
-        scale = max(0.25, min(8.0, scale))
-        pw = max(1, round(w_pt * scale))
-        ph = max(1, round(h_pt * scale))
-        actual_scale = pw / w_pt
+        actual_scale, pw, ph = _compute_full_page_geometry(req)
 
         # Primary engine: native C++ Google PDFium
         if HAS_QTPDF and req.pdf_bytes is not None:
             qdoc = self._get_or_open_qtpdf(req.doc_key, req.pdf_bytes)
-            if qdoc is not None:
-                opts = QPdfDocumentRenderOptions()
-                opts.setRotation(_qtpdf_rotation(req.rotation_delta))  # type: ignore[arg-type]
-                opts.setRenderFlags(
-                    QPdfDocumentRenderOptions.RenderFlag.Annotations
-                    | QPdfDocumentRenderOptions.RenderFlag.OptimizedForLcd
-                )
+            if qdoc is not None and 0 <= req.source_page_index < qdoc.pageCount():  # type: ignore[attr-defined]
+                opts = _build_qtpdf_full_options(req.rotation_delta)
                 img = qdoc.render(req.source_page_index, QSize(pw, ph), opts)  # type: ignore[attr-defined]
                 if isinstance(img, QImage) and not img.isNull():
-                    if img.format() != QImage.Format.Format_RGB32:
-                        img = img.convertToFormat(QImage.Format.Format_RGB32)
-                    return (actual_scale, img)
+                    return (actual_scale, _composite_on_white_rgb32(img))
 
         # Fallback: PyMuPDF DisplayList
         mu_entry = self._mupdf_docs.get(req.doc_key)
@@ -328,9 +429,15 @@ class _PdfViewportWorker(QObject):
 
 
 class AsyncPdfViewportRenderer(QObject):
-    """Thread-safe latest-wins async PDF viewport renderer for silky 60fps zoom."""
+    """Zero-GIL async PDF renderer powered by C++ ``QPdfPageRenderer(MultiThreaded)``.
+
+    Uses a strict 1-in-flight latest-wins gate so rapid zoom bursts never pile up
+    stale FIFO render jobs. Falls back to the PyMuPDF ``QThread`` worker only for
+    ``>64 MB`` files, extreme scales beyond QtPdf's limit, or unreadable streams.
+    """
 
     viewport_ready = Signal(int, str, int, float, object, object)
+    viewport_draft_ready = Signal(int, str, int, float, object, object)
     full_page_ready = Signal(int, str, int, float, object)
     _trigger_worker = Signal()
     _invalidate_signal = Signal(str)
@@ -338,6 +445,27 @@ class AsyncPdfViewportRenderer(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        self._shut_down = False
+
+        # Primary engine: pure C++ QPdfPageRenderer (0 ms Python GIL stall!)
+        self._qtpdf_docs: OrderedDict[str, tuple[object, QByteArray, QBuffer]] = OrderedDict()
+        self._qtpdf_active_doc_key: str | None = None
+        self._qtpdf_deferred_evict: set[str] = set()
+        self._qtpdf_in_flight: (
+            tuple[int, str, ViewportRenderRequest | FullPageRenderRequest, object, float] | None
+        ) = None
+        self._qtpdf_pending_vp: ViewportRenderRequest | None = None
+        self._qtpdf_pending_full: FullPageRenderRequest | None = None
+        self._page_render_ms: dict[tuple[str, int], float] = {}
+        self._qtpdf_renderer: object | None = None
+        if HAS_QTPDF and QPdfPageRenderer is not None:
+            pr = QPdfPageRenderer(self)
+            pr.setRenderMode(QPdfPageRenderer.RenderMode.MultiThreaded)
+            pr.pageRendered.connect(self._on_qtpdf_page_rendered)
+            self._qtpdf_renderer = pr
+
+        # Fallback worker thread (lazy start on first fallback submission; always available
+        # for unit tests invoking renderer._worker._render_one directly).
         self._lock = threading.Lock()
         self._state: dict[str, object] = {"pending": None, "pending_full": None, "busy": False}
         self._thread = QThread(self)
@@ -348,17 +476,242 @@ class AsyncPdfViewportRenderer(QObject):
         )
         self._invalidate_signal.connect(self._worker.invalidate, Qt.ConnectionType.QueuedConnection)
         self._close_all_signal.connect(self._worker.close_all, Qt.ConnectionType.QueuedConnection)
-        self._worker.rendered.connect(self.viewport_ready.emit, Qt.ConnectionType.QueuedConnection)
+        self._worker.rendered.connect(
+            self._on_fallback_rendered, Qt.ConnectionType.QueuedConnection
+        )
         self._worker.full_page_rendered.connect(
             self.full_page_ready.emit, Qt.ConnectionType.QueuedConnection
         )
-        self._thread.start()
-        self._shut_down = False
 
-    def submit(self, req: ViewportRenderRequest) -> None:
-        """Submit a viewport render request using latest-wins coalescing."""
+    def _ensure_fallback_thread(self) -> None:
+        if not self._shut_down and not self._thread.isRunning():
+            self._thread.start()
+
+    def _on_fallback_rendered(
+        self,
+        gen: int,
+        doc_key: str,
+        source_page_index: int,
+        zoom: float,
+        rect: object,
+        img: object,
+        is_draft: bool,
+    ) -> None:
         if self._shut_down:
             return
+        if is_draft:
+            self.viewport_draft_ready.emit(gen, doc_key, source_page_index, zoom, rect, img)
+        else:
+            self.viewport_ready.emit(gen, doc_key, source_page_index, zoom, rect, img)
+
+    def page_render_ms(self, doc_key: str, source_page_index: int) -> float:
+        """Return exponential moving average of full-res AA viewport render time (ms)."""
+        return self._page_render_ms.get((doc_key, source_page_index), 0.0)
+
+    def is_slow_page(self, doc_key: str, source_page_index: int) -> bool:
+        """Return True when adaptive 2-pass draft→AA should be used for this page."""
+        return self.page_render_ms(doc_key, source_page_index) >= _SLOW_PAGE_THRESHOLD_MS
+
+    def is_busy(self) -> bool:
+        """Return True while a C++ QtPdf render is currently in flight."""
+        return self._qtpdf_in_flight is not None
+
+    def _record_render_ms(self, doc_key: str, source_page_index: int, elapsed_ms: float) -> None:
+        key = (doc_key, source_page_index)
+        prev = self._page_render_ms.get(key)
+        if prev is None:
+            self._page_render_ms[key] = elapsed_ms
+        else:
+            self._page_render_ms[key] = 0.65 * elapsed_ms + 0.35 * prev
+
+    def _close_qtpdf_entry(self, doc_key: str) -> None:
+        entry = self._qtpdf_docs.pop(doc_key, None)
+        if entry is None:
+            return
+        if self._qtpdf_active_doc_key == doc_key and self._qtpdf_renderer is not None:
+            self._qtpdf_renderer.setDocument(None)  # type: ignore[attr-defined]
+            self._qtpdf_active_doc_key = None
+        qdoc, _ba, buf = entry
+        with contextlib.suppress(Exception):
+            qdoc.close()  # type: ignore[attr-defined]
+        with contextlib.suppress(Exception):
+            buf.close()
+
+    def _flush_deferred_evicts(self) -> None:
+        if self._qtpdf_in_flight is not None or not self._qtpdf_deferred_evict:
+            return
+        for key in list(self._qtpdf_deferred_evict):
+            self._qtpdf_deferred_evict.discard(key)
+            self._close_qtpdf_entry(key)
+
+    def _get_or_open_qtpdf_doc(self, doc_key: str, pdf_bytes: bytes) -> object | None:
+        if self._qtpdf_renderer is None:
+            return None
+        existing = self._qtpdf_docs.get(doc_key)
+        if existing is not None:
+            self._qtpdf_docs.move_to_end(doc_key)
+            return existing[0]
+        while len(self._qtpdf_docs) >= _MAX_OPEN_DOCS:
+            oldest = next(iter(self._qtpdf_docs.keys()))
+            if self._qtpdf_in_flight is not None and self._qtpdf_active_doc_key == oldest:
+                break
+            self._close_qtpdf_entry(oldest)
+        opened = _open_qtpdf_from_bytes(self, pdf_bytes)
+        if opened is None:
+            return None
+        self._qtpdf_docs[doc_key] = opened
+        return opened[0]
+
+    def _can_use_qtpdf_vp(self, req: ViewportRenderRequest) -> bool:
+        if self._qtpdf_renderer is None or req.pdf_bytes is None:
+            return False
+        geom = _compute_viewport_geometry(req)
+        if geom is None:
+            return False
+        _rect, _scale, _cx, _cy, _cw, _ch, scaled_w, scaled_h = geom
+        return scaled_w <= _QTPDF_MAX_SCALED_SIDE and scaled_h <= _QTPDF_MAX_SCALED_SIDE
+
+    def _dispatch_next_qtpdf(self) -> None:
+        if self._shut_down or self._qtpdf_renderer is None or self._qtpdf_in_flight is not None:
+            return
+        self._flush_deferred_evicts()
+
+        # Viewport HD requests ALWAYS preempt background L1 full-page pre-baking
+        if self._qtpdf_pending_vp is not None:
+            req = self._qtpdf_pending_vp
+            self._qtpdf_pending_vp = None
+            geom = _compute_viewport_geometry(req)
+            if geom is None:
+                self._dispatch_next_qtpdf()
+                return
+            actual_rect, _scale, clip_x, clip_y, clip_w, clip_h, scaled_w, scaled_h = geom
+            if (
+                req.pdf_bytes is None
+                or scaled_w > _QTPDF_MAX_SCALED_SIDE
+                or scaled_h > _QTPDF_MAX_SCALED_SIDE
+            ):
+                self._submit_fallback_vp(req)
+                self._dispatch_next_qtpdf()
+                return
+            qdoc = self._get_or_open_qtpdf_doc(req.doc_key, req.pdf_bytes)
+            if qdoc is None or not (0 <= req.source_page_index < qdoc.pageCount()):  # type: ignore[attr-defined]
+                self._submit_fallback_vp(req)
+                self._dispatch_next_qtpdf()
+                return
+            if self._qtpdf_active_doc_key != req.doc_key:
+                self._qtpdf_renderer.setDocument(qdoc)  # type: ignore[attr-defined]
+                self._qtpdf_active_doc_key = req.doc_key
+            opts = _build_qtpdf_viewport_options(
+                req, clip_x, clip_y, clip_w, clip_h, scaled_w, scaled_h
+            )
+            t0 = time.perf_counter()
+            req_id = int(
+                self._qtpdf_renderer.requestPage(  # type: ignore[attr-defined]
+                    req.source_page_index, QSize(clip_w, clip_h), opts
+                )
+            )
+            self._qtpdf_in_flight = (req_id, "vp", req, actual_rect, t0)
+            return
+
+        if self._qtpdf_pending_full is not None:
+            full_req = self._qtpdf_pending_full
+            self._qtpdf_pending_full = None
+            if full_req.pdf_bytes is None:
+                self._submit_fallback_full(full_req)
+                return
+            qdoc = self._get_or_open_qtpdf_doc(full_req.doc_key, full_req.pdf_bytes)
+            if qdoc is None or not (0 <= full_req.source_page_index < qdoc.pageCount()):  # type: ignore[attr-defined]
+                self._submit_fallback_full(full_req)
+                return
+            if self._qtpdf_active_doc_key != full_req.doc_key:
+                self._qtpdf_renderer.setDocument(qdoc)  # type: ignore[attr-defined]
+                self._qtpdf_active_doc_key = full_req.doc_key
+            actual_scale, pw, ph = _compute_full_page_geometry(full_req)
+            opts = _build_qtpdf_full_options(full_req.rotation_delta)
+            t0 = time.perf_counter()
+            req_id = int(
+                self._qtpdf_renderer.requestPage(  # type: ignore[attr-defined]
+                    full_req.source_page_index, QSize(pw, ph), opts
+                )
+            )
+            self._qtpdf_in_flight = (req_id, "full", full_req, actual_scale, t0)
+
+    def _on_qtpdf_page_rendered(
+        self,
+        _page_num: int,
+        _image_size: QSize,
+        img: QImage,
+        _options: object,
+        request_id: int,
+    ) -> None:
+        in_flight = self._qtpdf_in_flight
+        if in_flight is None or in_flight[0] != int(request_id):
+            return
+        self._qtpdf_in_flight = None
+        _rid, kind, req, meta, t0 = in_flight
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        if self._shut_down:
+            self._flush_deferred_evicts()
+            return
+
+        doc_key = req.doc_key
+        if doc_key in self._qtpdf_deferred_evict:
+            self._flush_deferred_evicts()
+            self._dispatch_next_qtpdf()
+            return
+
+        if isinstance(img, QImage) and not img.isNull():
+            rgb32 = _composite_on_white_rgb32(img)
+            if kind == "vp" and isinstance(req, ViewportRenderRequest):
+                if req.draft:
+                    self.viewport_draft_ready.emit(
+                        req.generation,
+                        req.doc_key,
+                        req.source_page_index,
+                        req.zoom,
+                        meta,
+                        rgb32,
+                    )
+                    # Auto-chain Pass 2 (100% native AA) if no newer zoom superseded this draft
+                    if self._qtpdf_pending_vp is None:
+                        self._qtpdf_pending_vp = ViewportRenderRequest(
+                            generation=req.generation,
+                            doc_key=req.doc_key,
+                            pdf_bytes=req.pdf_bytes,
+                            doc_path=req.doc_path,
+                            source_page_index=req.source_page_index,
+                            rotation_delta=req.rotation_delta,
+                            page_width_pt=req.page_width_pt,
+                            page_height_pt=req.page_height_pt,
+                            zoom=req.zoom,
+                            dpr=req.dpr,
+                            clip_scene_rect=req.clip_scene_rect,
+                            draft=False,
+                        )
+                else:
+                    self._record_render_ms(req.doc_key, req.source_page_index, elapsed_ms)
+                    self.viewport_ready.emit(
+                        req.generation,
+                        req.doc_key,
+                        req.source_page_index,
+                        req.zoom,
+                        meta,
+                        rgb32,
+                    )
+            elif kind == "full" and isinstance(req, FullPageRenderRequest):
+                self.full_page_ready.emit(
+                    req.generation,
+                    req.doc_key,
+                    req.source_page_index,
+                    float(meta),  # type: ignore[arg-type]
+                    rgb32,
+                )
+
+        self._dispatch_next_qtpdf()
+
+    def _submit_fallback_vp(self, req: ViewportRenderRequest) -> None:
+        self._ensure_fallback_thread()
         with self._lock:
             self._state["pending"] = req
             if self._state["busy"]:
@@ -366,10 +719,8 @@ class AsyncPdfViewportRenderer(QObject):
             self._state["busy"] = True
         self._trigger_worker.emit()
 
-    def submit_full_page(self, req: FullPageRenderRequest) -> None:
-        """Submit a background full-page Hi-Res (L1 mipmap) render request."""
-        if self._shut_down:
-            return
+    def _submit_fallback_full(self, req: FullPageRenderRequest) -> None:
+        self._ensure_fallback_thread()
         with self._lock:
             self._state["pending_full"] = req
             if self._state["busy"]:
@@ -377,16 +728,60 @@ class AsyncPdfViewportRenderer(QObject):
             self._state["busy"] = True
         self._trigger_worker.emit()
 
+    def submit(self, req: ViewportRenderRequest) -> None:
+        """Submit a viewport render request using 1-in-flight latest-wins coalescing."""
+        if self._shut_down:
+            return
+        if self._can_use_qtpdf_vp(req):
+            self._qtpdf_pending_vp = req
+            self._dispatch_next_qtpdf()
+            return
+        self._submit_fallback_vp(req)
+
+    def submit_full_page(self, req: FullPageRenderRequest) -> None:
+        """Submit a background full-page Hi-Res (L1 mipmap) render request."""
+        if self._shut_down:
+            return
+        if self._qtpdf_renderer is not None and req.pdf_bytes is not None:
+            self._qtpdf_pending_full = req
+            self._dispatch_next_qtpdf()
+            return
+        self._submit_fallback_full(req)
+
     def invalidate_doc(self, doc_key: str) -> None:
         """Evict cached PDFium/PyMuPDF handles for ``doc_key``."""
-        if not self._shut_down:
+        if self._shut_down:
+            return
+        for k in [key for key in self._page_render_ms if key[0] == doc_key]:
+            self._page_render_ms.pop(k, None)
+        if self._qtpdf_pending_vp is not None and self._qtpdf_pending_vp.doc_key == doc_key:
+            self._qtpdf_pending_vp = None
+        if self._qtpdf_pending_full is not None and self._qtpdf_pending_full.doc_key == doc_key:
+            self._qtpdf_pending_full = None
+        if self._qtpdf_in_flight is not None and self._qtpdf_in_flight[2].doc_key == doc_key:
+            self._qtpdf_deferred_evict.add(doc_key)
+        else:
+            self._close_qtpdf_entry(doc_key)
+        if self._thread.isRunning():
             self._invalidate_signal.emit(doc_key)
 
     def shutdown(self) -> None:
-        """Cleanly close all worker handles and join the background QThread."""
+        """Cleanly close all QtPdf and fallback worker handles and join the QThread."""
         if self._shut_down:
             return
         self._shut_down = True
+        self._qtpdf_pending_vp = None
+        self._qtpdf_pending_full = None
+        self._qtpdf_in_flight = None
+        self._qtpdf_deferred_evict.clear()
+        if self._qtpdf_renderer is not None:
+            with contextlib.suppress(Exception):
+                self._qtpdf_renderer.pageRendered.disconnect(self._on_qtpdf_page_rendered)  # type: ignore[attr-defined]
+            with contextlib.suppress(Exception):
+                self._qtpdf_renderer.setDocument(None)  # type: ignore[attr-defined]
+            self._qtpdf_active_doc_key = None
+        for key in list(self._qtpdf_docs.keys()):
+            self._close_qtpdf_entry(key)
         with self._lock:
             self._state["pending"] = None
             self._state["pending_full"] = None
