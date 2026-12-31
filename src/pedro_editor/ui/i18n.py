@@ -487,21 +487,32 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "viewer_flatten_item_tip": "Bake only the selected element permanently into the page",
         "native_edit_text": "Detect Text",
         "native_edit_text_tip": (
-            "Experimental: detect existing PDF text blocks on this page to copy them"
+            "Drag a rectangle on the page to detect PDF text and copy it as editable text"
         ),
         "native_edit_objects": "Detect Objects",
         "native_edit_objects_tip": (
-            "Experimental: detect existing annotations, images, and vectors to copy them"
+            "Drag a rectangle on the page to detect PDF vectors, images, and annotations"
         ),
-        "native_edit_group": "Detected PDF Object (Beta)",
+        "native_edit_group": "Detected PDF Objects",
+        "native_field_count": "Detected:",
         "native_field_kind": "Type:",
         "native_field_text": "Text:",
         "native_field_font": "Font size:",
         "native_apply_btn": "Copy to Clipboard",
-        "native_delete_btn": "Copy as Overlay",
-        "native_restore_btn": "Close",
+        "native_delete_btn": "Copy selected as editable object",
+        "native_convert_all_btn": "Copy detected as editable objects",
+        "native_convert_selected_btn": "Copy selected as editable object",
+        "native_restore_btn": "Clear detected",
+        "native_clear_detected_btn": "Clear detected",
+        "native_area_text_hint": "Drag a rectangle to detect text in that area (Esc to cancel)",
+        "native_area_objects_hint": (
+            "Drag a rectangle to detect objects in that area (Esc to cancel)"
+        ),
+        "native_area_empty_hud": "No objects found in selected area",
+        "native_area_found_hud": "Detected: {count}",
         "native_copied_hud": "Copied to clipboard",
-        "native_cloned_hud": "Copied as editable overlay",
+        "native_cloned_hud": "Copied as editable object",
+        "native_cloned_many_hud": "Copied {count} editable objects",
         "bs_print": "Print",
         "print_title": "Print PDF",
         "print_printer": "Printer:",
@@ -1141,21 +1152,32 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "viewer_flatten_item_tip": "Trwale wtop tylko zaznaczony element w treść strony",
         "native_edit_text": "Wykryj tekst",
         "native_edit_text_tip": (
-            "Eksperymentalne: wykryj istniejący tekst na stronie PDF, aby go skopiować"
+            "Zaznacz prostokątem obszar na stronie, aby wykryć tekst PDF i skopiować go"
         ),
         "native_edit_objects": "Wykryj obiekty",
         "native_edit_objects_tip": (
-            "Eksperymentalne: wykryj adnotacje, obrazy i wektory, aby je skopiować"
+            "Zaznacz prostokątem obszar na stronie, aby wykryć wektory, obrazy i adnotacje PDF"
         ),
-        "native_edit_group": "Wykryty obiekt PDF (Beta)",
+        "native_edit_group": "Wykryte obiekty PDF",
+        "native_field_count": "Wykryto:",
         "native_field_kind": "Typ:",
         "native_field_text": "Tekst:",
         "native_field_font": "Czcionka:",
         "native_apply_btn": "Kopiuj do schowka",
-        "native_delete_btn": "Skopiuj jako element",
-        "native_restore_btn": "Zamknij",
+        "native_delete_btn": "Skopiuj zaznaczony jako obiekt edytowalny",
+        "native_convert_all_btn": "Skopiuj wykryte jako obiekty edytowalne",
+        "native_convert_selected_btn": "Skopiuj zaznaczony jako obiekt edytowalny",
+        "native_restore_btn": "Wyczyść wykryte",
+        "native_clear_detected_btn": "Wyczyść wykryte",
+        "native_area_text_hint": "Zaznacz prostokątem obszar do wykrycia tekstu (Esc – anuluj)",
+        "native_area_objects_hint": (
+            "Zaznacz prostokątem obszar do wykrycia obiektów (Esc – anuluj)"
+        ),
+        "native_area_empty_hud": "Brak obiektów w zaznaczonym obszarze",
+        "native_area_found_hud": "Wykryto: {count}",
         "native_copied_hud": "Skopiowano do schowka",
-        "native_cloned_hud": "Skopiowano jako element edytowalny",
+        "native_cloned_hud": "Skopiowano jako obiekt edytowalny",
+        "native_cloned_many_hud": "Skopiowano {count} obiektów edytowalnych",
         "bs_print": "Drukuj",
         "print_title": "Drukowanie PDF",
         "print_printer": "Drukarka:",

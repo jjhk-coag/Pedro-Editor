@@ -116,3 +116,128 @@ def test_compression_quality_slider_estimate_and_target_max_bytes(tmp_path: Path
     assert "target_max_bytes" in res.metrics
     assert "auto_quality_percent" in res.metrics
     assert int(res.metrics["size_after_bytes"]) <= orig_size
+
+
+def test_detect_native_objects_clip_rect_and_vector_geometry(tmp_path: Path) -> None:
+    """clip_rect strictly filters text/vectors/images/annots and extracts vector geometry."""
+    from pedro_editor.core.native_objects import extract_native_image_png
+
+    src = tmp_path / "clipped_native.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=595, height=842)
+        # Inside top-left region (40..280, 40..460)
+        page.insert_text((60, 80), "Inside region text", fontsize=13)
+        page.draw_line((60, 140), (220, 140), color=(0.8, 0.1, 0.1), width=2.5)
+        page.draw_polyline(
+            [(60, 190), (130, 220), (210, 185)],
+            color=(0.1, 0.6, 0.2),
+            width=1.8,
+        )
+        page.draw_rect(
+            pymupdf.Rect(60, 250, 190, 310),
+            color=(0.1, 0.2, 0.8),
+            fill=(0.85, 0.9, 1.0),
+            width=2.0,
+        )
+        page.draw_polyline(
+            [(60, 350), (160, 350), (110, 420)],
+            closePath=True,
+            color=(0.5, 0.1, 0.6),
+            fill=(0.95, 0.85, 1.0),
+            width=1.6,
+        )
+        annot_in = page.add_text_annot((220, 260), "Inside note")
+        annot_in.update()
+
+        # Outside region (bottom-right)
+        page.insert_text((360, 680), "Outside far text", fontsize=14)
+        page.draw_rect(pymupdf.Rect(360, 720, 520, 780), color=(0.2, 0.2, 0.2), width=2.0)
+        annot_out = page.add_text_annot((420, 640), "Outside note")
+        annot_out.update()
+
+        # Embed a small synthetic PNG image inside region
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 24, 24), 0)
+        pix.set_rect(pix.irect, (220, 90, 40))
+        page.insert_image(pymupdf.Rect(200, 70, 260, 120), stream=pix.tobytes("png"))
+        doc.save(src)
+
+    with pymupdf.open(src) as doc:
+        page = doc[0]
+        # Text-only inside clip
+        text_objs = detect_native_page_objects(
+            page,
+            page_number=1,
+            include_text=True,
+            include_annotations=False,
+            include_images=False,
+            include_vectors=False,
+            clip_rect=(40.0, 40.0, 280.0, 460.0),
+        )
+        assert len(text_objs) == 1
+        assert "Inside region text" in text_objs[0].text
+        assert all("Outside" not in o.text for o in text_objs)
+
+        # Objects-only inside clip
+        obj_objs = detect_native_page_objects(
+            page,
+            page_number=1,
+            include_text=False,
+            include_annotations=True,
+            include_images=True,
+            include_vectors=True,
+            clip_rect=(40.0, 40.0, 280.0, 460.0),
+        )
+        annots = [o for o in obj_objs if o.kind is NativeObjectKind.ANNOTATION]
+        images = [o for o in obj_objs if o.kind is NativeObjectKind.IMAGE]
+        vectors = [o for o in obj_objs if o.kind is NativeObjectKind.VECTOR]
+        assert len(annots) == 1
+        assert annots[0].text == "Inside note"
+        assert len(images) == 1
+        png_bytes = extract_native_image_png(
+            doc, images[0].image_xref, page=page, fallback_rect=images[0].rect
+        )
+        assert png_bytes is not None and png_bytes.startswith(b"\x89PNG")
+
+        shape_kinds = {v.shape_kind for v in vectors}
+        assert {"line", "polyline", "rect", "polygon"}.issubset(shape_kinds)
+
+        line_v = next(v for v in vectors if v.shape_kind == "line")
+        assert len(line_v.points) == 2
+        assert line_v.line_width == pytest.approx(2.5, abs=0.1)
+
+        poly_v = next(v for v in vectors if v.shape_kind == "polyline")
+        assert len(poly_v.points) == 3
+        assert poly_v.line_width == pytest.approx(1.8, abs=0.1)
+
+        rect_v = next(v for v in vectors if v.shape_kind == "rect")
+        assert rect_v.fill_color is not None
+        assert rect_v.line_width == pytest.approx(2.0, abs=0.1)
+
+        pgon_v = next(v for v in vectors if v.shape_kind == "polygon")
+        assert len(pgon_v.points) == 3
+        assert pgon_v.fill_color is not None
+
+        # Empty region yields zero objects
+        empty_objs = detect_native_page_objects(
+            page, page_number=1, clip_rect=(300.0, 50.0, 550.0, 200.0)
+        )
+        assert empty_objs == []
+
+
+def test_native_objects_module_has_zero_qt_imports() -> None:
+    """Golden rule: core/native_objects.py must have zero Qt/PySide6 imports."""
+    import ast
+    import inspect
+
+    import pedro_editor.core.native_objects as mod
+
+    tree = ast.parse(inspect.getsource(mod))
+    imported: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.append(node.module)
+    assert not any("PySide" in name or "PyQt" in name or "Qt" in name for name in imported)
+
+

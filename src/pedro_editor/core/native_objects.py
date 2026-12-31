@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -45,6 +46,12 @@ class NativePdfObject:
     annot_xref: int | None = None
     annot_subtype: str = ""
     image_xref: int | None = None
+    shape_kind: str = ""
+    points: tuple[tuple[float, float], ...] = ()
+    line_width: float = 1.5
+    fill_opacity: float | None = None
+    bold: bool = False
+    italic: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,6 +100,228 @@ def _normalize_rect(rect: pymupdf.Rect) -> tuple[float, float, float, float]:
     return (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
 
 
+def _normalize_clip_rect(
+    clip_rect: tuple[float, float, float, float] | None,
+) -> pymupdf.Rect | None:
+    if clip_rect is None:
+        return None
+    x0, y0, x1, y1 = (
+        float(clip_rect[0]),
+        float(clip_rect[1]),
+        float(clip_rect[2]),
+        float(clip_rect[3]),
+    )
+    rect = pymupdf.Rect(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+    if rect.is_empty or rect.width < 1.0 or rect.height < 1.0:
+        return pymupdf.Rect()
+    return rect
+
+
+def _rects_intersect_inclusive(r: pymupdf.Rect, clip: pymupdf.Rect) -> bool:
+    """Return True if ``r`` overlaps ``clip``, including zero-width/zero-height lines."""
+    return (
+        float(r.x0) <= float(clip.x1)
+        and float(r.x1) >= float(clip.x0)
+        and float(r.y0) <= float(clip.y1)
+        and float(r.y1) >= float(clip.y0)
+    )
+
+
+def _pt_dist(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return math.hypot(b[0] - a[0], b[1] - a[1])
+
+
+def _append_unique_pt(
+    pts: list[tuple[float, float]],
+    pt: tuple[float, float],
+    tol: float = 0.25,
+) -> None:
+    if not pts or _pt_dist(pts[-1], pt) > tol:
+        pts.append(pt)
+
+
+def _sample_cubic_bezier(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    steps: int = 6,
+) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for i in range(1, steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        x = (
+            mt * mt * mt * p0[0]
+            + 3.0 * mt * mt * t * p1[0]
+            + 3.0 * mt * t * t * p2[0]
+            + t * t * t * p3[0]
+        )
+        y = (
+            mt * mt * mt * p0[1]
+            + 3.0 * mt * mt * t * p1[1]
+            + 3.0 * mt * t * t * p2[1]
+            + t * t * t * p3[1]
+        )
+        out.append((x, y))
+    return out
+
+
+def _is_axis_aligned_rect_points(pts: Sequence[tuple[float, float]], tol: float = 0.75) -> bool:
+    if len(pts) != 4:
+        return False
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    if (max_x - min_x) < 1.0 or (max_y - min_y) < 1.0:
+        return False
+    for i in range(4):
+        a = pts[i]
+        b = pts[(i + 1) % 4]
+        dx = abs(b[0] - a[0])
+        dy = abs(b[1] - a[1])
+        if dx > tol and dy > tol:
+            return False
+    return True
+
+
+def _extract_vector_geometry(
+    drawing: dict[str, object],
+    rect: pymupdf.Rect,
+) -> tuple[str, tuple[tuple[float, float], ...]]:
+    """Classify a PyMuPDF drawing into ``line``/``polyline``/``rect``/``polygon`` + points."""
+    raw_items = drawing.get("items")
+    items: list[object] = list(raw_items) if isinstance(raw_items, (list, tuple)) else []
+    if not items:
+        return ("rect", ())
+
+    if len(items) == 1:
+        first = items[0]
+        if isinstance(first, (list, tuple)) and len(first) >= 2:
+            op = first[0]
+            if op == "re":
+                return ("rect", ())
+            if op == "l" and len(first) >= 3:
+                p1, p2 = first[1], first[2]
+                return (
+                    "line",
+                    ((float(p1.x), float(p1.y)), (float(p2.x), float(p2.y))),
+                )
+            if op == "qu":
+                quad = first[1]
+                qpts = (
+                    (float(quad.ul.x), float(quad.ul.y)),
+                    (float(quad.ur.x), float(quad.ur.y)),
+                    (float(quad.lr.x), float(quad.lr.y)),
+                    (float(quad.ll.x), float(quad.ll.y)),
+                )
+                if _is_axis_aligned_rect_points(qpts):
+                    return ("rect", ())
+                return ("polygon", qpts)
+
+    pts: list[tuple[float, float]] = []
+    has_only_re = True
+    for item in items:
+        if not isinstance(item, (list, tuple)) or not item:
+            continue
+        op = item[0]
+        if op != "re":
+            has_only_re = False
+        if op == "l" and len(item) >= 3:
+            p1, p2 = item[1], item[2]
+            _append_unique_pt(pts, (float(p1.x), float(p1.y)))
+            _append_unique_pt(pts, (float(p2.x), float(p2.y)))
+        elif op == "c" and len(item) >= 5:
+            p0 = (float(item[1].x), float(item[1].y))
+            p1 = (float(item[2].x), float(item[2].y))
+            p2 = (float(item[3].x), float(item[3].y))
+            p3 = (float(item[4].x), float(item[4].y))
+            _append_unique_pt(pts, p0)
+            for sp in _sample_cubic_bezier(p0, p1, p2, p3):
+                _append_unique_pt(pts, sp)
+        elif op == "re" and len(item) >= 2:
+            r_it = pymupdf.Rect(item[1])
+            for corner in (
+                (float(r_it.x0), float(r_it.y0)),
+                (float(r_it.x1), float(r_it.y0)),
+                (float(r_it.x1), float(r_it.y1)),
+                (float(r_it.x0), float(r_it.y1)),
+            ):
+                _append_unique_pt(pts, corner)
+        elif op == "qu" and len(item) >= 2:
+            quad = item[1]
+            for corner in (
+                (float(quad.ul.x), float(quad.ul.y)),
+                (float(quad.ur.x), float(quad.ur.y)),
+                (float(quad.lr.x), float(quad.lr.y)),
+                (float(quad.ll.x), float(quad.ll.y)),
+            ):
+                _append_unique_pt(pts, corner)
+
+    if has_only_re:
+        return ("rect", ())
+    if len(pts) < 2:
+        if rect.width >= 1.0 and rect.height >= 1.0:
+            return ("rect", ())
+        return ("line", ((float(rect.x0), float(rect.y0)), (float(rect.x1), float(rect.y1))))
+
+    explicitly_closed = bool(drawing.get("closePath"))
+    has_fill = drawing.get("fill") is not None
+    ends_match = len(pts) >= 3 and _pt_dist(pts[0], pts[-1]) <= 1.0
+    if ends_match:
+        pts.pop()
+    is_closed = explicitly_closed or ends_match or (has_fill and len(pts) >= 3)
+
+    if len(pts) == 2 and not is_closed:
+        return ("line", (pts[0], pts[1]))
+    if is_closed and _is_axis_aligned_rect_points(pts):
+        return ("rect", ())
+    if is_closed and len(pts) >= 3:
+        return ("polygon", tuple(pts))
+    return ("polyline", tuple(pts))
+
+
+def extract_native_image_png(
+    doc: pymupdf.Document,
+    image_xref: int | None,
+    *,
+    page: pymupdf.Page | None = None,
+    fallback_rect: tuple[float, float, float, float] | None = None,
+) -> bytes | None:
+    """Extract a native PDF image to lossless PNG bytes without Qt dependencies."""
+    if image_xref and image_xref > 0:
+        try:
+            pix = pymupdf.Pixmap(doc, int(image_xref))
+            info = doc.extract_image(int(image_xref)) or {}
+            smask_xref = info.get("smask")
+            if isinstance(smask_xref, int) and smask_xref > 0:
+                try:
+                    mask_pix = pymupdf.Pixmap(doc, smask_xref)
+                    if pix.alpha:
+                        pix = pymupdf.Pixmap(pix, 0)
+                    if pix.colorspace is None or pix.n - pix.alpha not in (1, 3):
+                        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+                    pix = pymupdf.Pixmap(pix, mask_pix)
+                except (RuntimeError, ValueError, pymupdf.FileDataError):
+                    pass
+            if pix.colorspace is None or pix.n - pix.alpha not in (1, 3):
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            return bytes(pix.tobytes("png"))
+        except (pymupdf.FileDataError, RuntimeError, ValueError, KeyError):
+            pass
+
+    if page is not None and fallback_rect is not None:
+        clip = _normalize_clip_rect(fallback_rect)
+        if clip is not None and not clip.is_empty:
+            try:
+                pix = page.get_pixmap(clip=clip, dpi=200, alpha=False)
+                return bytes(pix.tobytes("png"))
+            except (RuntimeError, ValueError):
+                pass
+    return None
+
+
 def detect_native_page_objects(
     page: pymupdf.Page,
     *,
@@ -101,16 +330,27 @@ def detect_native_page_objects(
     include_annotations: bool = True,
     include_images: bool = True,
     include_vectors: bool = True,
+    clip_rect: tuple[float, float, float, float] | None = None,
     max_text: int = 250,
     max_annots: int = 200,
     max_images: int = 80,
     max_vectors: int = 120,
 ) -> list[NativePdfObject]:
-    """Detect pre-existing text blocks, annotations, images, and vector shapes on ``page``."""
+    """Detect pre-existing text blocks, annotations, images, and vector shapes on ``page``.
+
+    When ``clip_rect=(x0, y0, x1, y1)`` is given, detection is restricted strictly to
+    elements intersecting that page region.
+    """
+    clip = _normalize_clip_rect(clip_rect)
+    if clip_rect is not None and (clip is None or clip.is_empty):
+        return []
+
     detected: list[NativePdfObject] = []
 
     if include_text and max_text > 0:
-        data = page.get_text("dict") or {}
+        data = (
+            page.get_text("dict", clip=clip) if clip is not None else page.get_text("dict")
+        ) or {}
         text_count = 0
         for b_idx, block in enumerate(data.get("blocks", [])):
             if text_count >= max_text:
@@ -121,12 +361,29 @@ def detect_native_page_objects(
             font_sizes: list[float] = []
             color_rgb: tuple[float, float, float] = (0.0, 0.0, 0.0)
             first_color = True
+            bold_votes = 0
+            italic_votes = 0
+            span_count = 0
+            span_rects: list[pymupdf.Rect] = []
             for line in block.get("lines", []):
                 spans_txt: list[str] = []
                 for span in line.get("spans", []):
                     t = str(span.get("text", ""))
                     if t:
                         spans_txt.append(t)
+                        span_count += 1
+                        flags = int(span.get("flags", 0) or 0)
+                        if flags & 16:
+                            bold_votes += 1
+                        if flags & 2:
+                            italic_votes += 1
+                        sb = span.get("bbox")
+                        if sb and len(sb) == 4:
+                            span_rects.append(
+                                pymupdf.Rect(
+                                    float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])
+                                )
+                            )
                     fs = span.get("size")
                     if isinstance(fs, (int, float)) and fs > 0:
                         font_sizes.append(float(fs))
@@ -138,11 +395,20 @@ def detect_native_page_objects(
             full_text = "\n".join(lines_out).strip()
             if not full_text:
                 continue
-            bbox = block.get("bbox", (0.0, 0.0, 0.0, 0.0))
-            if len(bbox) != 4:
-                continue
-            r = pymupdf.Rect(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+            if span_rects:
+                r = pymupdf.Rect(span_rects[0])
+                for sr in span_rects[1:]:
+                    r |= sr
+            else:
+                bbox = block.get("bbox", (0.0, 0.0, 0.0, 0.0))
+                if len(bbox) != 4:
+                    continue
+                r = pymupdf.Rect(
+                    float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+                )
             if r.width < 1.0 or r.height < 1.0:
+                continue
+            if clip is not None and not _rects_intersect_inclusive(r, clip):
                 continue
             avg_fs = sum(font_sizes) / len(font_sizes) if font_sizes else 11.0
             detected.append(
@@ -154,10 +420,13 @@ def detect_native_page_objects(
                     text=full_text,
                     font_size=round(avg_fs, 2),
                     color=color_rgb,
+                    bold=(span_count > 0 and bold_votes * 2 >= span_count),
+                    italic=(span_count > 0 and italic_votes * 2 >= span_count),
                 )
             )
             text_count += 1
 
+    annot_rects: list[pymupdf.Rect] = []
     if include_annotations and max_annots > 0:
         annot_count = 0
         annots = page.annots()
@@ -168,6 +437,9 @@ def detect_native_page_objects(
                 r = pymupdf.Rect(annot.rect)
                 if r.width < 1.0 or r.height < 1.0:
                     continue
+                if clip is not None and not _rects_intersect_inclusive(r, clip):
+                    continue
+                annot_rects.append(r)
                 info = annot.info or {}
                 colors = annot.colors or {}
                 stroke = colors.get("stroke")
@@ -201,6 +473,8 @@ def detect_native_page_objects(
             r = pymupdf.Rect(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
             if r.width < 4.0 or r.height < 4.0:
                 continue
+            if clip is not None and not _rects_intersect_inclusive(r, clip):
+                continue
             xref_raw = img_info.get("xref", 0)
             xref_val = int(xref_raw) if isinstance(xref_raw, int) and xref_raw > 0 else None
             detected.append(
@@ -227,16 +501,50 @@ def detect_native_page_objects(
                 continue
             if r.width >= page.rect.width * 0.98 and r.height >= page.rect.height * 0.98:
                 continue
+            if clip is not None and not _rects_intersect_inclusive(r, clip):
+                continue
+            if annot_rects and any(
+                float(r.x0) >= float(ar.x0) - 1.0
+                and float(r.y0) >= float(ar.y0) - 1.0
+                and float(r.x1) <= float(ar.x1) + 1.0
+                and float(r.y1) <= float(ar.y1) + 1.0
+                for ar in annot_rects
+            ):
+                continue
             stroke = drawing.get("color")
             fill = drawing.get("fill")
+            fill_rgb = _int_color_to_rgb(fill) if fill is not None else None
+            if stroke is not None:
+                stroke_rgb = _int_color_to_rgb(stroke)
+            elif fill_rgb is not None:
+                stroke_rgb = fill_rgb
+            else:
+                stroke_rgb = (0.1, 0.1, 0.1)
+            raw_w = drawing.get("width")
+            line_w = (
+                max(0.5, min(20.0, float(raw_w)))
+                if isinstance(raw_w, (int, float)) and not isinstance(raw_w, bool) and raw_w > 0
+                else 1.5
+            )
+            raw_fill_op = drawing.get("fill_opacity")
+            fill_op = (
+                max(0.0, min(1.0, float(raw_fill_op)))
+                if isinstance(raw_fill_op, (int, float)) and not isinstance(raw_fill_op, bool)
+                else None
+            )
+            shape_kind, pts = _extract_vector_geometry(drawing, r)
             detected.append(
                 NativePdfObject(
                     obj_id=f"vec_{d_idx}",
                     page_number=page_number,
                     kind=NativeObjectKind.VECTOR,
                     rect=_normalize_rect(r),
-                    color=_int_color_to_rgb(stroke) if stroke else (0.1, 0.1, 0.1),
-                    fill_color=_int_color_to_rgb(fill) if fill else None,
+                    color=stroke_rgb,
+                    fill_color=fill_rgb,
+                    shape_kind=shape_kind,
+                    points=pts,
+                    line_width=round(line_w, 2),
+                    fill_opacity=fill_op,
                 )
             )
             vec_count += 1

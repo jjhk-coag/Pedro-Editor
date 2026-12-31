@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -109,6 +109,7 @@ from pedro_editor.core import (
     regular_polygon_points,
     resize_measurement_to_length,
 )
+from pedro_editor.core.native_objects import extract_native_image_png
 from pedro_editor.ui.color_picker_widget import DualColorControl, show_color_menu_with_recents
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.icons import get_icon
@@ -356,6 +357,7 @@ class PdfViewerTab(QWidget):
         self._native_objects_mode: bool = False
         self._selected_native_obj: NativePdfObject | None = None
         self._detected_native_objs: list[NativePdfObject] = []
+        self._last_native_clip_rect: tuple[float, float, float, float] | None = None
         self._quick_mode_buttons: dict[ViewerMode, QToolButton] = {}
         self._synced_mode_buttons: dict[ViewerMode, list[QToolButton]] = {}
         self._synced_action_buttons: list[tuple[QToolButton, str, str]] = []
@@ -1100,6 +1102,16 @@ class PdfViewerTab(QWidget):
         self._cursor_coords_lbl = QLabel("X: —  Y: —")
         self._cursor_coords_lbl.setProperty("muted", True)
         ds_l.addWidget(self._cursor_coords_lbl)
+        self._native_hint_lbl = QLabel("")
+        self._native_hint_lbl.setObjectName("nativeAreaHintLabel")
+        self._native_hint_lbl.setStyleSheet(
+            "QLabel#nativeAreaHintLabel {"
+            " color: #0891B2; font-weight: 600; padding: 1px 8px;"
+            " border: 1px solid rgba(8, 145, 178, 0.45); border-radius: 4px;"
+            " background: rgba(8, 145, 178, 0.10); }"
+        )
+        self._native_hint_lbl.setVisible(False)
+        ds_l.addWidget(self._native_hint_lbl)
         ds_l.addStretch(1)
 
         self._first_page_btn = QToolButton()
@@ -1648,35 +1660,47 @@ class PdfViewerTab(QWidget):
         ov_layout.addLayout(ov_btns)
         layout.addWidget(self._overlays_group)
 
-        # Detect & Copy Native PDF Object Inspector (read-only Beta)
+        # Detect & Convert Native PDF Object Inspector (area selection)
         self._native_edit_group = QGroupBox()
-        nat_form = QFormLayout(self._native_edit_group)
+        nat_v = QVBoxLayout(self._native_edit_group)
+        nat_v.setSpacing(6)
+        nat_form = QFormLayout()
+        nat_form.setSpacing(4)
+        self._native_count_title_lbl = QLabel()
+        self._native_count_lbl = QLabel("0")
+        self._native_kind_title_lbl = QLabel()
         self._native_kind_lbl = QLabel("—")
+        self._native_text_title_lbl = QLabel()
         self._native_text_edit = QPlainTextEdit()
         self._native_text_edit.setReadOnly(True)
-        self._native_text_edit.setFixedHeight(74)
+        self._native_text_edit.setFixedHeight(68)
+        self._native_font_title_lbl = QLabel()
         self._native_font_spin = QDoubleSpinBox()
         self._native_font_spin.setRange(5.0, 96.0)
         self._native_font_spin.setValue(11.0)
         self._native_font_spin.setSuffix(" pt")
         self._native_font_spin.setEnabled(False)
-        self._native_apply_btn = QPushButton()
-        self._native_apply_btn.setProperty("primary", True)
-        self._native_delete_btn = QPushButton()
-        self._native_restore_btn = QPushButton()
-        self._native_kind_title_lbl = QLabel()
-        self._native_text_title_lbl = QLabel()
-        self._native_font_title_lbl = QLabel()
+        nat_form.addRow(self._native_count_title_lbl, self._native_count_lbl)
         nat_form.addRow(self._native_kind_title_lbl, self._native_kind_lbl)
         nat_form.addRow(self._native_text_title_lbl, self._native_text_edit)
         nat_form.addRow(self._native_font_title_lbl, self._native_font_spin)
+        nat_v.addLayout(nat_form)
+
+        self._native_convert_all_btn = QPushButton()
+        self._native_convert_all_btn.setProperty("primary", True)
+        self._native_delete_btn = QPushButton()
+        self._native_convert_selected_btn = self._native_delete_btn
+        self._native_apply_btn = QPushButton()
+        self._native_restore_btn = QPushButton()
+        nat_v.addWidget(self._native_convert_all_btn)
+        nat_v.addWidget(self._native_delete_btn)
         nat_btns = QHBoxLayout()
+        nat_btns.setSpacing(6)
         nat_btns.addWidget(self._native_apply_btn)
-        nat_btns.addWidget(self._native_delete_btn)
         nat_btns.addWidget(self._native_restore_btn)
-        nat_form.addRow("", nat_btns)
+        nat_v.addLayout(nat_btns)
         self._native_edit_group.setVisible(False)
-        layout.addWidget(self._native_edit_group)
+        layout.insertWidget(0, self._native_edit_group)
 
         layout.addStretch(1)
         scroll.setWidget(container)
@@ -1735,6 +1759,9 @@ class PdfViewerTab(QWidget):
         self._flatten_item_comment_btn.clicked.connect(self.flatten_selected_element)
         self._flatten_item_measure_btn.clicked.connect(self.flatten_selected_element)
         self._flatten_selected_props_btn.clicked.connect(self.flatten_selected_element)
+        self._native_convert_all_btn.clicked.connect(
+            lambda: self.convert_native_objects_to_editable()
+        )
         self._native_apply_btn.clicked.connect(self._on_apply_native_edit)
         self._native_delete_btn.clicked.connect(self._on_delete_native_object)
         self._native_restore_btn.clicked.connect(self._on_restore_native_object)
@@ -1751,6 +1778,12 @@ class PdfViewerTab(QWidget):
         self._canvas.native_object_selected.connect(self._on_native_object_selected)
         self._canvas.native_object_changed.connect(self._on_native_object_changed)
         self._canvas.native_object_copy_requested.connect(self.copy_native_object_to_clipboard)
+        self._canvas.native_object_convert_requested.connect(self._on_native_object_convert)
+        self._canvas.native_object_context_menu_requested.connect(
+            self._on_native_object_context_menu
+        )
+        self._canvas.native_area_selected.connect(self._on_native_area_selected)
+        self._canvas.native_area_cancelled.connect(self._on_native_area_cancelled)
         self._recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
         self._send_to_menu.aboutToShow.connect(self._rebuild_send_to_menu)
         self._shapes_menu.aboutToShow.connect(self._rebuild_shapes_menu)
@@ -1994,12 +2027,15 @@ class PdfViewerTab(QWidget):
         self._flatten_item_measure_btn.setToolTip(self._t("viewer_flatten_item_tip"))
         self._flatten_selected_props_btn.setText(self._t("viewer_flatten_item"))
         self._native_edit_group.setTitle(self._t("native_edit_group"))
+        self._native_count_title_lbl.setText(self._t("native_field_count"))
         self._native_kind_title_lbl.setText(self._t("native_field_kind"))
         self._native_text_title_lbl.setText(self._t("native_field_text"))
         self._native_font_title_lbl.setText(self._t("native_field_font"))
+        self._native_convert_all_btn.setText(self._t("native_convert_all_btn"))
         self._native_apply_btn.setText(self._t("native_apply_btn"))
-        self._native_delete_btn.setText(self._t("native_delete_btn"))
-        self._native_restore_btn.setText(self._t("native_restore_btn"))
+        self._native_delete_btn.setText(self._t("native_convert_selected_btn"))
+        self._native_restore_btn.setText(self._t("native_clear_detected_btn"))
+        self._refresh_native_area_hint()
         for grp, key in self._ribbon_groups:
             grp.set_title(self._t(key))
         self._new_doc_tab_btn.setToolTip(self._t("viewer_new_doc_tab"))
@@ -3114,6 +3150,7 @@ class PdfViewerTab(QWidget):
         self._session.close()
         self._current_page_index = 0
         self._editing_target = None
+        self.clear_detected_native_objects()
         self._update_doc_controls()
         self._update_edit_mode_ui()
         self._refresh_doc_info()
@@ -3383,6 +3420,17 @@ class PdfViewerTab(QWidget):
             qbtn.blockSignals(True)
             qbtn.setChecked(qm is mode)
             qbtn.blockSignals(False)
+        is_nat_text = mode is ViewerMode.DETECT_TEXT_AREA
+        is_nat_obj = mode is ViewerMode.DETECT_OBJECTS_AREA
+        self._native_text_mode = is_nat_text
+        self._native_objects_mode = is_nat_obj
+        self._native_text_btn.blockSignals(True)
+        self._native_objects_btn.blockSignals(True)
+        self._native_text_btn.setChecked(is_nat_text)
+        self._native_objects_btn.setChecked(is_nat_obj)
+        self._native_text_btn.blockSignals(False)
+        self._native_objects_btn.blockSignals(False)
+        self._refresh_native_area_hint()
         if self._canvas._is_paint_mode(mode):
             self._sync_brush_controls()
 
@@ -4068,9 +4116,21 @@ class PdfViewerTab(QWidget):
                 group_id=red.group_id,
             )
         self._canvas.set_flattened_overlays(self._session.flattened_overlays_for_page(page_uid))
-        if self._native_text_mode or self._native_objects_mode:
-            self._refresh_native_objects()
+        cur_page_num = self._current_page_index + 1
+        if (
+            self._detected_native_objs
+            and self._detected_native_objs[0].page_number == cur_page_num
+        ):
+            self._canvas.set_native_objects(
+                self._detected_native_objs,
+                self._session.native_edits_for_page(page_uid),
+                region_rect=self._last_native_clip_rect,
+            )
         else:
+            self._detected_native_objs = []
+            self._selected_native_obj = None
+            self._last_native_clip_rect = None
+            self._native_edit_group.setVisible(False)
             self._canvas.clear_native_objects()
 
     def _sync_scale_controls(self, calibration: ScaleCalibration) -> None:
@@ -4700,47 +4760,165 @@ class PdfViewerTab(QWidget):
         """Enable or disable experimental native PDF object detection/editing."""
         self._experimental_native_enabled = bool(enabled)
         if not self._experimental_native_enabled:
-            self._native_text_mode = False
-            self._native_objects_mode = False
-            self._native_text_btn.blockSignals(True)
-            self._native_objects_btn.blockSignals(True)
-            self._native_text_btn.setChecked(False)
-            self._native_objects_btn.setChecked(False)
-            self._native_text_btn.blockSignals(False)
-            self._native_objects_btn.blockSignals(False)
-            self._selected_native_obj = None
-            self._native_edit_group.setVisible(False)
-            self._canvas.clear_native_objects()
+            self.clear_detected_native_objects()
+            if self._canvas.mode in (
+                ViewerMode.DETECT_TEXT_AREA,
+                ViewerMode.DETECT_OBJECTS_AREA,
+            ):
+                self.set_mode(ViewerMode.SELECT)
+
+    def _refresh_native_area_hint(self) -> None:
+        if not hasattr(self, "_native_hint_lbl"):
+            return
+        mode = self._canvas.mode
+        if mode is ViewerMode.DETECT_TEXT_AREA:
+            self._native_hint_lbl.setText(self._t("native_area_text_hint"))
+            self._native_hint_lbl.setVisible(True)
+        elif mode is ViewerMode.DETECT_OBJECTS_AREA:
+            self._native_hint_lbl.setText(self._t("native_area_objects_hint"))
+            self._native_hint_lbl.setVisible(True)
+        else:
+            self._native_hint_lbl.setVisible(False)
+
+    def clear_detected_native_objects(self) -> None:
+        """Clear detected area overlays, selection, and hide the native inspector."""
+        self._native_text_mode = False
+        self._native_objects_mode = False
+        self._native_text_btn.blockSignals(True)
+        self._native_objects_btn.blockSignals(True)
+        self._native_text_btn.setChecked(False)
+        self._native_objects_btn.setChecked(False)
+        self._native_text_btn.blockSignals(False)
+        self._native_objects_btn.blockSignals(False)
+        self._detected_native_objs = []
+        self._selected_native_obj = None
+        self._last_native_clip_rect = None
+        self._native_count_lbl.setText("0")
+        self._native_edit_group.setVisible(False)
+        self._canvas.clear_native_objects()
+        self._refresh_native_area_hint()
 
     def _on_native_mode_toggled(self, which: str, checked: bool) -> None:
         if checked and not self._experimental_native_enabled:
             self._experimental_native_enabled = True
-        if which == "text":
-            self._native_text_mode = checked
-        else:
-            self._native_objects_mode = checked
-        self._refresh_native_objects()
-
-    def _refresh_native_objects(self) -> None:
-        if (
-            self._session.page_count == 0
-            or (not self._native_text_mode and not self._native_objects_mode)
-        ):
+        if checked:
+            if which == "text":
+                self._native_text_mode = True
+                self._native_objects_mode = False
+                self._native_objects_btn.blockSignals(True)
+                self._native_objects_btn.setChecked(False)
+                self._native_objects_btn.blockSignals(False)
+                self.set_mode(ViewerMode.DETECT_TEXT_AREA)
+            else:
+                self._native_objects_mode = True
+                self._native_text_mode = False
+                self._native_text_btn.blockSignals(True)
+                self._native_text_btn.setChecked(False)
+                self._native_text_btn.blockSignals(False)
+                self.set_mode(ViewerMode.DETECT_OBJECTS_AREA)
+            # Do NOT dump whole-page overlays; wait for user to drag a rectangle.
             self._detected_native_objs = []
+            self._selected_native_obj = None
+            self._last_native_clip_rect = None
+            self._native_edit_group.setVisible(False)
             self._canvas.clear_native_objects()
-            return
+            self._refresh_native_area_hint()
+        else:
+            if which == "text":
+                self._native_text_mode = False
+            else:
+                self._native_objects_mode = False
+            if self._canvas.mode in (
+                ViewerMode.DETECT_TEXT_AREA,
+                ViewerMode.DETECT_OBJECTS_AREA,
+            ):
+                self.set_mode(ViewerMode.SELECT)
+            self._refresh_native_area_hint()
+
+    def _on_native_area_cancelled(self) -> None:
+        self._native_text_mode = False
+        self._native_objects_mode = False
+        self._native_text_btn.blockSignals(True)
+        self._native_objects_btn.blockSignals(True)
+        self._native_text_btn.setChecked(False)
+        self._native_objects_btn.setChecked(False)
+        self._native_text_btn.blockSignals(False)
+        self._native_objects_btn.blockSignals(False)
+        self.set_mode(ViewerMode.SELECT)
+
+    def detect_native_in_area(
+        self,
+        clip_rect: tuple[float, float, float, float],
+        *,
+        mode: ViewerMode | None = None,
+    ) -> list[NativePdfObject]:
+        """Detect native PDF text or objects strictly within ``clip_rect`` on the active page."""
+        if self._session.page_count == 0:
+            return []
+        active_mode = mode or self._canvas.mode
+        include_text = active_mode is ViewerMode.DETECT_TEXT_AREA
+        include_objects = active_mode is ViewerMode.DETECT_OBJECTS_AREA
+        if not include_text and not include_objects:
+            include_text = True
+            include_objects = True
         page = self._session.get_pymupdf_page(self._current_page_index)
         page_uid = self._session.page_uid_at(self._current_page_index)
         objs = detect_native_page_objects(
             page,
             page_number=self._current_page_index + 1,
-            include_text=self._native_text_mode,
-            include_annotations=self._native_objects_mode,
-            include_images=self._native_objects_mode,
-            include_vectors=self._native_objects_mode,
+            include_text=include_text,
+            include_annotations=include_objects,
+            include_images=include_objects,
+            include_vectors=include_objects,
+            clip_rect=clip_rect,
         )
+        self._last_native_clip_rect = clip_rect
         self._detected_native_objs = objs
-        self._canvas.set_native_objects(objs, self._session.native_edits_for_page(page_uid))
+        self._canvas.set_native_objects(
+            objs,
+            self._session.native_edits_for_page(page_uid),
+            region_rect=clip_rect,
+        )
+        self.set_mode(ViewerMode.SELECT)
+        if objs:
+            self._native_count_lbl.setText(self._format_native_summary(objs))
+            self._native_convert_all_btn.setEnabled(True)
+            self._on_native_object_selected(objs[0])
+            first_item = self._canvas._native_items.get(objs[0].obj_id)
+            if first_item is not None:
+                first_item.setSelected(True)
+            self._canvas.show_hud(
+                QPointF(clip_rect[0], clip_rect[1]),
+                self._t("native_area_found_hud").format(count=len(objs)),
+            )
+        else:
+            self._selected_native_obj = None
+            self._native_count_lbl.setText("0")
+            self._native_edit_group.setVisible(False)
+            self._canvas.show_hud(
+                QPointF(
+                    0.5 * (clip_rect[0] + clip_rect[2]),
+                    0.5 * (clip_rect[1] + clip_rect[3]),
+                ),
+                self._t("native_area_empty_hud"),
+            )
+        return objs
+
+    def _on_native_area_selected(self, mode: object, rect: object) -> None:
+        if not isinstance(rect, tuple) or len(rect) != 4:
+            return
+        clip = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+        vm = mode if isinstance(mode, ViewerMode) else None
+        self.detect_native_in_area(clip, mode=vm)
+
+    @staticmethod
+    def _format_native_summary(objs: Sequence[NativePdfObject]) -> str:
+        counts: dict[str, int] = {}
+        for o in objs:
+            key = o.kind.value.upper()
+            counts[key] = counts.get(key, 0) + 1
+        parts = ", ".join(f"{n} {k}" for k, n in counts.items())
+        return f"{len(objs)} ({parts})"
 
     def _on_native_object_selected(self, obj: object) -> None:
         if not isinstance(obj, NativePdfObject):
@@ -4748,7 +4926,14 @@ class PdfViewerTab(QWidget):
         self._selected_native_obj = obj
         page_uid = self._current_page_uid()
         existing = self._session.native_edits_for_page(page_uid).get(obj.obj_id)
-        self._native_kind_lbl.setText(obj.kind.value.upper())
+        if obj.kind is NativeObjectKind.VECTOR and obj.shape_kind:
+            self._native_kind_lbl.setText(f"{obj.kind.value.upper()} ({obj.shape_kind.upper()})")
+        elif obj.kind is NativeObjectKind.ANNOTATION and obj.annot_subtype:
+            self._native_kind_lbl.setText(f"{obj.kind.value.upper()} ({obj.annot_subtype})")
+        else:
+            self._native_kind_lbl.setText(obj.kind.value.upper())
+        if self._detected_native_objs:
+            self._native_count_lbl.setText(self._format_native_summary(self._detected_native_objs))
         shown_text = (
             existing.new_text
             if (existing is not None and existing.new_text is not None)
@@ -4761,6 +4946,8 @@ class PdfViewerTab(QWidget):
         is_text_like = obj.kind in (NativeObjectKind.TEXT, NativeObjectKind.ANNOTATION)
         self._native_text_edit.setEnabled(is_text_like)
         self._native_font_spin.setEnabled(obj.kind is NativeObjectKind.TEXT)
+        self._native_convert_all_btn.setEnabled(bool(self._detected_native_objs))
+        self._native_delete_btn.setEnabled(True)
         self._native_edit_group.setVisible(True)
         self.set_properties_visible(True)
 
@@ -4771,6 +4958,26 @@ class PdfViewerTab(QWidget):
         self._session.set_native_edit(self._current_page_uid(), edit)
         self._push_snapshot(before, "Move native object")
         self._update_save_button_label()
+
+    def _on_native_object_convert(self, obj: object) -> None:
+        if isinstance(obj, NativePdfObject):
+            self.clone_native_object_as_overlay(obj)
+
+    def _on_native_object_context_menu(self, global_pos: object, obj: object) -> None:
+        if not isinstance(global_pos, QPoint) or not isinstance(obj, NativePdfObject):
+            return
+        menu = QMenu(self)
+        act_one = menu.addAction(self._t("native_convert_selected_btn"))
+        act_one.triggered.connect(lambda: self.clone_native_object_as_overlay(obj))
+        if len(self._detected_native_objs) > 1:
+            act_all = menu.addAction(self._t("native_convert_all_btn"))
+            act_all.triggered.connect(lambda: self.convert_native_objects_to_editable())
+        act_clip = menu.addAction(self._t("native_apply_btn"))
+        act_clip.triggered.connect(lambda: self.copy_native_object_to_clipboard(obj))
+        menu.addSeparator()
+        act_clear = menu.addAction(self._t("native_clear_detected_btn"))
+        act_clear.triggered.connect(self.clear_detected_native_objects)
+        menu.exec(global_pos)
 
     def copy_native_object_to_clipboard(self, obj: NativePdfObject | None = None) -> bool:
         """Copy detected native PDF text or extracted image to the system clipboard."""
@@ -4785,12 +4992,21 @@ class PdfViewerTab(QWidget):
             if not txt:
                 return False
             cb.setText(txt)
-        elif target.kind is NativeObjectKind.IMAGE and target.image_xref and self._session.doc:
+        elif target.kind is NativeObjectKind.IMAGE and self._session.doc:
             try:
                 from PySide6.QtGui import QImage as _QImg
 
-                img_dict = self._session.doc.extract_image(target.image_xref)
-                raw = img_dict.get("image") if img_dict else None
+                page = (
+                    self._session.get_pymupdf_page(self._current_page_index)
+                    if self._session.page_count > 0
+                    else None
+                )
+                raw = extract_native_image_png(
+                    self._session.doc,
+                    target.image_xref,
+                    page=page,
+                    fallback_rect=target.rect,
+                )
                 if not raw:
                     return False
                 qimg = _QImg.fromData(raw)
@@ -4808,65 +5024,240 @@ class PdfViewerTab(QWidget):
         )
         return True
 
-    def clone_native_object_as_overlay(self, obj: NativePdfObject | None = None) -> int | None:
-        """Clone a detected native PDF object into an editable Pedro-Editor overlay."""
-        target = obj if obj is not None else self._selected_native_obj
-        if target is None or self._session.page_count == 0:
+    def _build_editable_from_native(
+        self,
+        target: NativePdfObject,
+    ) -> tuple[str, AnnotationSpec | StampSpec] | None:
+        """Convert a detected ``NativePdfObject`` into an editable AnnotationSpec or StampSpec."""
+        if self._session.page_count == 0:
             return None
         x0, y0, x1, y1 = target.rect
-        w, h = max(24.0, x1 - x0), max(18.0, y1 - y0)
         page_num = self._current_page_index + 1
-        uid: int | None = None
-        if target.kind in (NativeObjectKind.TEXT, NativeObjectKind.ANNOTATION):
-            uid = self.add_annotation(
+
+        if target.kind is NativeObjectKind.TEXT:
+            w = max(12.0, x1 - x0)
+            h = max(10.0, y1 - y0)
+            return (
+                "annotation",
                 AnnotationSpec(
                     page_number=page_num,
                     kind=AnnotationKind.TEXT,
-                    x=x0 + 8.0,
-                    y=y0 + 8.0,
+                    x=x0,
+                    y=y0,
                     width=w,
                     height=h,
                     text=target.text or "",
-                    font_size=max(8.0, target.font_size),
+                    font_size=max(5.0, float(target.font_size)),
+                    bold=bool(target.bold),
+                    italic=bool(target.italic),
                     color=target.color,
-                )
+                    bg_opacity=0.0,
+                ),
             )
-        elif target.kind is NativeObjectKind.IMAGE and target.image_xref and self._session.doc:
-            try:
-                img_dict = self._session.doc.extract_image(target.image_xref)
-                raw = img_dict.get("image") if img_dict else None
-                if raw:
-                    img_path = self._session.store_clipboard_image(bytes(raw))
-                    uid = self.add_stamp(
-                        StampSpec(
-                            kind=StampKind.IMAGE,
-                            image_path=img_path,
-                            placement=StampPlacement(
-                                page_number=page_num, x=x0 + 8.0, y=y0 + 8.0, width=w, height=h
-                            ),
-                        )
-                    )
-            except Exception:
-                return None
-        else:
-            uid = self.add_annotation(
+
+        if target.kind is NativeObjectKind.ANNOTATION:
+            is_sticky = target.annot_subtype.lower() == "text"
+            w = max(120.0 if is_sticky else 16.0, x1 - x0)
+            h = max(32.0 if is_sticky else 14.0, y1 - y0)
+            if target.text:
+                text_color = (0.12, 0.12, 0.15) if is_sticky else target.color
+                fill_col = (
+                    (target.fill_color or target.color) if is_sticky else target.fill_color
+                )
+                return (
+                    "annotation",
+                    AnnotationSpec(
+                        page_number=page_num,
+                        kind=AnnotationKind.TEXT,
+                        x=x0,
+                        y=y0,
+                        width=w,
+                        height=h,
+                        text=target.text,
+                        font_size=max(8.0, float(target.font_size)),
+                        color=text_color,
+                        fill_color=fill_col,
+                        bg_opacity=0.88 if fill_col is not None else 0.0,
+                    ),
+                )
+            return (
+                "annotation",
                 AnnotationSpec(
                     page_number=page_num,
                     kind=AnnotationKind.RECT,
-                    x=x0 + 8.0,
-                    y=y0 + 8.0,
+                    x=x0,
+                    y=y0,
+                    width=w,
+                    height=h,
+                    text="",
+                    color=target.color,
+                    fill_color=target.fill_color,
+                    bg_opacity=0.35 if target.fill_color is not None else 0.0,
+                    line_width=max(1.0, float(target.line_width)),
+                ),
+            )
+
+        if target.kind is NativeObjectKind.IMAGE and self._session.doc is not None:
+            page = self._session.get_pymupdf_page(self._current_page_index)
+            png_bytes = extract_native_image_png(
+                self._session.doc,
+                target.image_xref,
+                page=page,
+                fallback_rect=target.rect,
+            )
+            if not png_bytes:
+                return None
+            img_path = self._session.store_clipboard_image(png_bytes)
+            w = max(8.0, x1 - x0)
+            h = max(8.0, y1 - y0)
+            return (
+                "stamp",
+                StampSpec(
+                    kind=StampKind.IMAGE,
+                    image_path=img_path,
+                    placement=StampPlacement(
+                        page_number=page_num,
+                        x=x0,
+                        y=y0,
+                        width=w,
+                        height=h,
+                        opacity=1.0,
+                    ),
+                ),
+            )
+
+        if target.kind is NativeObjectKind.VECTOR:
+            w = max(4.0, x1 - x0)
+            h = max(4.0, y1 - y0)
+            lw = max(0.5, float(target.line_width))
+            pts = tuple(Point2D(float(px), float(py)) for px, py in target.points)
+            fill_bg_op = (
+                (float(target.fill_opacity) if target.fill_opacity is not None else 1.0)
+                if target.fill_color is not None
+                else 0.0
+            )
+            if target.shape_kind == "line" and len(pts) == 2:
+                return (
+                    "annotation",
+                    AnnotationSpec(
+                        page_number=page_num,
+                        kind=AnnotationKind.LINE,
+                        x=x0,
+                        y=y0,
+                        width=w,
+                        height=h,
+                        points=pts,
+                        color=target.color,
+                        line_width=lw,
+                    ),
+                )
+            if target.shape_kind == "polyline" and len(pts) >= 2:
+                return (
+                    "annotation",
+                    AnnotationSpec(
+                        page_number=page_num,
+                        kind=AnnotationKind.POLYLINE,
+                        x=x0,
+                        y=y0,
+                        width=w,
+                        height=h,
+                        points=pts,
+                        color=target.color,
+                        line_width=lw,
+                    ),
+                )
+            if target.shape_kind == "polygon" and len(pts) >= 3:
+                return (
+                    "annotation",
+                    AnnotationSpec(
+                        page_number=page_num,
+                        kind=AnnotationKind.POLYGON,
+                        x=x0,
+                        y=y0,
+                        width=w,
+                        height=h,
+                        points=pts,
+                        color=target.color,
+                        fill_color=target.fill_color,
+                        bg_opacity=fill_bg_op,
+                        line_width=lw,
+                    ),
+                )
+            return (
+                "annotation",
+                AnnotationSpec(
+                    page_number=page_num,
+                    kind=AnnotationKind.RECT,
+                    x=x0,
+                    y=y0,
                     width=w,
                     height=h,
                     color=target.color,
-                    line_width=1.5,
-                )
+                    fill_color=target.fill_color,
+                    bg_opacity=fill_bg_op,
+                    line_width=lw,
+                ),
             )
-        if uid is not None:
-            self._canvas.show_hud(
-                QPointF(x0 + 8.0, y0 + 8.0),
-                self._t("native_cloned_hud"),
-            )
-        return uid
+        return None
+
+    def convert_native_objects_to_editable(
+        self,
+        objects: Sequence[NativePdfObject] | None = None,
+        *,
+        clear_detected: bool = True,
+    ) -> list[tuple[str, int]]:
+        """Convert detected native PDF objects into real editable Pedro-Editor overlays."""
+        targets = list(objects) if objects is not None else list(self._detected_native_objs)
+        if not targets or self._session.page_count == 0:
+            return []
+        built: list[tuple[str, AnnotationSpec | StampSpec]] = []
+        for obj in targets:
+            spec_pair = self._build_editable_from_native(obj)
+            if spec_pair is not None:
+                built.append(spec_pair)
+        if not built:
+            return []
+
+        before = self._session.capture_snapshot()
+        page_uid = self._session.page_uid_at(self._current_page_index)
+        created_keys: list[tuple[str, int]] = []
+        for kind, spec in built:
+            if kind == "annotation" and isinstance(spec, AnnotationSpec):
+                entry_a = self._session.add_annotation(page_uid, spec)
+                created_keys.append(("annotation", entry_a.uid))
+            elif kind == "stamp" and isinstance(spec, StampSpec):
+                entry_s = self._session.add_stamp(page_uid, spec)
+                created_keys.append(("stamp", entry_s.uid))
+        if not created_keys:
+            return []
+
+        self._push_snapshot(before, "Convert detected PDF objects")
+        if clear_detected:
+            self.clear_detected_native_objects()
+        self._reload_current_page_overlays()
+        self.set_mode(ViewerMode.SELECT)
+        self._canvas.select_overlays(created_keys)
+        self._sync_properties_target(created_keys[0][0], created_keys[0][1], open_dock=True)
+        self._refresh_overlays_list()
+        self._update_save_button_label()
+        self._refresh_doc_info()
+
+        first_rect = targets[0].rect
+        hud_msg = (
+            self._t("native_cloned_hud")
+            if len(created_keys) == 1
+            else self._t("native_cloned_many_hud").format(count=len(created_keys))
+        )
+        self._canvas.show_hud(QPointF(first_rect[0], first_rect[1]), hud_msg)
+        return created_keys
+
+    def clone_native_object_as_overlay(self, obj: NativePdfObject | None = None) -> int | None:
+        """Clone a single detected native PDF object into an editable Pedro-Editor overlay."""
+        target = obj if obj is not None else self._selected_native_obj
+        if target is None or self._session.page_count == 0:
+            return None
+        created = self.convert_native_objects_to_editable([target], clear_detected=True)
+        return created[0][1] if created else None
 
     def _on_apply_native_edit(self) -> None:
         self.copy_native_object_to_clipboard()
@@ -4875,8 +5266,7 @@ class PdfViewerTab(QWidget):
         self.clone_native_object_as_overlay()
 
     def _on_restore_native_object(self) -> None:
-        self._selected_native_obj = None
-        self._native_edit_group.setVisible(False)
+        self.clear_detected_native_objects()
 
     def new_blank_document(
         self,
