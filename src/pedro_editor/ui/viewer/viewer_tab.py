@@ -28,6 +28,7 @@ from PySide6.QtGui import (
     QDragMoveEvent,
     QDropEvent,
     QImage,
+    QKeyEvent,
     QKeySequence,
     QMouseEvent,
     QPainter,
@@ -1638,9 +1639,6 @@ class PdfViewerTab(QWidget):
         self._undo_stack.canUndoChanged.connect(self._undo_btn.setEnabled)
         self._undo_stack.canRedoChanged.connect(self._redo_btn.setEnabled)
 
-        esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        esc_shortcut.activated.connect(self._canvas.cancel_active_interactions)
         QShortcut(QKeySequence.StandardKey.Open, self, self._on_open_clicked)
         QShortcut(QKeySequence.StandardKey.Save, self, self._on_save_clicked)
         QShortcut(QKeySequence("Ctrl+0"), self, self._canvas.fit_page)
@@ -5725,6 +5723,14 @@ class PdfViewerTab(QWidget):
             self._on_error(message)
         else:
             QMessageBox.warning(self, self._t("error_title"), message)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self._canvas.finish_inline_text_edit()
+            if self._canvas.cancel_active_interactions():
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self.close_all_documents()
