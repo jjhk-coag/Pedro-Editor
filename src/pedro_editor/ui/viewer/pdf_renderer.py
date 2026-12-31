@@ -31,7 +31,7 @@ except Exception:  # pragma: no cover - fallback if QtPdf is missing
     QPdfDocumentRenderOptions = None  # type: ignore[assignment,misc]
     HAS_QTPDF = False
 
-MAX_VIEWPORT_BITMAP_SIDE = 2560
+MAX_VIEWPORT_BITMAP_SIDE = 3072
 
 
 @dataclass(frozen=True)
@@ -172,19 +172,20 @@ class _PdfViewportWorker(QObject):
             if qdoc is not None:
                 scaled_w = max(clip_x + clip_w, round(req.page_width_pt * eff_scale))
                 scaled_h = max(clip_y + clip_h, round(req.page_height_pt * eff_scale))
-                opts = QPdfDocumentRenderOptions()
-                opts.setRotation(_qtpdf_rotation(req.rotation_delta))  # type: ignore[arg-type]
-                opts.setRenderFlags(
-                    QPdfDocumentRenderOptions.RenderFlag.Annotations
-                    | QPdfDocumentRenderOptions.RenderFlag.OptimizedForLcd
-                )
-                opts.setScaledSize(QSize(scaled_w, scaled_h))
-                opts.setScaledClipRect(QRect(clip_x, clip_y, clip_w, clip_h))
-                img = qdoc.render(  # type: ignore[attr-defined]
-                    req.source_page_index, QSize(clip_w, clip_h), opts
-                )
-                if isinstance(img, QImage) and not img.isNull():
-                    return (actual_rect, img)
+                if scaled_w <= 300_000 and scaled_h <= 300_000:
+                    opts = QPdfDocumentRenderOptions()
+                    opts.setRotation(_qtpdf_rotation(req.rotation_delta))  # type: ignore[arg-type]
+                    opts.setRenderFlags(
+                        QPdfDocumentRenderOptions.RenderFlag.Annotations
+                        | QPdfDocumentRenderOptions.RenderFlag.OptimizedForLcd
+                    )
+                    opts.setScaledSize(QSize(scaled_w, scaled_h))
+                    opts.setScaledClipRect(QRect(clip_x, clip_y, clip_w, clip_h))
+                    img = qdoc.render(  # type: ignore[attr-defined]
+                        req.source_page_index, QSize(clip_w, clip_h), opts
+                    )
+                    if isinstance(img, QImage) and not img.isNull():
+                        return (actual_rect, img)
 
         # Fallback: PyMuPDF DisplayList (for >128MB files or if QtPdf cannot load)
         mu_entry = self._mupdf_docs.get(req.doc_key)

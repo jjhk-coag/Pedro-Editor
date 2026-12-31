@@ -394,6 +394,10 @@ class MainWindow(QMainWindow):
     def _on_escape_backstage(self) -> None:
         if hasattr(self, "_main_stack") and self._main_stack.currentIndex() == 1:
             self.close_backstage()
+            return
+        if hasattr(self, "_viewer_tab"):
+            self._viewer_tab._canvas.finish_inline_text_edit()
+            self._viewer_tab._canvas.cancel_active_interactions()
 
     def open_backstage(self, section: int = 0) -> None:
         """Show the PDF-XChange 'File' Backstage view synced with current session state."""
