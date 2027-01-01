@@ -690,6 +690,7 @@ def _draw_rounded_rect_path(
     radius: float,
     *,
     bubble_tail: bool = False,
+    tail_target_x: float | None = None,
 ) -> None:
     """Trace a closed rounded rectangle (optionally with a bottom speech-bubble tail)."""
     x0, y0, x1, y1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
@@ -731,12 +732,21 @@ def _draw_rounded_rect_path(
 
     if bubble_tail:
         cx = 0.5 * (x0 + x1)
-        max_tail_w = max(1.5, (w - 2.0 * r) * 0.4)
+        max_tail_w = max(1.5, (w - 2.0 * r) * 0.35)
         tail_w = min(5.0, max_tail_w)
         tail_h = min(6.0, max(3.5, h * 0.35))
-        p_t1 = pymupdf.Point(cx + tail_w, y1)
-        p_tip = pymupdf.Point(cx, y1 + tail_h)
-        p_t2 = pymupdf.Point(cx - tail_w, y1)
+        min_bx = x0 + r + tail_w + 1.0
+        max_bx = x1 - r - tail_w - 1.0
+        if tail_target_x is not None and min_bx <= max_bx:
+            base_x = min(max(tail_target_x, min_bx), max_bx)
+            lean = max(-tail_w * 0.9, min(tail_w * 0.9, (tail_target_x - base_x) * 0.25))
+            tip_x = base_x + lean
+        else:
+            base_x = cx
+            tip_x = cx
+        p_t1 = pymupdf.Point(base_x + tail_w, y1)
+        p_tip = pymupdf.Point(tip_x, y1 + tail_h)
+        p_t2 = pymupdf.Point(base_x - tail_w, y1)
         shape.draw_line(p_br_e, p_t1)
         shape.draw_line(p_t1, p_tip)
         shape.draw_line(p_tip, p_t2)
@@ -767,6 +777,7 @@ def _draw_shape_contour(
     label_shape: LabelShape,
     *,
     is_inner_double: bool = False,
+    tail_target_x: float | None = None,
 ) -> None:
     """Trace ``label_shape`` contour for ``rect`` onto ``shape``."""
     x0, y0, x1, y1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
@@ -796,7 +807,13 @@ def _draw_shape_contour(
         shape.draw_polyline(pts)
     elif label_shape is LabelShape.BUBBLE:
         radius = min(5.0, w * 0.22, h * 0.35)
-        _draw_rounded_rect_path(shape, rect, radius, bubble_tail=not is_inner_double)
+        _draw_rounded_rect_path(
+            shape,
+            rect,
+            radius,
+            bubble_tail=not is_inner_double,
+            tail_target_x=tail_target_x,
+        )
 
 
 def _draw_styled_box(
@@ -812,6 +829,7 @@ def _draw_styled_box(
     border_color: tuple[float, float, float],
     opacity: float,
     morph: tuple[pymupdf.Point, pymupdf.Matrix] | None = None,
+    tail_target_x: float | None = None,
 ) -> None:
     """Draw a styled container background and border onto ``page`` using vector shapes."""
     if label_shape is LabelShape.NONE:
@@ -884,7 +902,7 @@ def _draw_styled_box(
 
     # Closed container shapes: RECT, ROUNDED, PILL, HEXAGON, BUBBLE.
     if has_fill:
-        _draw_shape_contour(shape, rect, label_shape)
+        _draw_shape_contour(shape, rect, label_shape, tail_target_x=tail_target_x)
         shape.finish(
             color=None,
             fill=bg_color,
@@ -897,7 +915,7 @@ def _draw_styled_box(
         if border_style is LabelBorderStyle.DOUBLE:
             gap = max(2.2, border_width * 1.6)
             stroke_w = max(0.6, border_width * 0.65)
-            _draw_shape_contour(shape, rect, label_shape)
+            _draw_shape_contour(shape, rect, label_shape, tail_target_x=tail_target_x)
             shape.finish(
                 color=border_color,
                 fill=None,
@@ -929,7 +947,7 @@ def _draw_styled_box(
         else:
             dashes = _border_dash_spec(border_style, border_width)
             line_cap = 1 if border_style is LabelBorderStyle.DOTTED else 0
-            _draw_shape_contour(shape, rect, label_shape)
+            _draw_shape_contour(shape, rect, label_shape, tail_target_x=tail_target_x)
             shape.finish(
                 color=border_color,
                 fill=None,
@@ -1078,6 +1096,11 @@ def _draw_styled_pdf_label(
             leader_shape.commit()
 
     # 2) Styled container background and border.
+    tail_target_x: float | None = None
+    if style.shape is LabelShape.BUBBLE:
+        rad_a = math.radians(angle_deg)
+        ca_a, sa_a = math.cos(rad_a), math.sin(rad_a)
+        tail_target_x = cx + (anchor_x - cx) * ca_a + (anchor_y - cy) * sa_a
     _draw_styled_box(
         page,
         rect,
@@ -1090,6 +1113,7 @@ def _draw_styled_pdf_label(
         border_color=eff_border_color,
         opacity=style.opacity,
         morph=morph,
+        tail_target_x=tail_target_x,
     )
 
     # 3) Centered Unicode text lines.

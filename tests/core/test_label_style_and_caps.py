@@ -694,3 +694,124 @@ class TestAnnotationCapsAndCaptionsPdfExport:
         with pymupdf.open(out) as doc:
             # TEXT (1) + CALLOUT (1) + CALLOUT leader (1) = 3 annotations
             assert len(list(doc[0].annots() or [])) == 3
+
+    def test_rect_solid_text_custom_border_color_and_no_bg_export(self, tmp_path: Path) -> None:
+        # Verify RECT+SOLID TEXT honors custom red border_color on black text and bg_enabled=False.
+        backdrop = tmp_path / "rect_backdrop.pdf"
+        doc = pymupdf.open()
+        page = doc.new_page(width=420, height=220)
+        page.draw_rect(pymupdf.Rect(220, 40, 380, 140), color=None, fill=(0.2, 0.55, 0.9))
+        doc.save(backdrop)
+        doc.close()
+
+        out = tmp_path / "rect_custom_out.pdf"
+        specs = [
+            AnnotationSpec(
+                page_number=1,
+                kind=AnnotationKind.TEXT,
+                x=40,
+                y=50,
+                width=140,
+                height=50,
+                text="Black text",
+                color=(0.0, 0.0, 0.0),
+                line_width=2.5,
+                label_style=LabelStyle(
+                    shape=LabelShape.RECT,
+                    border_style=LabelBorderStyle.SOLID,
+                    border_color=(0.95, 0.05, 0.05),
+                ),
+            ),
+            AnnotationSpec(
+                page_number=1,
+                kind=AnnotationKind.TEXT,
+                x=230,
+                y=50,
+                width=140,
+                height=50,
+                text="No bg",
+                color=(0.0, 0.0, 0.0),
+                bg_opacity=0.9,
+                line_width=1.5,
+                label_style=LabelStyle(
+                    shape=LabelShape.RECT,
+                    border_style=LabelBorderStyle.SOLID,
+                    bg_enabled=False,
+                ),
+            ),
+        ]
+        res = apply_annotations(backdrop, out, specs)
+        assert res.status is OperationStatus.SUCCESS
+
+        # Top border of first TEXT box must render strongly red pixels (not black spec.color).
+        top_border = _render_clip_rgb(out, clip=(50, 48, 170, 53))
+        red_pixels = int(
+            np.count_nonzero(
+                (top_border[:, :, 0] > 180)
+                & (top_border[:, :, 1] < 80)
+                & (top_border[:, :, 2] < 80)
+            )
+        )
+        assert red_pixels > 40
+
+        # Lower interior of second TEXT box (bg_enabled=False) must show the blue backdrop through.
+        interior = _render_clip_rgb(out, clip=(280, 78, 355, 95))
+        mean_rgb = interior.mean(axis=(0, 1))
+        assert mean_rgb[2] > mean_rgb[0] + 100.0
+
+    def test_bubble_tail_aims_toward_anchor_when_offset(self, tmp_path: Path) -> None:
+        src = _create_blank_pdf(tmp_path / "bubble_src.pdf", width=460, height=260)
+        out_right = tmp_path / "bubble_right.pdf"
+        out_left = tmp_path / "bubble_left.pdf"
+
+        # Anchor at (200, 180). Displace box right (+90, -50) -> tail should shift toward left edge.
+        apply_measurements(
+            src,
+            out_right,
+            [
+                MeasurementSpec(
+                    page_number=1,
+                    kind=MeasurementKind.DISTANCE,
+                    points=(Point2D(120, 180), Point2D(280, 180)),
+                    comment="Bubble offset right",
+                    label_style=LabelStyle(
+                        shape=LabelShape.BUBBLE,
+                        offset_x=90.0,
+                        offset_y=-50.0,
+                        show_leader=False,
+                    ),
+                )
+            ],
+        )
+        # Displace box left (-90, -50) -> tail should shift toward right edge.
+        apply_measurements(
+            src,
+            out_left,
+            [
+                MeasurementSpec(
+                    page_number=1,
+                    kind=MeasurementKind.DISTANCE,
+                    points=(Point2D(120, 180), Point2D(280, 180)),
+                    comment="Bubble offset left",
+                    label_style=LabelStyle(
+                        shape=LabelShape.BUBBLE,
+                        offset_x=-90.0,
+                        offset_y=-50.0,
+                        show_leader=False,
+                    ),
+                )
+            ],
+        )
+
+        # Box bottom edge is at y1 = anchor_y - 6.0 + offset_y = 124.0; tail protrudes to y=130.0.
+        # For offset_x=+90, box center is x=290 (~[232, 348]); tail must aim left, not center.
+        left_zone = _render_clip_rgb(out_right, clip=(230, 125, 270, 132))
+        center_zone = _render_clip_rgb(out_right, clip=(282, 125, 298, 132))
+        assert int(np.count_nonzero(np.any(left_zone != 255, axis=2))) > 15
+        assert int(np.count_nonzero(np.any(center_zone != 255, axis=2))) == 0
+
+        # For offset_x=-90, box center is x=110 (~[52, 168]); tail must aim right, not center.
+        right_zone = _render_clip_rgb(out_left, clip=(130, 125, 170, 132))
+        center_zone_l = _render_clip_rgb(out_left, clip=(102, 125, 118, 132))
+        assert int(np.count_nonzero(np.any(right_zone != 255, axis=2))) > 15
+        assert int(np.count_nonzero(np.any(center_zone_l != 255, axis=2))) == 0

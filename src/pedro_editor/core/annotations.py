@@ -240,10 +240,12 @@ def _line_caption_anchor(points: Sequence[Point2D]) -> tuple[float, float]:
 
 
 def _has_custom_box_style(style: LabelStyle) -> bool:
-    """Return True when ``style`` requests a non-default container shape or border style."""
+    """Return True when ``style`` customizes shape, border style/color, or disables fill."""
     return (
         style.shape is not LabelShape.RECT
         or style.border_style is not LabelBorderStyle.SOLID
+        or style.border_color is not None
+        or not style.bg_enabled
     )
 
 
