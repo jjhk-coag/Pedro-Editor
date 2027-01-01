@@ -1496,12 +1496,16 @@ class SelectableMeasurementItem(QGraphicsObject):
     def shape(self) -> QPainterPath:  # noqa: N802
         """Return a widened stroke path plus label rect and active handles while selected."""
         inv = self._inv_zoom()
+        stroke_w = max(16.0 * inv, self._spec.line_width + 12.0 * inv)
         stroker = QPainterPathStroker()
-        stroker.setWidth(max(10.0 * inv, self._spec.line_width + 8.0 * inv))
+        stroker.setWidth(stroke_w)
         stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
         stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         hit = stroker.createStroke(self._geometry_path)
         hit.setFillRule(Qt.FillRule.WindingFill)
+        if hit.isEmpty() and self._spec.points:
+            p0 = self._spec.points[0]
+            hit = _unite_ellipse(hit, QPointF(p0.x, p0.y), stroke_w * 0.5, stroke_w * 0.5)
         hit = _unite_rect(hit, self._label_rect)
         if self._spec.kind is MeasurementKind.AREA:
             area_path = QPainterPath(self._geometry_path)
@@ -2450,7 +2454,7 @@ class TransformableAnnotationItem(QGraphicsObject):
                 r = r.united(QRectF(rp.x() - 2.0, rp.y() - 2.0, 4.0, 4.0))
         if self._spec.kind is AnnotationKind.CALLOUT and self._spec.anchor is not None:
             r = r.united(QRectF(self._spec.anchor.x - 4.0, self._spec.anchor.y - 4.0, 8.0, 8.0))
-        pad = max(16.0, (_HANDLE_HIT_HALF + 10.0) * inv)
+        pad = max(16.0, self._spec.line_width * 0.5 + 8.0 * inv, (_HANDLE_HIT_HALF + 10.0) * inv)
         return r.adjusted(-pad, -pad, pad, pad)
 
     def shape(self) -> QPainterPath:  # noqa: N802
@@ -2474,20 +2478,25 @@ class TransformableAnnotationItem(QGraphicsObject):
             stroke_path = QPainterPath(QPointF(s.points[0].x, s.points[0].y))
             for pt in s.points[1:]:
                 stroke_path.lineTo(QPointF(pt.x, pt.y))
+            stroke_w = max(16.0 * inv, s.line_width + 12.0 * inv)
             stroker = QPainterPathStroker()
-            stroker.setWidth(max(12.0 * inv, s.line_width + 8.0 * inv))
+            stroker.setWidth(stroke_w)
             stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
             stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             stroked = stroker.createStroke(stroke_path)
             stroked.setFillRule(Qt.FillRule.WindingFill)
-            path = _unite_path(path, stroked)
+            if stroked.isEmpty():
+                p0 = s.points[0]
+                path = _unite_ellipse(path, QPointF(p0.x, p0.y), stroke_w * 0.5, stroke_w * 0.5)
+            else:
+                path = _unite_path(path, stroked)
         elif s.kind in (AnnotationKind.POLYGON, AnnotationKind.CLOUD) and len(s.points) >= 3:
             poly_path = QPainterPath()
             poly_path.setFillRule(Qt.FillRule.WindingFill)
             poly_path.addPolygon(QPolygonF([QPointF(p.x, p.y) for p in s.points]))
             poly_path.closeSubpath()
             stroker = QPainterPathStroker()
-            stroker.setWidth(max(8.0 * inv, s.line_width + 6.0 * inv))
+            stroker.setWidth(max(14.0 * inv, s.line_width + 10.0 * inv))
             stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
             stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             path = _unite_path(path, poly_path)
@@ -2495,7 +2504,29 @@ class TransformableAnnotationItem(QGraphicsObject):
         elif self._is_rotatable_box():
             path.addPolygon(QPolygonF(self._rotated_corners()))
         else:
-            path.addRect(self._box_rect())
+            rect = self._box_rect()
+            if s.kind in (AnnotationKind.UNDERLINE, AnnotationKind.STRIKETHROUGH):
+                min_h = 14.0 * inv
+                if rect.height() < min_h:
+                    y_mid = (
+                        rect.bottom() - 1.5
+                        if s.kind is AnnotationKind.UNDERLINE
+                        else rect.center().y()
+                    )
+                    rect = QRectF(rect.left(), y_mid - min_h * 0.5, rect.width(), min_h)
+            path.addRect(rect)
+        if s.kind is AnnotationKind.CALLOUT and s.anchor is not None:
+            leader = QPainterPath(QPointF(s.anchor.x, s.anchor.y))
+            leader.lineTo(self._box_rect().center())
+            leader_stroker = QPainterPathStroker()
+            leader_stroker.setWidth(max(14.0 * inv, s.line_width + 10.0 * inv))
+            leader_stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
+            leader_stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            leader_hit = leader_stroker.createStroke(leader)
+            if not leader_hit.isEmpty():
+                path = _unite_path(path, leader_hit)
+            else:
+                path = _unite_ellipse(path, QPointF(s.anchor.x, s.anchor.y), 7.0 * inv, 7.0 * inv)
         if self.isSelected() and not self._locked:
             hh = _HANDLE_HIT_HALF * inv
             if self._is_vertex_editable():
@@ -2863,7 +2894,7 @@ class TransformableAnnotationItem(QGraphicsObject):
             else:
                 new_hover = "anchor"
                 self.setCursor(Qt.CursorShape.CrossCursor)
-        elif self.isSelected():
+        elif self.isSelected() and not self._locked:
             self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
             self.unsetCursor()

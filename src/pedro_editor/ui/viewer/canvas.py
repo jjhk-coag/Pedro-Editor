@@ -14,6 +14,7 @@ from pathlib import Path
 import pymupdf
 from PySide6.QtCore import (
     QObject,
+    QPoint,
     QPointF,
     QRectF,
     QRunnable,
@@ -25,6 +26,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QContextMenuEvent,
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
@@ -378,6 +380,10 @@ class _PaintLayerItem(QGraphicsItem):
 
     def boundingRect(self) -> QRectF:  # noqa: N802
         return self._page_rect
+
+    def shape(self) -> QPainterPath:  # noqa: N802
+        """Return an empty hit path so the paint layer never swallows overlay hit-tests."""
+        return QPainterPath()
 
     def paint(  # noqa: N802
         self,
@@ -1816,7 +1822,10 @@ class PdfCanvasView(QGraphicsView):
         """Switch active tool mode and update cursor/drag behavior."""
         if mode != self._mode:
             self.cancel_draft()
+            self._abort_active_paint_stroke()
         self._mode = mode
+        if not self._is_paint_mode(mode):
+            self._update_brush_cursor(None)
         self._apply_mode_cursor()
 
     def set_calibration(self, calibration: ScaleCalibration) -> None:
@@ -2399,10 +2408,24 @@ class PdfCanvasView(QGraphicsView):
 
     def select_overlay(self, kind: str, uid: int) -> None:
         """Select a single overlay item programmatically by ``kind`` and ``uid``."""
-        self._scene.clearSelection()
-        item = self._get_overlay_item(kind, uid)
-        if item is not None:
-            item.setSelected(True)
+        self._syncing_selection = True
+        try:
+            self._scene.clearSelection()
+            item = self._get_overlay_item(kind, uid)
+            if item is not None:
+                item.setSelected(True)
+        finally:
+            self._syncing_selection = False
+        self._ensure_group_siblings_selected()
+        keys = self.selected_overlay_keys()
+        if (kind, uid) in keys and keys[0] != (kind, uid):
+            keys.remove((kind, uid))
+            keys.insert(0, (kind, uid))
+        self.selection_changed_keys.emit(keys)
+        if keys:
+            self.element_selected.emit(keys[0][0], keys[0][1])
+        else:
+            self.selection_cleared.emit()
 
     def select_overlays(self, keys: Sequence[tuple[str, int]]) -> None:
         """Select multiple overlay items programmatically by ``(kind, uid)`` pairs."""
@@ -2422,30 +2445,34 @@ class PdfCanvasView(QGraphicsView):
         else:
             self.selection_cleared.emit()
 
-    def _on_scene_selection_changed(self) -> None:
-        if self._syncing_selection:
-            return
+    def _ensure_group_siblings_selected(self) -> None:
         selected = self._scene.selectedItems()
-        # Synchronized group selection: selecting one member selects all sharing group_id
         selected_gids: set[int] = set()
         for item in selected:
             gid = getattr(item, "group_id", None)
             if isinstance(gid, int):
                 selected_gids.add(gid)
-        if selected_gids:
-            self._syncing_selection = True
-            try:
-                for store in (
-                    self._measurement_items,
-                    self._stamp_items,
-                    self._annotation_items,
-                    self._redaction_items,
-                ):
-                    for ov in store.values():
-                        if getattr(ov, "group_id", None) in selected_gids and not ov.isSelected():
-                            ov.setSelected(True)
-            finally:
-                self._syncing_selection = False
+        if not selected_gids:
+            return
+        self._syncing_selection = True
+        try:
+            for store in (
+                self._measurement_items,
+                self._stamp_items,
+                self._annotation_items,
+                self._redaction_items,
+            ):
+                for ov in store.values():
+                    if getattr(ov, "group_id", None) in selected_gids and not ov.isSelected():
+                        ov.setSelected(True)
+        finally:
+            self._syncing_selection = False
+
+    def _on_scene_selection_changed(self) -> None:
+        if self._syncing_selection:
+            return
+        # Synchronized group selection: selecting one member selects all sharing group_id
+        self._ensure_group_siblings_selected()
 
         keys = self.selected_overlay_keys()
         self.selection_changed_keys.emit(keys)
@@ -2453,6 +2480,124 @@ class PdfCanvasView(QGraphicsView):
             self.element_selected.emit(keys[0][0], keys[0][1])
         else:
             self.selection_cleared.emit()
+
+    def _overlay_hit_at(self, vp_pos: QPoint) -> QGraphicsItem | None:
+        """Return the topmost live selectable overlay or native item under ``vp_pos``."""
+        for raw_item in self.items(vp_pos):
+            cur: QGraphicsItem | None = raw_item
+            while cur is not None:
+                if isinstance(cur, NativeObjectOverlayItem):
+                    if self._native_items.get(cur.native_obj.obj_id) is cur:
+                        return cur
+                    break
+                data = cur.data(0)
+                if (
+                    isinstance(data, tuple)
+                    and len(data) == 2
+                    and isinstance(data[0], str)
+                    and isinstance(data[1], int)
+                ):
+                    if self._get_overlay_item(data[0], data[1]) is cur:
+                        return cur
+                    break
+                cur = cur.parentItem()
+        return None
+
+    def _has_active_overlay_drag(self) -> bool:
+        grabber = self._scene.mouseGrabberItem()
+        if grabber is not None and callable(getattr(grabber, "cancel_active_interaction", None)):
+            return True
+        for store in (
+            self._measurement_items,
+            self._stamp_items,
+            self._annotation_items,
+            self._redaction_items,
+        ):
+            for ov in store.values():
+                if (
+                    getattr(ov, "_dragging_body", False)
+                    or getattr(ov, "_active_handle", None) is not None
+                    or getattr(ov, "_active_vertex", None) is not None
+                    or getattr(ov, "_active_edge", None) is not None
+                    or getattr(ov, "_rotating", False)
+                ):
+                    return True
+        return False
+
+    def _abort_active_paint_stroke(self) -> bool:
+        if not self._painting_active:
+            return False
+        self._spray_timer.stop()
+        self._painting_active = False
+        self._paint_eraser_dirty = False
+        self._paint_last_pt = None
+        self._paint_active_samples = []
+        self._paint_active_dots = []
+        if self._paint_pre_stroke_strokes is not None:
+            self._paint_strokes = list(self._paint_pre_stroke_strokes)
+            self._paint_pre_stroke_strokes = None
+        if self._paint_item is not None:
+            self._paint_item.set_strokes(self._paint_strokes, active=None)
+        return True
+
+    def _switch_to_select_mode(self) -> None:
+        if self._mode is ViewerMode.SELECT:
+            return
+        was_native_area = self._mode in (
+            ViewerMode.DETECT_TEXT_AREA,
+            ViewerMode.DETECT_OBJECTS_AREA,
+        )
+        self.set_mode(ViewerMode.SELECT)
+        if was_native_area:
+            self.native_area_cancelled.emit()
+        self.mode_shortcut_requested.emit(ViewerMode.SELECT)
+
+    def _select_and_open_context_menu(
+        self,
+        hit_item: QGraphicsItem,
+        global_pos: QPoint,
+    ) -> bool:
+        """Switch to SELECT, select ``hit_item`` (preserving multi-selection), and open menu."""
+        if isinstance(hit_item, NativeObjectOverlayItem):
+            self._switch_to_select_mode()
+            if not hit_item.isSelected():
+                self._scene.clearSelection()
+                hit_item.setSelected(True)
+            self._on_native_item_selected(hit_item.native_obj)
+            self.viewport().update()
+            self.native_object_context_menu_requested.emit(
+                global_pos,
+                hit_item.native_obj,
+            )
+            return True
+
+        data = hit_item.data(0)
+        if not (
+            isinstance(data, tuple)
+            and len(data) == 2
+            and isinstance(data[0], str)
+            and isinstance(data[1], int)
+        ):
+            return False
+        kind, uid = data
+        self.finish_inline_text_edit()
+        self._switch_to_select_mode()
+        was_selected = hit_item.isSelected()
+        if not was_selected:
+            self.select_overlay(kind, uid)
+        else:
+            self._ensure_group_siblings_selected()
+        keys = self.selected_overlay_keys()
+        if (kind, uid) in keys and keys[0] != (kind, uid):
+            keys.remove((kind, uid))
+            keys.insert(0, (kind, uid))
+        if not keys:
+            return False
+        if was_selected:
+            self.element_selected.emit(kind, uid)
+        self.viewport().update()
+        self.context_menu_requested.emit(global_pos, keys)
+        return True
 
     # ------------------------------------------------------------------
     # Drafting helpers
@@ -2536,18 +2681,11 @@ class PdfCanvasView(QGraphicsView):
             self.cancel_draft()
             cancelled = True
 
-        if self._painting_active:
-            self._spray_timer.stop()
-            self._painting_active = False
-            self._paint_last_pt = None
-            self._paint_active_samples = []
-            self._paint_active_dots = []
-            if self._paint_pre_stroke_strokes is not None:
-                self._paint_strokes = list(self._paint_pre_stroke_strokes)
-                self._paint_pre_stroke_strokes = None
-            if self._paint_item is not None:
-                self._paint_item.set_strokes(self._paint_strokes, active=None)
+        if self._abort_active_paint_stroke():
             cancelled = True
+
+        if not self._is_paint_mode(self._mode):
+            self._update_brush_cursor(None)
 
         if self._middle_panning:
             self._middle_panning = False
@@ -2750,6 +2888,13 @@ class PdfCanvasView(QGraphicsView):
             self._scene.addItem(dot)
             self._draft_preview_items.append(dot)
 
+    def _can_finish_multipoint_draft(self) -> bool:
+        if self._mode in (ViewerMode.POLYLINE, ViewerMode.POLYLINE_SHAPE):
+            return len(self._draft_points) >= 2
+        if self._mode in (ViewerMode.AREA, ViewerMode.POLYGON_FREE):
+            return len(self._draft_points) >= 3
+        return False
+
     def _finish_draft(self) -> None:
         if self._mode is ViewerMode.POLYLINE and len(self._draft_points) >= 2:
             spec = MeasurementSpec(
@@ -2891,6 +3036,15 @@ class PdfCanvasView(QGraphicsView):
                 return
         super().wheelEvent(event)
 
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802
+        """Consume Qt context-menu events so they never bubble to the parent QMainWindow."""
+        if (
+            self._inline_text_item is not None
+            and self._inline_text_item in self.items(event.pos())
+        ):
+            super().contextMenuEvent(event)
+        event.accept()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Handle selection, panning, calibration picking, drafting, and stamp placement."""
         if event.button() == Qt.MouseButton.MiddleButton:
@@ -2900,40 +3054,87 @@ class PdfCanvasView(QGraphicsView):
             event.accept()
             return
 
-        if self._mode in (ViewerMode.SELECT, ViewerMode.PAN):
-            if event.button() == Qt.MouseButton.RightButton and self._mode is ViewerMode.SELECT:
-                hit_item = self.itemAt(event.position().toPoint())
-                if isinstance(hit_item, NativeObjectOverlayItem):
-                    hit_item.setSelected(True)
-                    self._on_native_item_selected(hit_item.native_obj)
-                    self.native_object_context_menu_requested.emit(
-                        event.globalPosition().toPoint(),
-                        hit_item.native_obj,
-                    )
-                    event.accept()
-                    return
-                if hit_item is not None:
-                    data = hit_item.data(0)
-                    if (
-                        isinstance(data, tuple)
-                        and len(data) == 2
-                        and isinstance(data[0], str)
-                        and isinstance(data[1], int)
-                    ) and not hit_item.isSelected():
-                        self.select_overlay(data[0], data[1])
+        if event.button() == Qt.MouseButton.RightButton:
+            vp_pos = event.position().toPoint()
+            global_pos = event.globalPosition().toPoint()
+
+            # 1. Cancel any active drag/stroke/grab before handling idle right-click.
+            if self._middle_panning or self._has_active_overlay_drag():
+                self.cancel_active_interactions()
+                event.accept()
+                return
+            if self._painting_active or self._pencil_drawing:
+                self._abort_active_paint_stroke()
+                self.cancel_draft()
+                event.accept()
+                return
+            if self._shape_dragging or self._highlight_drawing:
+                self.cancel_draft()
+                event.accept()
+                return
+            if self._native_area_dragging:
+                self.cancel_active_interactions()
+                event.accept()
+                return
+
+            # 2. Multi-point draft in progress: valid finish creates & selects the new object;
+            #    too-few-points draft cancels cleanly without getting stuck.
+            if self._mode in (
+                ViewerMode.POLYLINE,
+                ViewerMode.AREA,
+                ViewerMode.POLYLINE_SHAPE,
+                ViewerMode.POLYGON_FREE,
+            ) and self._draft_points:
+                if self._can_finish_multipoint_draft():
+                    self._finish_draft()
+                else:
+                    self.cancel_draft()
+                event.accept()
+                return
+
+            # 3. Any other 2/3-click mode mid-draft: cancel the incomplete draft cleanly.
+            if self._draft_points:
+                self.cancel_draft()
+                event.accept()
+                return
+
+            # 4. In SELECT mode, keep native editing context menu inside active inline text box.
+            if (
+                self._mode is ViewerMode.SELECT
+                and self._inline_text_item is not None
+                and self._inline_text_item in self.items(vp_pos)
+            ):
+                super().mousePressEvent(event)
+                return
+
+            # 5. Idle right-click in ANY mode: hit-test live overlays and native items,
+            #    switch cleanly to SELECT, select object, sync Properties, and open options menu.
+            hit_item = self._overlay_hit_at(vp_pos)
+            if hit_item is not None:
+                self._select_and_open_context_menu(hit_item, global_pos)
+                event.accept()
+                return
+
+            # 6. Idle right-click on empty page/background.
+            if self._mode is ViewerMode.SELECT:
                 keys = self.selected_overlay_keys()
                 if keys:
-                    self.context_menu_requested.emit(event.globalPosition().toPoint(), keys)
-                    event.accept()
-                    return
+                    self.context_menu_requested.emit(global_pos, keys)
+                event.accept()
+                return
+            if self._mode in (ViewerMode.DETECT_TEXT_AREA, ViewerMode.DETECT_OBJECTS_AREA):
+                self.cancel_active_interactions()
+                event.accept()
+                return
+            self.cancel_draft()
+            event.accept()
+            return
+
+        if self._mode in (ViewerMode.SELECT, ViewerMode.PAN):
             super().mousePressEvent(event)
             return
 
         if self._mode in (ViewerMode.DETECT_TEXT_AREA, ViewerMode.DETECT_OBJECTS_AREA):
-            if event.button() == Qt.MouseButton.RightButton:
-                self.cancel_active_interactions()
-                event.accept()
-                return
             if event.button() == Qt.MouseButton.LeftButton:
                 pt_area = self._clamp_scene_point_to_page(
                     self.mapToScene(event.position().toPoint())
@@ -2945,20 +3146,6 @@ class PdfCanvasView(QGraphicsView):
                 event.accept()
                 return
             super().mousePressEvent(event)
-            return
-
-        if event.button() == Qt.MouseButton.RightButton:
-            if self._mode in (
-                ViewerMode.POLYLINE,
-                ViewerMode.AREA,
-                ViewerMode.POLYLINE_SHAPE,
-                ViewerMode.POLYGON_FREE,
-            ) and self._draft_points:
-                self._finish_draft()
-                event.accept()
-                return
-            self.cancel_draft()
-            event.accept()
             return
 
         if event.button() != Qt.MouseButton.LeftButton:
@@ -3648,7 +3835,8 @@ class PdfCanvasView(QGraphicsView):
             )
             and self._draft_points
         ):
-            self._finish_draft()
+            if self._can_finish_multipoint_draft():
+                self._finish_draft()
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
@@ -3714,7 +3902,10 @@ class PdfCanvasView(QGraphicsView):
             )
             and self._draft_points
         ):
-            self._finish_draft()
+            if self._can_finish_multipoint_draft():
+                self._finish_draft()
+            else:
+                self.cancel_draft()
             event.accept()
             return
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self._scene.selectedItems():
