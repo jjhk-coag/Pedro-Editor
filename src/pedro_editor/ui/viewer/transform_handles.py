@@ -37,9 +37,14 @@ from pedro_editor.core.annotations import (
     AnnotationSpec,
     TextAlign,
     build_revision_cloud_points,
+    effective_line_caps,
     regular_polygon_points,
 )
 from pedro_editor.core.measure import (
+    LabelBorderStyle,
+    LabelShape,
+    LabelStyle,
+    LineEndStyle,
     LineStyle,
     MeasurementKind,
     MeasurementSpec,
@@ -1270,14 +1275,20 @@ class SelectableMeasurementItem(QGraphicsObject):
 
         self._active_vertex: int | None = None
         self._active_edge: str | None = None
+        self._active_handle: str | None = None
         self._hovered_handle: tuple[str, int] | None = None
         self._rotating: bool = False
         self._dragging_body: bool = False
+        self._dragging_label: bool = False
         self._drag_start_scene = QPointF()
         self._initial_points: tuple[Point2D, ...] = spec.points
         self._initial_rect_tuple: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
         self._initial_center = QPointF()
         self._initial_rot_angle = 0.0
+        self._initial_label_offset: tuple[float, float] = (
+            float(spec.label_style.offset_x),
+            float(spec.label_style.offset_y),
+        )
         self._initial_spec = spec
         self._callbacks = InteractionCallbacks()
         self._spec_dirty_during_drag = False
@@ -1315,24 +1326,32 @@ class SelectableMeasurementItem(QGraphicsObject):
             self._callbacks.hide_hud()
 
     def cancel_active_interaction(self) -> bool:
-        """Abort an active drag/vertex/edge/rotate and restore the pre-drag spec."""
+        """Abort an active drag/vertex/edge/rotate/label interaction and restore pre-drag spec."""
         if (
             self._active_vertex is None
             and self._active_edge is None
+            and self._active_handle is None
             and not self._rotating
             and not self._dragging_body
+            and not self._dragging_label
         ):
             return False
         self._active_vertex = None
         self._active_edge = None
+        self._active_handle = None
         self._rotating = False
         self._dragging_body = False
+        self._dragging_label = False
         self._spec_dirty_during_drag = False
         self.update_spec(self._initial_spec)
         self.spec_preview.emit(self._uid, self._initial_spec)
         if self._group_id is not None and self._callbacks.clear_group_delta is not None:
             self._callbacks.clear_group_delta(self._group_id)
         self._clear_feedback()
+        if self.isSelected() and not self._locked:
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+        else:
+            self.unsetCursor()
         with contextlib.suppress(RuntimeError):
             self.ungrabMouse()
         return True
@@ -1399,13 +1418,22 @@ class SelectableMeasurementItem(QGraphicsObject):
             my = (p0.y + p1.y) * 0.5
             dx, dy = p1.x - p0.x, p1.y - p0.y
             length = math.hypot(dx, dy)
+            offset = _ROTATE_OFFSET * inv
+            ls = self._spec.label_style
+            if (
+                not self._label_rect.isEmpty()
+                and math.hypot(ls.offset_x, ls.offset_y) <= _LEADER_THRESHOLD_PT
+            ):
+                offset = max(
+                    offset,
+                    self._label_rect.height() + 6.0 + (_ROTATE_HIT_RADIUS + 4.0) * inv,
+                )
             if length > 1e-6:
                 nx, ny = -dy / length, dx / length
                 if ny > 0.0:
                     nx, ny = -nx, -ny
-                offset = _ROTATE_OFFSET * inv
                 return QPointF(mx + nx * offset, my + ny * offset)
-            return QPointF(mx, my - _ROTATE_OFFSET * inv)
+            return QPointF(mx, my - offset)
         return QPointF(
             self._geom_rect.center().x(),
             self._geom_rect.top() - _ROTATE_OFFSET * inv,
@@ -1436,17 +1464,32 @@ class SelectableMeasurementItem(QGraphicsObject):
         if self._spec.kind is MeasurementKind.ANGLE:
             return QPointF(pts[1].x, pts[1].y)
         if self._spec.kind is MeasurementKind.POLYLINE:
+            if len(pts) == 2:
+                return QPointF(0.5 * (pts[0].x + pts[1].x), 0.5 * (pts[0].y + pts[1].y))
             mid = pts[len(pts) // 2]
             return QPointF(mid.x, mid.y)
         cx = sum(p.x for p in pts) / len(pts)
         cy = sum(p.y for p in pts) / len(pts)
         return QPointF(cx, cy)
 
+    def _label_angle_deg(self) -> float:
+        if not self._spec.label_style.align_with_line:
+            return 0.0
+        if self._spec.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE):
+            return _primary_polyline_angle_deg(self._spec.points)
+        return 0.0
+
+    def _hit_test_label(self, pos: QPointF) -> bool:
+        if not self._label_text or self._label_rect.isEmpty():
+            return False
+        return _point_in_rotated_rect(pos, self._label_rect, self._label_angle_deg())
+
     def _rebuild_geometry(self) -> None:
         self.prepareGeometryChange()
         spec = self._spec
         pts = spec.points
         inv = self._inv_zoom()
+        style = spec.label_style
 
         path = QPainterPath(QPointF(pts[0].x, pts[0].y))
         for pt in pts[1:]:
@@ -1457,29 +1500,50 @@ class SelectableMeasurementItem(QGraphicsObject):
         self._geom_rect = path.boundingRect()
 
         value = evaluate_measurement(spec)
-        base_label = (
-            spec.label_override if spec.label_override is not None else value.formatted
-        )
-        if spec.comment and spec.comment.strip():
-            self._label_text = f"{base_label}\n{spec.comment.strip()}"
+        comment = spec.comment.strip() if spec.comment and spec.comment.strip() else ""
+        if style.show_value:
+            base_label = (
+                spec.label_override if spec.label_override is not None else value.formatted
+            )
+            self._label_text = f"{base_label}\n{comment}" if comment else base_label
         else:
-            self._label_text = base_label
+            self._label_text = comment
 
-        fm = QFontMetricsF(self._font)
-        lines = self._label_text.splitlines() or [self._label_text]
-        tw = max(fm.horizontalAdvance(line) for line in lines)
-        th = fm.lineSpacing() * len(lines)
-        pad_x, pad_y = 6.0, 3.0
+        self._font = _label_font_from_style(style)
         anchor = self._anchor_point()
-        self._label_rect = QRectF(
-            anchor.x() - tw * 0.5 - pad_x,
-            anchor.y() - th - 6.0 - pad_y,
-            tw + pad_x * 2.0,
-            th + pad_y * 2.0,
-        )
+        eff_angle = self._label_angle_deg()
+        if self._label_text:
+            self._label_rect = _compute_styled_label_rect(
+                self._label_text,
+                anchor,
+                style,
+                angle_deg=eff_angle,
+            )
+        else:
+            self._label_rect = QRectF()
 
-        bounds = self._geom_rect.united(self._label_rect)
-        pad_side = max(8.0, spec.line_width + 6.0, (_HANDLE_HIT_HALF + 6.0) * inv)
+        bounds = QRectF(self._geom_rect)
+        if not self._label_rect.isEmpty():
+            extra_bottom = 8.0 if style.shape is LabelShape.BUBBLE else 0.0
+            label_poly = _rotated_rect_polygon(
+                self._label_rect, eff_angle, extra_bottom=extra_bottom
+            )
+            bounds = bounds.united(label_poly.boundingRect())
+            if (
+                style.show_leader
+                and math.hypot(style.offset_x, style.offset_y) > _LEADER_THRESHOLD_PT
+            ):
+                bounds = bounds.united(
+                    QRectF(anchor.x() - 4.0, anchor.y() - 4.0, 8.0, 8.0)
+                )
+
+        rot_pt = self._rotate_handle_pos()
+        rot_pad = (_ROTATE_HIT_RADIUS + 6.0) * inv
+        bounds = bounds.united(
+            QRectF(rot_pt.x() - rot_pad, rot_pt.y() - rot_pad, rot_pad * 2.0, rot_pad * 2.0)
+        )
+        cap_pad = max(10.0, spec.line_width * 6.5)
+        pad_side = max(cap_pad, (_HANDLE_HIT_HALF + 6.0) * inv)
         pad_top = max(pad_side, (_ROTATE_OFFSET + _ROTATE_HIT_RADIUS + 8.0) * inv)
         self._bounds = bounds.adjusted(-pad_side, -pad_top, pad_side, pad_side)
         self.update()
@@ -1506,7 +1570,25 @@ class SelectableMeasurementItem(QGraphicsObject):
         if hit.isEmpty() and self._spec.points:
             p0 = self._spec.points[0]
             hit = _unite_ellipse(hit, QPointF(p0.x, p0.y), stroke_w * 0.5, stroke_w * 0.5)
-        hit = _unite_rect(hit, self._label_rect)
+        if not self._label_rect.isEmpty():
+            eff_angle = self._label_angle_deg()
+            lbl_path = QPainterPath()
+            lbl_path.addPolygon(_rotated_rect_polygon(self._label_rect, eff_angle))
+            lbl_path.closeSubpath()
+            hit = _unite_path(hit, lbl_path)
+            style = self._spec.label_style
+            if (
+                style.show_leader
+                and math.hypot(style.offset_x, style.offset_y) > _LEADER_THRESHOLD_PT
+            ):
+                anchor = self._anchor_point()
+                exit_pt = _leader_box_exit_point(anchor, self._label_rect, eff_angle)
+                if exit_pt is not None:
+                    leader_p = QPainterPath(anchor)
+                    leader_p.lineTo(exit_pt)
+                    l_stroker = QPainterPathStroker()
+                    l_stroker.setWidth(max(6.0 * inv, 4.0))
+                    hit = _unite_path(hit, l_stroker.createStroke(leader_p))
         if self._spec.kind is MeasurementKind.AREA:
             area_path = QPainterPath(self._geometry_path)
             area_path.setFillRule(Qt.FillRule.WindingFill)
@@ -1541,7 +1623,7 @@ class SelectableMeasurementItem(QGraphicsObject):
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        """Paint geometry, vertex markers, label callout, and selection transform handles."""
+        """Paint geometry, end caps, styled label callout, and selection transform handles."""
         _ = (option, widget)
         spec = self._spec
         r, g, b = (round(c * 255) for c in spec.color)
@@ -1596,6 +1678,61 @@ class SelectableMeasurementItem(QGraphicsObject):
                         span -= 360.0
                     arc_rect = QRectF(pv.x - arc_r, pv.y - arc_r, arc_r * 2.0, arc_r * 2.0)
                     painter.drawArc(arc_rect, round(a1 * 16.0), round(span * 16.0))
+
+        # End caps for DISTANCE and POLYLINE measurements.
+        if (
+            spec.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE)
+            and len(spec.points) >= 2
+            and spec.end_cap is not LineEndStyle.NONE
+        ):
+            start_ref, end_ref = _polyline_end_neighbors(spec.points)
+            if start_ref is not None:
+                _draw_line_cap(
+                    painter,
+                    QPointF(spec.points[0].x, spec.points[0].y),
+                    QPointF(start_ref.x, start_ref.y),
+                    spec.end_cap,
+                    stroke_color,
+                    spec.line_width,
+                )
+            if end_ref is not None:
+                _draw_line_cap(
+                    painter,
+                    QPointF(spec.points[-1].x, spec.points[-1].y),
+                    QPointF(end_ref.x, end_ref.y),
+                    spec.end_cap,
+                    stroke_color,
+                    spec.line_width,
+                )
+
+        if not selected:
+            marker_pts: Sequence[Point2D]
+            if spec.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE):
+                marker_pts = spec.points[1:-1] if len(spec.points) > 2 else ()
+            else:
+                marker_pts = spec.points
+            if marker_pts:
+                marker_pen = QPen(QColor(255, 255, 255), 1.0)
+                marker_pen.setCosmetic(True)
+                painter.setPen(marker_pen)
+                painter.setBrush(QBrush(stroke_color))
+                radius = 3.0 * inv
+                for pt in marker_pts:
+                    painter.drawEllipse(QPointF(pt.x, pt.y), radius, radius)
+
+        # Styled label callout (painted below handles when selected so handles stay unobstructed).
+        if self._label_text and not self._label_rect.isEmpty():
+            _draw_styled_label(
+                painter,
+                self._label_rect,
+                self._label_text,
+                spec.label_style,
+                spec.color,
+                selected=selected,
+                angle_deg=self._label_angle_deg(),
+                anchor_pt=self._anchor_point(),
+                show_leader=spec.label_style.show_leader,
+            )
 
         if selected:
             handle_color = QColor(120, 120, 120) if self._locked else QColor(25, 118, 210)
@@ -1665,28 +1802,9 @@ class SelectableMeasurementItem(QGraphicsObject):
                             ]
                         )
                         painter.drawPolygon(diamond)
-        else:
-            marker_pen = QPen(QColor(255, 255, 255), 1.0)
-            marker_pen.setCosmetic(True)
-            painter.setPen(marker_pen)
-            painter.setBrush(QBrush(stroke_color))
-            radius = 3.0 * inv
-            for pt in spec.points:
-                painter.drawEllipse(QPointF(pt.x, pt.y), radius, radius)
-
-        # Label callout
-        bg_pen = QPen(QColor(25, 118, 210) if selected else stroke_color, 1.6 if selected else 1.0)
-        bg_pen.setCosmetic(True)
-        painter.setPen(bg_pen)
-        painter.setBrush(QBrush(QColor(255, 255, 240, 238)))
-        painter.drawRect(self._label_rect)
-
-        painter.setFont(self._font)
-        painter.setPen(QPen(stroke_color))
-        painter.drawText(self._label_rect, Qt.AlignmentFlag.AlignCenter, self._label_text)
 
     def hoverMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
-        """Update cursor shape and hover highlight for vertex/edge/rotate handles."""
+        """Update cursor shape and hover highlight for vertex/edge/rotate handles and label."""
         hit = self._hit_test_handle(event.pos())
         if hit is not None:
             kind, idx = hit
@@ -1699,6 +1817,8 @@ class SelectableMeasurementItem(QGraphicsObject):
                 )
             else:
                 self.setCursor(Qt.CursorShape.CrossCursor)
+        elif self.isSelected() and not self._locked and self._hit_test_label(event.pos()):
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
         elif self.isSelected() and not self._locked:
             self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
@@ -1715,12 +1835,13 @@ class SelectableMeasurementItem(QGraphicsObject):
         super().hoverLeaveEvent(event)
 
     def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
-        """Begin vertex drag, rotation, or body translation."""
+        """Begin vertex drag, label drag, rotation, or body translation."""
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
 
-        if not self.isSelected():
+        was_selected = self.isSelected()
+        if not was_selected:
             mods = event.modifiers()
             multi_mod = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
             if not (mods & multi_mod):
@@ -1732,8 +1853,10 @@ class SelectableMeasurementItem(QGraphicsObject):
         if self._locked:
             self._active_vertex = None
             self._active_edge = None
+            self._active_handle = None
             self._rotating = False
             self._dragging_body = False
+            self._dragging_label = False
             event.accept()
             return
 
@@ -1753,8 +1876,14 @@ class SelectableMeasurementItem(QGraphicsObject):
                 event.scenePos().x() - self._initial_center.x(),
             )
         )
+        self._initial_label_offset = (
+            float(self._spec.label_style.offset_x),
+            float(self._spec.label_style.offset_y),
+        )
         self._initial_spec = self._spec
         self._spec_dirty_during_drag = False
+        self._active_handle = None
+        self._dragging_label = False
 
         if hit is not None:
             kind, idx = hit
@@ -1776,6 +1905,17 @@ class SelectableMeasurementItem(QGraphicsObject):
             event.accept()
             return
 
+        if was_selected and self._hit_test_label(event.pos()):
+            self._active_vertex = None
+            self._active_edge = None
+            self._rotating = False
+            self._dragging_body = False
+            self._dragging_label = True
+            self._active_handle = "label"
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+
         self._active_vertex = None
         self._active_edge = None
         self._rotating = False
@@ -1783,12 +1923,13 @@ class SelectableMeasurementItem(QGraphicsObject):
         event.accept()
 
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
-        """Apply live vertex resize (with Ctrl 30° snap), edge stretch, rotation, or move."""
+        """Apply live label drag, vertex resize, edge stretch, rotation, or body move."""
         if (
             self._active_vertex is None
             and self._active_edge is None
             and not self._rotating
             and not self._dragging_body
+            and not self._dragging_label
         ):
             super().mouseMoveEvent(event)
             return
@@ -1797,6 +1938,28 @@ class SelectableMeasurementItem(QGraphicsObject):
         mods = event.modifiers()
         shift_held = bool(mods & Qt.KeyboardModifier.ShiftModifier)
         ctrl_held = bool(mods & Qt.KeyboardModifier.ControlModifier)
+
+        if self._dragging_label:
+            dx = float(scene_pos.x() - self._drag_start_scene.x())
+            dy = float(scene_pos.y() - self._drag_start_scene.y())
+            new_ox = self._initial_label_offset[0] + dx
+            new_oy = self._initial_label_offset[1] + dy
+            if ctrl_held:
+                new_ox = round(new_ox / 5.0) * 5.0
+                new_oy = round(new_oy / 5.0) * 5.0
+            new_style = replace(
+                self._initial_spec.label_style,
+                offset_x=new_ox,
+                offset_y=new_oy,
+            )
+            self._spec = replace(self._initial_spec, label_style=new_style)
+            self._rebuild_geometry()
+            self._spec_dirty_during_drag = True
+            self.spec_preview.emit(self._uid, self._spec)
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(scene_pos, f"ΔX {new_ox:+.0f}, ΔY {new_oy:+.0f} pt")
+            event.accept()
+            return
 
         if self._active_vertex is not None:
             pts = list(self._initial_points)
@@ -1969,17 +2132,29 @@ class SelectableMeasurementItem(QGraphicsObject):
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
         """Finalize drag interaction and emit ``spec_changed`` if modified."""
         was_body = self._dragging_body
+        was_label = self._dragging_label
         was_active = (
             self._active_vertex is not None
             or self._active_edge is not None
+            or self._active_handle is not None
             or self._rotating
             or self._dragging_body
+            or self._dragging_label
         )
         self._active_vertex = None
         self._active_edge = None
+        self._active_handle = None
         self._rotating = False
         self._dragging_body = False
+        self._dragging_label = False
         self._clear_feedback()
+        if was_label:
+            if self.isSelected() and not self._locked and self._hit_test_label(event.pos()):
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            elif self.isSelected() and not self._locked:
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
+            else:
+                self.unsetCursor()
         if was_body and self._group_id is not None and self._callbacks.clear_group_delta:
             self._callbacks.clear_group_delta(self._group_id)
         if was_active:
@@ -2045,6 +2220,597 @@ def _build_double_paths(
     return (left, right)
 
 
+_LEADER_THRESHOLD_PT = 18.0
+
+
+def _to_qcolor(
+    color: QColor | tuple[float, float, float],
+    *,
+    alpha: int | None = None,
+) -> QColor:
+    """Convert an RGB float 3-tuple or ``QColor`` into a ``QColor``."""
+    if isinstance(color, QColor):
+        out = QColor(color)
+        if alpha is not None:
+            out.setAlpha(max(0, min(255, alpha)))
+        return out
+    r, g, b = (max(0, min(255, round(c * 255))) for c in color)
+    return QColor(r, g, b, 255 if alpha is None else max(0, min(255, alpha)))
+
+
+def _normalize_upright_angle(angle_deg: float) -> float:
+    """Fold ``angle_deg`` into ``(-90.0, 90.0]`` so aligned label text remains upright."""
+    ang = ((angle_deg + 180.0) % 360.0) - 180.0
+    if ang > 90.0:
+        ang -= 180.0
+    elif ang <= -90.0:
+        ang += 180.0
+    return ang
+
+
+def _primary_polyline_angle_deg(points: Sequence[Point2D]) -> float:
+    """Return an upright segment angle in degrees for a line or polyline."""
+    n = len(points)
+    if n < 2:
+        return 0.0
+    if n == 2:
+        dx = points[1].x - points[0].x
+        dy = points[1].y - points[0].y
+        if math.hypot(dx, dy) > 1e-6:
+            return _normalize_upright_angle(math.degrees(math.atan2(dy, dx)))
+        return 0.0
+    mid = n // 2
+    candidates = [(mid - 1, mid), (mid, min(n - 1, mid + 1))]
+    candidates.extend((i, i + 1) for i in range(n - 1))
+    for i0, i1 in candidates:
+        if 0 <= i0 < n and 0 <= i1 < n and i0 != i1:
+            dx = points[i1].x - points[i0].x
+            dy = points[i1].y - points[i0].y
+            if math.hypot(dx, dy) > 1e-6:
+                return _normalize_upright_angle(math.degrees(math.atan2(dy, dx)))
+    return 0.0
+
+
+def _polyline_end_neighbors(points: Sequence[Point2D]) -> tuple[Point2D | None, Point2D | None]:
+    """Return ``(first_distinct_after_start, last_distinct_before_end)`` for cap orientation."""
+    if len(points) < 2:
+        return (None, None)
+    start_ref: Point2D | None = None
+    for pt in points[1:]:
+        if math.hypot(pt.x - points[0].x, pt.y - points[0].y) > 1e-6:
+            start_ref = pt
+            break
+    end_ref: Point2D | None = None
+    for pt in reversed(points[:-1]):
+        if math.hypot(points[-1].x - pt.x, points[-1].y - pt.y) > 1e-6:
+            end_ref = pt
+            break
+    return (start_ref, end_ref)
+
+
+def _label_font_from_style(style: LabelStyle) -> QFont:
+    """Create a ``QFont`` matching ``style`` font size, weight, and italic settings."""
+    font = QFont()
+    font.setPointSizeF(max(5.0, float(style.font_size)))
+    font.setBold(bool(style.bold))
+    font.setItalic(bool(style.italic))
+    return font
+
+
+def _compute_styled_label_rect(
+    text: str,
+    anchor: QPointF,
+    style: LabelStyle,
+    *,
+    angle_deg: float = 0.0,
+) -> QRectF:
+    """Compute the unrotated label box centered at the offset anchor for ``text`` and ``style``."""
+    if not text:
+        return QRectF()
+    font = _label_font_from_style(style)
+    fm = QFontMetricsF(font)
+    lines = text.splitlines() or [text]
+    tw = max((fm.horizontalAdvance(line) for line in lines), default=0.0)
+    th = fm.lineSpacing() * len(lines)
+    pad_y = max(3.0, style.font_size * 0.32)
+    box_h = th + 2.0 * pad_y
+    extra_x = (
+        min(box_h * 0.35, 9.0)
+        if style.shape in (LabelShape.PILL, LabelShape.HEXAGON)
+        else 0.0
+    )
+    if style.border_style is LabelBorderStyle.DOUBLE:
+        extra_x += 2.0
+    pad_x = max(6.0, style.font_size * 0.55) + extra_x
+    box_w = max(24.0, tw + 2.0 * pad_x)
+
+    eff_angle = _normalize_upright_angle(angle_deg) if style.align_with_line else 0.0
+    if style.align_with_line and abs(eff_angle) > 1e-3:
+        rad = math.radians(eff_angle)
+        gap = box_h * 0.5 + 6.0
+        base_cx = anchor.x() + math.sin(rad) * gap
+        base_cy = anchor.y() - math.cos(rad) * gap
+    else:
+        base_cx = anchor.x()
+        base_cy = anchor.y() - box_h * 0.5 - 6.0
+
+    cx = base_cx + style.offset_x
+    cy = base_cy + style.offset_y
+    return QRectF(cx - box_w * 0.5, cy - box_h * 0.5, box_w, box_h)
+
+
+def _rotated_rect_polygon(
+    rect: QRectF,
+    angle_deg: float,
+    *,
+    extra_bottom: float = 0.0,
+) -> QPolygonF:
+    """Return the 4 rotated corners of ``rect`` around ``rect.center()``."""
+    if rect.isEmpty():
+        return QPolygonF()
+    c = rect.center()
+    hw = rect.width() * 0.5
+    hh = rect.height() * 0.5
+    local_corners = (
+        (-hw, -hh),
+        (hw, -hh),
+        (hw, hh + extra_bottom),
+        (-hw, hh + extra_bottom),
+    )
+    if abs(angle_deg) <= 1e-4:
+        return QPolygonF([QPointF(c.x() + lx, c.y() + ly) for lx, ly in local_corners])
+    pts: list[QPointF] = []
+    for lx, ly in local_corners:
+        rx, ry = _rotate_vec(lx, ly, angle_deg)
+        pts.append(QPointF(c.x() + rx, c.y() + ry))
+    return QPolygonF(pts)
+
+
+def _point_in_rotated_rect(pt: QPointF, rect: QRectF, angle_deg: float) -> bool:
+    """Return True if ``pt`` lies inside ``rect`` rotated by ``angle_deg`` around its center."""
+    if rect.isEmpty():
+        return False
+    c = rect.center()
+    lx, ly = _rotate_vec(pt.x() - c.x(), pt.y() - c.y(), -angle_deg)
+    return abs(lx) <= rect.width() * 0.5 and abs(ly) <= rect.height() * 0.5
+
+
+def _point_to_rotated_rect_distance(pt: QPointF, rect: QRectF, angle_deg: float) -> float:
+    """Return Euclidean distance from ``pt`` to the nearest point of the rotated ``rect``."""
+    if rect.isEmpty():
+        return 0.0
+    c = rect.center()
+    lx, ly = _rotate_vec(pt.x() - c.x(), pt.y() - c.y(), -angle_deg)
+    dx = max(0.0, abs(lx) - rect.width() * 0.5)
+    dy = max(0.0, abs(ly) - rect.height() * 0.5)
+    return math.hypot(dx, dy)
+
+
+def _leader_box_exit_point(
+    anchor_pt: QPointF,
+    rect: QRectF,
+    angle_deg: float,
+) -> QPointF | None:
+    """Compute where the segment from ``rect.center()`` to ``anchor_pt`` exits the rotated box."""
+    if rect.isEmpty():
+        return None
+    c = rect.center()
+    dx = anchor_pt.x() - c.x()
+    dy = anchor_pt.y() - c.y()
+    if math.hypot(dx, dy) <= 1e-6:
+        return None
+    lx, ly = _rotate_vec(dx, dy, -angle_deg)
+    hw = rect.width() * 0.5
+    hh = rect.height() * 0.5
+    tx = (hw / abs(lx)) if abs(lx) > 1e-9 else float("inf")
+    ty = (hh / abs(ly)) if abs(ly) > 1e-9 else float("inf")
+    t_exit = min(tx, ty)
+    if t_exit >= 1.0:
+        return None
+    ex_l = lx * t_exit
+    ey_l = ly * t_exit
+    ex, ey = _rotate_vec(ex_l, ey_l, angle_deg)
+    return QPointF(c.x() + ex, c.y() + ey)
+
+
+def _build_label_shape_path(
+    rect: QRectF,
+    shape: LabelShape,
+    *,
+    tail_target: QPointF | None = None,
+) -> QPainterPath:
+    """Build a crisp vector ``QPainterPath`` supporting all 7 ``LabelShape`` variants."""
+    path = QPainterPath()
+    if shape is LabelShape.NONE or rect.width() <= 0.0 or rect.height() <= 0.0:
+        return path
+
+    x0, y0 = float(rect.left()), float(rect.top())
+    x1, y1 = float(rect.right()), float(rect.bottom())
+    w, h = float(rect.width()), float(rect.height())
+
+    if shape is LabelShape.RECT:
+        path.addRect(rect)
+        return path
+
+    if shape is LabelShape.ROUNDED:
+        r = min(5.0, w * 0.25, h * 0.35)
+        path.addRoundedRect(rect, r, r)
+        return path
+
+    if shape is LabelShape.PILL:
+        r = min(w * 0.5, h * 0.5)
+        path.addRoundedRect(rect, r, r)
+        return path
+
+    if shape is LabelShape.HEXAGON:
+        cut = min(h * 0.45, w * 0.22)
+        cy = 0.5 * (y0 + y1)
+        poly = QPolygonF(
+            [
+                QPointF(x0 + cut, y0),
+                QPointF(x1 - cut, y0),
+                QPointF(x1, cy),
+                QPointF(x1 - cut, y1),
+                QPointF(x0 + cut, y1),
+                QPointF(x0, cy),
+            ]
+        )
+        path.addPolygon(poly)
+        path.closeSubpath()
+        return path
+
+    if shape is LabelShape.UNDERLINE_ONLY:
+        path.moveTo(x0, y1)
+        path.lineTo(x1, y1)
+        return path
+
+    # LabelShape.BUBBLE: rounded speech bubble with small bottom tail pointing toward anchor.
+    r = min(5.0, w * 0.22, h * 0.35)
+    d = r * 2.0
+    avail_bottom = max(0.0, w - d)
+    tail_hw = min(5.0, max(1.5, avail_bottom * 0.3))
+    tail_h = min(6.5, max(3.5, h * 0.35))
+    cx = 0.5 * (x0 + x1)
+    if tail_target is not None and avail_bottom > tail_hw * 2.0:
+        min_tx = x0 + r + tail_hw
+        max_tx = x1 - r - tail_hw
+        tx = min(max(float(tail_target.x()), min_tx), max_tx)
+        aim_dx = max(-tail_hw * 1.1, min(tail_hw * 1.1, float(tail_target.x()) - tx))
+        tip_x = tx + aim_dx
+    else:
+        tx = cx
+        tip_x = cx
+
+    path.moveTo(x0 + r, y0)
+    path.lineTo(x1 - r, y0)
+    if r > 0.1:
+        path.arcTo(QRectF(x1 - d, y0, d, d), 90.0, -90.0)
+    path.lineTo(x1, y1 - r)
+    if r > 0.1:
+        path.arcTo(QRectF(x1 - d, y1 - d, d, d), 0.0, -90.0)
+    if avail_bottom >= tail_hw * 2.0:
+        path.lineTo(tx + tail_hw, y1)
+        path.lineTo(tip_x, y1 + tail_h)
+        path.lineTo(tx - tail_hw, y1)
+    path.lineTo(x0 + r, y1)
+    if r > 0.1:
+        path.arcTo(QRectF(x0, y1 - d, d, d), 270.0, -90.0)
+    path.lineTo(x0, y0 + r)
+    if r > 0.1:
+        path.arcTo(QRectF(x0, y0, d, d), 180.0, -90.0)
+    path.closeSubpath()
+    return path
+
+
+def _border_pen(
+    border_style: LabelBorderStyle,
+    border_color: QColor,
+    border_width: float,
+) -> QPen:
+    """Create a cosmetic ``QPen`` matching ``border_style`` and ``border_width``."""
+    pen_style = Qt.PenStyle.SolidLine
+    if border_style is LabelBorderStyle.DASHED:
+        pen_style = Qt.PenStyle.DashLine
+    elif border_style is LabelBorderStyle.DOTTED:
+        pen_style = Qt.PenStyle.DotLine
+    pen = QPen(border_color, max(0.5, border_width), pen_style)
+    pen.setCosmetic(True)
+    if border_style is LabelBorderStyle.DOTTED:
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    return pen
+
+
+def _paint_styled_container(
+    painter: QPainter,
+    rect: QRectF,
+    *,
+    shape: LabelShape,
+    border_style: LabelBorderStyle,
+    border_width: float,
+    border_color: QColor,
+    fill_color: QColor | None,
+    tail_target: QPointF | None = None,
+) -> None:
+    """Paint background fill and styled border for any ``LabelShape`` and ``LabelBorderStyle``."""
+    if shape is LabelShape.NONE or rect.width() <= 0.0 or rect.height() <= 0.0:
+        return
+
+    has_fill = fill_color is not None and fill_color.alpha() > 0
+    has_border = border_style is not LabelBorderStyle.NONE
+
+    if shape is LabelShape.UNDERLINE_ONLY:
+        if has_fill and fill_color is not None:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(fill_color))
+            painter.drawRect(rect)
+        if has_border:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            y_line = rect.bottom()
+            if border_style is LabelBorderStyle.DOUBLE:
+                gap = max(2.0, border_width * 1.6)
+                pen = _border_pen(
+                    LabelBorderStyle.SOLID, border_color, max(0.6, border_width * 0.65)
+                )
+                painter.setPen(pen)
+                painter.drawLine(
+                    QPointF(rect.left(), y_line - gap * 0.5),
+                    QPointF(rect.right(), y_line - gap * 0.5),
+                )
+                painter.drawLine(
+                    QPointF(rect.left(), y_line + gap * 0.5),
+                    QPointF(rect.right(), y_line + gap * 0.5),
+                )
+            else:
+                painter.setPen(_border_pen(border_style, border_color, border_width))
+                painter.drawPath(_build_label_shape_path(rect, shape))
+        return
+
+    outer_path = _build_label_shape_path(rect, shape, tail_target=tail_target)
+    if has_fill and fill_color is not None:
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(fill_color))
+        painter.drawPath(outer_path)
+
+    if has_border:
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if border_style is LabelBorderStyle.DOUBLE:
+            gap = max(2.2, border_width * 1.6)
+            stroke_w = max(0.6, border_width * 0.65)
+            double_pen = _border_pen(LabelBorderStyle.SOLID, border_color, stroke_w)
+            painter.setPen(double_pen)
+            painter.drawPath(outer_path)
+            max_inset = min((rect.width() - 4.0) * 0.5, (rect.height() - 4.0) * 0.5)
+            if max_inset >= 1.0:
+                inset = min(gap, max_inset)
+                inner_rect = rect.adjusted(inset, inset, -inset, -inset)
+                inner_shape = LabelShape.ROUNDED if shape is LabelShape.BUBBLE else shape
+                painter.drawPath(_build_label_shape_path(inner_rect, inner_shape))
+        else:
+            painter.setPen(_border_pen(border_style, border_color, border_width))
+            painter.drawPath(outer_path)
+
+
+def _draw_styled_label(
+    painter: QPainter,
+    rect: QRectF,
+    text: str,
+    style: LabelStyle,
+    line_color: QColor | tuple[float, float, float],
+    *,
+    selected: bool = False,
+    angle_deg: float = 0.0,
+    anchor_pt: QPointF | None = None,
+    show_leader: bool = False,
+) -> None:
+    """Paint a styled, optionally rotated label box with leader line and centered text."""
+    if not text or rect.isEmpty():
+        return
+
+    eff_angle = _normalize_upright_angle(angle_deg) if style.align_with_line else 0.0
+    base_line_color = _to_qcolor(line_color, alpha=255)
+    eff_border_color = (
+        _to_qcolor(style.border_color, alpha=255)
+        if style.border_color is not None
+        else base_line_color
+    )
+    eff_text_color = (
+        _to_qcolor(style.text_color, alpha=255)
+        if style.text_color is not None
+        else base_line_color
+    )
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setOpacity(painter.opacity() * max(0.05, min(1.0, float(style.opacity))))
+
+    offset_dist = math.hypot(style.offset_x, style.offset_y)
+    is_displaced = offset_dist > _LEADER_THRESHOLD_PT or (
+        offset_dist <= 1e-6
+        and anchor_pt is not None
+        and _point_to_rotated_rect_distance(anchor_pt, rect, eff_angle) > _LEADER_THRESHOLD_PT
+    )
+    if show_leader and style.show_leader and anchor_pt is not None and is_displaced:
+        exit_pt = _leader_box_exit_point(anchor_pt, rect, eff_angle)
+        if exit_pt is not None:
+            leader_pen = QPen(eff_border_color, 1.1, Qt.PenStyle.DashLine)
+            leader_pen.setCosmetic(True)
+            painter.setPen(leader_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawLine(anchor_pt, exit_pt)
+            dot_pen = QPen(eff_border_color, 0.8)
+            dot_pen.setCosmetic(True)
+            painter.setPen(dot_pen)
+            painter.setBrush(QBrush(eff_border_color))
+            painter.drawEllipse(anchor_pt, 2.2, 2.2)
+
+    center = rect.center()
+    local_rect = QRectF(
+        -rect.width() * 0.5,
+        -rect.height() * 0.5,
+        rect.width(),
+        rect.height(),
+    )
+    local_tail_target: QPointF | None = None
+    if anchor_pt is not None:
+        lx, ly = _rotate_vec(anchor_pt.x() - center.x(), anchor_pt.y() - center.y(), -eff_angle)
+        local_tail_target = QPointF(lx, ly)
+
+    painter.translate(center)
+    if abs(eff_angle) > 1e-4:
+        painter.rotate(eff_angle)
+
+    fill_qcolor: QColor | None = None
+    if style.bg_enabled and style.bg_opacity > 0.005:
+        fill_qcolor = _to_qcolor(style.bg_color, alpha=round(style.bg_opacity * 255))
+
+    _paint_styled_container(
+        painter,
+        local_rect,
+        shape=style.shape,
+        border_style=style.border_style,
+        border_width=style.border_width,
+        border_color=eff_border_color,
+        fill_color=fill_qcolor,
+        tail_target=local_tail_target,
+    )
+
+    if selected:
+        sel_pen = QPen(QColor(25, 118, 210, 215), 1.3, Qt.PenStyle.DashLine)
+        sel_pen.setCosmetic(True)
+        painter.setPen(sel_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        halo_rect = local_rect.adjusted(-2.0, -2.0, 2.0, 2.0)
+        if style.shape in (LabelShape.ROUNDED, LabelShape.BUBBLE):
+            painter.drawRoundedRect(halo_rect, 5.0, 5.0)
+        elif style.shape is LabelShape.PILL:
+            r = min(halo_rect.width() * 0.5, halo_rect.height() * 0.5)
+            painter.drawRoundedRect(halo_rect, r, r)
+        else:
+            painter.drawRect(halo_rect)
+
+    painter.setFont(_label_font_from_style(style))
+    painter.setPen(QPen(eff_text_color))
+    painter.drawText(local_rect, Qt.AlignmentFlag.AlignCenter, text)
+    painter.restore()
+
+
+def _draw_line_cap(
+    painter: QPainter,
+    tip: QPointF | Point2D,
+    prev_pt: QPointF | Point2D,
+    cap_style: LineEndStyle,
+    color: QColor | tuple[float, float, float],
+    line_width: float,
+) -> None:
+    """Render any of the 7 ``LineEndStyle`` caps at ``tip`` oriented away from ``prev_pt``."""
+    if cap_style is LineEndStyle.NONE:
+        return
+    tx = tip.x() if isinstance(tip, QPointF) else float(tip.x)
+    ty = tip.y() if isinstance(tip, QPointF) else float(tip.y)
+    px0 = prev_pt.x() if isinstance(prev_pt, QPointF) else float(prev_pt.x)
+    py0 = prev_pt.y() if isinstance(prev_pt, QPointF) else float(prev_pt.y)
+    dx = tx - px0
+    dy = ty - py0
+    seg_len = math.hypot(dx, dy)
+    if seg_len <= 1e-4:
+        return
+
+    ux, uy = dx / seg_len, dy / seg_len
+    nx, ny = -uy, ux
+    size = max(7.0, float(line_width) * 4.8)
+    qcolor = _to_qcolor(color)
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    if cap_style is LineEndStyle.BUTT:
+        half = size * 0.65
+        pen = QPen(qcolor, max(1.2, line_width))
+        pen.setCosmetic(True)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(
+            QPointF(tx - nx * half, ty - ny * half),
+            QPointF(tx + nx * half, ty + ny * half),
+        )
+    elif cap_style is LineEndStyle.CLOSED_ARROW:
+        back = size * 1.45
+        half_w = size * 0.58
+        bx = tx - ux * back
+        by = ty - uy * back
+        pen = QPen(qcolor, max(0.8, line_width * 0.7))
+        pen.setCosmetic(True)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(QBrush(qcolor))
+        painter.drawPolygon(
+            QPolygonF(
+                [
+                    QPointF(tx, ty),
+                    QPointF(bx + nx * half_w, by + ny * half_w),
+                    QPointF(bx - nx * half_w, by - ny * half_w),
+                ]
+            )
+        )
+    elif cap_style is LineEndStyle.OPEN_ARROW:
+        back = size * 1.4
+        half_w = size * 0.58
+        bx = tx - ux * back
+        by = ty - uy * back
+        pen = QPen(qcolor, max(1.2, line_width))
+        pen.setCosmetic(True)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath(QPointF(bx + nx * half_w, by + ny * half_w))
+        path.lineTo(QPointF(tx, ty))
+        path.lineTo(QPointF(bx - nx * half_w, by - ny * half_w))
+        painter.drawPath(path)
+    elif cap_style is LineEndStyle.TICK:
+        inv_sqrt2 = 0.7071067811865475
+        sx = (ux - nx) * inv_sqrt2
+        sy = (uy - ny) * inv_sqrt2
+        half = size * 0.92
+        pen = QPen(qcolor, max(1.5, line_width * 1.15))
+        pen.setCosmetic(True)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(
+            QPointF(tx - sx * half, ty - sy * half),
+            QPointF(tx + sx * half, ty + sy * half),
+        )
+    elif cap_style is LineEndStyle.DOT:
+        radius = size * 0.44
+        pen = QPen(qcolor, max(0.8, line_width * 0.5))
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(QBrush(qcolor))
+        painter.drawEllipse(QPointF(tx, ty), radius, radius)
+    elif cap_style is LineEndStyle.DIAMOND:
+        rad = size * 0.62
+        pen = QPen(qcolor, max(0.8, line_width * 0.5))
+        pen.setCosmetic(True)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(QBrush(qcolor))
+        painter.drawPolygon(
+            QPolygonF(
+                [
+                    QPointF(tx + ux * rad, ty + uy * rad),
+                    QPointF(tx + nx * rad, ty + ny * rad),
+                    QPointF(tx - ux * rad, ty - uy * rad),
+                    QPointF(tx - nx * rad, ty - ny * rad),
+                ]
+            )
+        )
+
+    painter.restore()
+
+
 def _draw_arrowhead(
     painter: QPainter,
     start: QPointF,
@@ -2091,12 +2857,18 @@ class TransformableAnnotationItem(QGraphicsObject):
         self._hovered_handle: str | None = None
         self._rotating: bool = False
         self._dragging_body: bool = False
+        self._dragging_label: bool = False
         self._drag_start_scene = QPointF()
         self._initial_spec = spec
         self._initial_center_scene = QPointF()
         self._initial_pointer_angle = 0.0
         self._initial_points_rect: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
         self._initial_rotation = float(spec.rotation)
+        self._initial_label_offset: tuple[float, float] = (
+            float(spec.label_style.offset_x),
+            float(spec.label_style.offset_y),
+        )
+        self._label_rect = QRectF()
         self._callbacks = InteractionCallbacks()
         self._dirty_during_drag = False
 
@@ -2109,6 +2881,7 @@ class TransformableAnnotationItem(QGraphicsObject):
         self.setData(0, ("annotation", uid))
         if spec.kind is AnnotationKind.NOTE:
             self.setToolTip(spec.text)
+        self._rebuild_label_rect()
 
     @property
     def uid(self) -> int:
@@ -2156,12 +2929,14 @@ class TransformableAnnotationItem(QGraphicsObject):
     def cancel_active_interaction(self) -> bool:
         if (
             not self._dragging_body
+            and not self._dragging_label
             and self._active_handle is None
             and self._active_vertex is None
             and not self._rotating
         ):
             return False
         self._dragging_body = False
+        self._dragging_label = False
         self._active_handle = None
         self._active_vertex = None
         self._rotating = False
@@ -2170,6 +2945,10 @@ class TransformableAnnotationItem(QGraphicsObject):
         if self._group_id is not None and self._callbacks.clear_group_delta is not None:
             self._callbacks.clear_group_delta(self._group_id)
         self._clear_feedback()
+        if self.isSelected() and not self._locked:
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+        else:
+            self.unsetCursor()
         with contextlib.suppress(RuntimeError):
             self.ungrabMouse()
         return True
@@ -2198,11 +2977,48 @@ class TransformableAnnotationItem(QGraphicsObject):
         self._view_zoom = clamped
         self.update()
 
+    def _supports_line_caption(self) -> bool:
+        s = self._spec
+        return (
+            s.kind in (AnnotationKind.LINE, AnnotationKind.ARROW, AnnotationKind.POLYLINE)
+            and len(s.points) >= 2
+            and bool(s.text.strip())
+        )
+
+    def _caption_anchor_point(self) -> QPointF:
+        pts = self._spec.points
+        if len(pts) == 2:
+            return QPointF(0.5 * (pts[0].x + pts[1].x), 0.5 * (pts[0].y + pts[1].y))
+        mid = pts[len(pts) // 2]
+        return QPointF(mid.x, mid.y)
+
+    def _caption_angle_deg(self) -> float:
+        if not self._spec.label_style.align_with_line or len(self._spec.points) < 2:
+            return 0.0
+        return _primary_polyline_angle_deg(self._spec.points)
+
+    def _rebuild_label_rect(self) -> None:
+        if not self._supports_line_caption():
+            self._label_rect = QRectF()
+            return
+        self._label_rect = _compute_styled_label_rect(
+            self._spec.text.strip(),
+            self._caption_anchor_point(),
+            self._spec.label_style,
+            angle_deg=self._caption_angle_deg(),
+        )
+
+    def _hit_test_label(self, pos: QPointF) -> bool:
+        if not self._supports_line_caption() or self._label_rect.isEmpty():
+            return False
+        return _point_in_rotated_rect(pos, self._label_rect, self._caption_angle_deg())
+
     def update_spec(self, new_spec: AnnotationSpec) -> None:
         self.prepareGeometryChange()
         self._spec = new_spec
         if new_spec.kind is AnnotationKind.NOTE:
             self.setToolTip(new_spec.text)
+        self._rebuild_label_rect()
         self.update()
 
     def itemChange(  # noqa: N802
@@ -2364,6 +3180,16 @@ class TransformableAnnotationItem(QGraphicsObject):
             my = (p0.y + p1.y) * 0.5
             dx, dy = p1.x - p0.x, p1.y - p0.y
             length = math.hypot(dx, dy)
+            if (
+                self._supports_line_caption()
+                and not self._label_rect.isEmpty()
+                and math.hypot(s.label_style.offset_x, s.label_style.offset_y)
+                <= _LEADER_THRESHOLD_PT
+            ):
+                offset = max(
+                    offset,
+                    self._label_rect.height() + 6.0 + (_ROTATE_HIT_RADIUS + 4.0) * inv,
+                )
             if length > 1e-6:
                 nx, ny = -dy / length, dx / length
                 if ny > 0.0:
@@ -2454,7 +3280,26 @@ class TransformableAnnotationItem(QGraphicsObject):
                 r = r.united(QRectF(rp.x() - 2.0, rp.y() - 2.0, 4.0, 4.0))
         if self._spec.kind is AnnotationKind.CALLOUT and self._spec.anchor is not None:
             r = r.united(QRectF(self._spec.anchor.x - 4.0, self._spec.anchor.y - 4.0, 8.0, 8.0))
-        pad = max(16.0, self._spec.line_width * 0.5 + 8.0 * inv, (_HANDLE_HIT_HALF + 10.0) * inv)
+        if not self._label_rect.isEmpty():
+            style = self._spec.label_style
+            eff_angle = self._caption_angle_deg()
+            extra_bottom = 8.0 if style.shape is LabelShape.BUBBLE else 0.0
+            label_poly = _rotated_rect_polygon(
+                self._label_rect, eff_angle, extra_bottom=extra_bottom
+            )
+            r = r.united(label_poly.boundingRect())
+            if (
+                style.show_leader
+                and math.hypot(style.offset_x, style.offset_y) > _LEADER_THRESHOLD_PT
+            ):
+                anchor = self._caption_anchor_point()
+                r = r.united(QRectF(anchor.x() - 4.0, anchor.y() - 4.0, 8.0, 8.0))
+        pad = max(
+            16.0,
+            self._spec.line_width * 6.5,
+            self._spec.line_width * 0.5 + 8.0 * inv,
+            (_HANDLE_HIT_HALF + 10.0) * inv,
+        )
         return r.adjusted(-pad, -pad, pad, pad)
 
     def shape(self) -> QPainterPath:  # noqa: N802
@@ -2515,6 +3360,25 @@ class TransformableAnnotationItem(QGraphicsObject):
                     )
                     rect = QRectF(rect.left(), y_mid - min_h * 0.5, rect.width(), min_h)
             path.addRect(rect)
+        if not self._label_rect.isEmpty():
+            eff_angle = self._caption_angle_deg()
+            lbl_path = QPainterPath()
+            lbl_path.addPolygon(_rotated_rect_polygon(self._label_rect, eff_angle))
+            lbl_path.closeSubpath()
+            path = _unite_path(path, lbl_path)
+            style = s.label_style
+            if (
+                style.show_leader
+                and math.hypot(style.offset_x, style.offset_y) > _LEADER_THRESHOLD_PT
+            ):
+                anchor = self._caption_anchor_point()
+                exit_pt = _leader_box_exit_point(anchor, self._label_rect, eff_angle)
+                if exit_pt is not None:
+                    leader_p = QPainterPath(anchor)
+                    leader_p.lineTo(exit_pt)
+                    l_stroker = QPainterPathStroker()
+                    l_stroker.setWidth(max(6.0 * inv, 4.0))
+                    path = _unite_path(path, l_stroker.createStroke(leader_p))
         if s.kind is AnnotationKind.CALLOUT and s.anchor is not None:
             leader = QPainterPath(QPointF(s.anchor.x, s.anchor.y))
             leader.lineTo(self._box_rect().center())
@@ -2591,6 +3455,7 @@ class TransformableAnnotationItem(QGraphicsObject):
             pen = QPen(stroke, s.line_width, pen_style)
             pen.setCosmetic(True)
             painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             if s.line_style is LineStyle.WAVY:
                 painter.drawPath(_build_wavy_path(s.points, s.line_width))
             elif s.line_style is LineStyle.DOUBLE:
@@ -2599,8 +3464,23 @@ class TransformableAnnotationItem(QGraphicsObject):
                 painter.drawPath(pr)
             else:
                 painter.drawLine(p0, p1)
-            if s.kind is AnnotationKind.ARROW:
-                _draw_arrowhead(painter, p0, p1, stroke, max(8.0, s.line_width * 4.5))
+            start_cap, end_cap = effective_line_caps(s)
+            if start_cap is not LineEndStyle.NONE:
+                _draw_line_cap(painter, p0, p1, start_cap, stroke, s.line_width)
+            if end_cap is not LineEndStyle.NONE:
+                _draw_line_cap(painter, p1, p0, end_cap, stroke, s.line_width)
+            if self._supports_line_caption() and not self._label_rect.isEmpty():
+                _draw_styled_label(
+                    painter,
+                    self._label_rect,
+                    s.text.strip(),
+                    s.label_style,
+                    s.color,
+                    selected=selected,
+                    angle_deg=self._caption_angle_deg(),
+                    anchor_pt=self._caption_anchor_point(),
+                    show_leader=s.label_style.show_leader,
+                )
 
         elif s.kind is AnnotationKind.PENCIL and len(s.points) >= 2:
             stroke_path = QPainterPath(QPointF(s.points[0].x, s.points[0].y))
@@ -2636,6 +3516,39 @@ class TransformableAnnotationItem(QGraphicsObject):
                 for pt in s.points[1:]:
                     path.lineTo(QPointF(pt.x, pt.y))
                 painter.drawPath(path)
+            start_cap, end_cap = effective_line_caps(s)
+            if start_cap is not LineEndStyle.NONE or end_cap is not LineEndStyle.NONE:
+                start_ref, end_ref = _polyline_end_neighbors(s.points)
+                if start_cap is not LineEndStyle.NONE and start_ref is not None:
+                    _draw_line_cap(
+                        painter,
+                        QPointF(s.points[0].x, s.points[0].y),
+                        QPointF(start_ref.x, start_ref.y),
+                        start_cap,
+                        stroke,
+                        s.line_width,
+                    )
+                if end_cap is not LineEndStyle.NONE and end_ref is not None:
+                    _draw_line_cap(
+                        painter,
+                        QPointF(s.points[-1].x, s.points[-1].y),
+                        QPointF(end_ref.x, end_ref.y),
+                        end_cap,
+                        stroke,
+                        s.line_width,
+                    )
+            if self._supports_line_caption() and not self._label_rect.isEmpty():
+                _draw_styled_label(
+                    painter,
+                    self._label_rect,
+                    s.text.strip(),
+                    s.label_style,
+                    s.color,
+                    selected=selected,
+                    angle_deg=self._caption_angle_deg(),
+                    anchor_pt=self._caption_anchor_point(),
+                    show_leader=s.label_style.show_leader,
+                )
 
         elif s.kind in (AnnotationKind.UNDERLINE, AnnotationKind.STRIKETHROUGH):
             pen = QPen(stroke, max(1.5, s.line_width))
@@ -2740,24 +3653,46 @@ class TransformableAnnotationItem(QGraphicsObject):
             fr, fg, fb = (round(c * 255) for c in fill_rgb)
             if s.kind is AnnotationKind.CALLOUT and s.anchor is not None:
                 a_pt = QPointF(s.anchor.x, s.anchor.y)
-                c_pt = rect.center()
+                attach_pt = _leader_box_exit_point(a_pt, rect, s.rotation) or rect.center()
                 leader_pen = QPen(stroke, s.line_width)
                 leader_pen.setCosmetic(True)
                 painter.setPen(leader_pen)
-                painter.drawLine(a_pt, c_pt)
-                _draw_arrowhead(painter, c_pt, a_pt, stroke, max(7.0, s.line_width * 4.0))
+                painter.drawLine(a_pt, attach_pt)
+                _draw_arrowhead(painter, attach_pt, a_pt, stroke, max(7.0, s.line_width * 4.0))
             painter.save()
             painter.translate(center)
             painter.rotate(s.rotation)
+            ls = s.label_style
             if not is_typewriter:
-                box_pen = QPen(stroke, s.line_width)
-                box_pen.setCosmetic(True)
-                painter.setPen(box_pen)
-                if s.bg_opacity > 0.01:
-                    painter.setBrush(QBrush(QColor(fr, fg, fb, round(s.bg_opacity * 255))))
-                else:
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRect(local_rect)
+                eff_border_color = (
+                    _to_qcolor(ls.border_color, alpha=round(s.opacity * 255))
+                    if ls.border_color is not None
+                    else stroke
+                )
+                fill_qcolor = (
+                    QColor(fr, fg, fb, round(s.bg_opacity * s.opacity * 255))
+                    if (ls.bg_enabled and s.bg_opacity > 0.01)
+                    else None
+                )
+                local_tail_target: QPointF | None = None
+                if s.kind is AnnotationKind.CALLOUT and s.anchor is not None:
+                    lx, ly = _rotate_vec(
+                        s.anchor.x - center.x(), s.anchor.y - center.y(), -s.rotation
+                    )
+                    local_tail_target = QPointF(lx, ly)
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                _paint_styled_container(
+                    painter,
+                    local_rect,
+                    shape=ls.shape,
+                    border_style=ls.border_style,
+                    border_width=s.line_width,
+                    border_color=eff_border_color,
+                    fill_color=fill_qcolor,
+                    tail_target=local_tail_target,
+                )
+                painter.restore()
             font = QFont(s.font_family or "Arial")
             font.setPointSizeF(max(6.0, s.font_size))
             font.setBold(s.bold)
@@ -2770,7 +3705,19 @@ class TransformableAnnotationItem(QGraphicsObject):
                 TextAlign.JUSTIFY: Qt.AlignmentFlag.AlignJustify,
             }
             h_align = align_map.get(s.text_align, Qt.AlignmentFlag.AlignLeft)
-            text_rect = local_rect.adjusted(4.0, 2.0, -4.0, -2.0)
+            pad_x = 4.0
+            pad_y = 2.0
+            if not is_typewriter:
+                if ls.shape is LabelShape.HEXAGON:
+                    pad_x = min(s.height * 0.45, s.width * 0.22) + 4.0
+                elif ls.shape is LabelShape.PILL:
+                    pad_x = min(s.height * 0.35, s.width * 0.2) + 4.0
+                if ls.border_style is LabelBorderStyle.DOUBLE:
+                    pad_x += 2.5
+                    pad_y += 2.0
+                pad_x = min(pad_x, max(2.0, (s.width - 8.0) * 0.5))
+                pad_y = min(pad_y, max(1.0, (s.height - 6.0) * 0.5))
+            text_rect = local_rect.adjusted(pad_x, pad_y, -pad_x, -pad_y)
             if s.rich_html:
                 doc = QTextDocument()
                 doc.setDefaultFont(font)
@@ -2894,6 +3841,8 @@ class TransformableAnnotationItem(QGraphicsObject):
             else:
                 new_hover = "anchor"
                 self.setCursor(Qt.CursorShape.CrossCursor)
+        elif self.isSelected() and not self._locked and self._hit_test_label(event.pos()):
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
         elif self.isSelected() and not self._locked:
             self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
@@ -2913,7 +3862,8 @@ class TransformableAnnotationItem(QGraphicsObject):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
-        if not self.isSelected():
+        was_selected = self.isSelected()
+        if not was_selected:
             mods = event.modifiers()
             multi_mod = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
             if not (mods & multi_mod):
@@ -2923,6 +3873,7 @@ class TransformableAnnotationItem(QGraphicsObject):
             self.setSelected(True)
         if self._locked:
             self._dragging_body = False
+            self._dragging_label = False
             self._active_handle = None
             self._active_vertex = None
             self._rotating = False
@@ -2931,6 +3882,10 @@ class TransformableAnnotationItem(QGraphicsObject):
 
         self._drag_start_scene = event.scenePos()
         self._initial_spec = self._spec
+        self._initial_label_offset = (
+            float(self._spec.label_style.offset_x),
+            float(self._spec.label_style.offset_y),
+        )
         r = self._box_rect()
         self._initial_points_rect = (
             float(r.x()),
@@ -2966,6 +3921,7 @@ class TransformableAnnotationItem(QGraphicsObject):
         self._active_handle = None
         self._active_vertex = None
         self._rotating = False
+        self._dragging_label = False
 
         hit = self._hit_test_handle(event.pos())
         if hit is not None:
@@ -2991,12 +3947,21 @@ class TransformableAnnotationItem(QGraphicsObject):
                 event.accept()
                 return
 
+        if was_selected and self._hit_test_label(event.pos()):
+            self._dragging_label = True
+            self._dragging_body = False
+            self._active_handle = "label"
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+
         self._dragging_body = True
         event.accept()
 
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
         if (
             not self._dragging_body
+            and not self._dragging_label
             and self._active_handle is None
             and self._active_vertex is None
             and not self._rotating
@@ -3010,6 +3975,24 @@ class TransformableAnnotationItem(QGraphicsObject):
         mods = event.modifiers()
         ctrl_held = bool(mods & Qt.KeyboardModifier.ControlModifier)
         shift_held = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+        if self._dragging_label:
+            new_ox = self._initial_label_offset[0] + dx
+            new_oy = self._initial_label_offset[1] + dy
+            if ctrl_held:
+                new_ox = round(new_ox / 5.0) * 5.0
+                new_oy = round(new_oy / 5.0) * 5.0
+            new_style = replace(
+                s0.label_style,
+                offset_x=new_ox,
+                offset_y=new_oy,
+            )
+            self.update_spec(replace(s0, label_style=new_style))
+            if self._callbacks.show_hud is not None:
+                self._callbacks.show_hud(sp, f"ΔX {new_ox:+.0f}, ΔY {new_oy:+.0f} pt")
+            self._dirty_during_drag = True
+            event.accept()
+            return
 
         if self._rotating:
             cx = self._initial_center_scene.x()
@@ -3296,17 +4279,27 @@ class TransformableAnnotationItem(QGraphicsObject):
 
     def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:  # noqa: N802
         was_body = self._dragging_body
+        was_label = self._dragging_label
         was_active = (
             self._dragging_body
+            or self._dragging_label
             or self._active_handle is not None
             or self._active_vertex is not None
             or self._rotating
         )
         self._dragging_body = False
+        self._dragging_label = False
         self._active_handle = None
         self._active_vertex = None
         self._rotating = False
         self._clear_feedback()
+        if was_label:
+            if self.isSelected() and not self._locked and self._hit_test_label(event.pos()):
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            elif self.isSelected() and not self._locked:
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
+            else:
+                self.unsetCursor()
         if was_body and self._group_id is not None and self._callbacks.clear_group_delta:
             self._callbacks.clear_group_delta(self._group_id)
         if was_active:
