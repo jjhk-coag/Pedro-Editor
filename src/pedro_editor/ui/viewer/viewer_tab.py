@@ -3409,8 +3409,15 @@ class PdfViewerTab(QWidget):
     def set_mode(self, mode: ViewerMode) -> None:
         self._canvas.set_mode(mode)
         btn = self._mode_buttons.get(mode)
-        if btn is not None and not btn.isChecked():
-            btn.setChecked(True)
+        if btn is not None:
+            if not btn.isChecked():
+                btn.setChecked(True)
+        else:
+            checked = self._mode_group.checkedButton()
+            if checked is not None:
+                self._mode_group.setExclusive(False)
+                checked.setChecked(False)
+                self._mode_group.setExclusive(True)
         for m, btn_list in self._synced_mode_buttons.items():
             for sb in btn_list:
                 sb.blockSignals(True)
@@ -3433,6 +3440,8 @@ class PdfViewerTab(QWidget):
         self._refresh_native_area_hint()
         if self._canvas._is_paint_mode(mode):
             self._sync_brush_controls()
+        if self._editing_target is None:
+            self._update_edit_mode_ui()
 
     def set_calibration(self, calibration: ScaleCalibration) -> None:
         self._session.set_default_calibration(calibration, update_existing=False)
@@ -3647,6 +3656,7 @@ class PdfViewerTab(QWidget):
     def edit_element(self, kind: str, uid: int) -> None:
         if not self._sync_properties_target(kind, uid, open_dock=True):
             return
+        self.set_mode(ViewerMode.SELECT)
         self._canvas.select_overlay(kind, uid)
 
     def _on_system_clipboard_changed(self) -> None:
@@ -4352,6 +4362,7 @@ class PdfViewerTab(QWidget):
             di = self._session.display_index_for_uid(entry.page_uid)
             if di is not None and di != self._current_page_index:
                 self.go_to_page(di)
+        self.set_mode(ViewerMode.SELECT)
         self._canvas.select_overlay(kind, uid)
 
     def _on_inline_text_changed(self, uid: int, plain: str, html: str) -> None:
@@ -5442,7 +5453,9 @@ class PdfViewerTab(QWidget):
             ratio = self._independent_scale_combo.currentData()
             if isinstance(ratio, (int, float)):
                 spec = replace(spec, calibration=ScaleCalibration.from_ratio(float(ratio)))
-        self.add_measurement(spec, uses_default_scale=use_default)
+        uid = self.add_measurement(spec, uses_default_scale=use_default)
+        self.set_mode(ViewerMode.SELECT)
+        self._canvas.select_overlay("measurement", uid)
 
     def _on_meas_independent_toggled(self, checked: bool) -> None:
         if self._syncing_controls:
