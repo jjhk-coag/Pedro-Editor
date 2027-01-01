@@ -1002,8 +1002,10 @@ class PdfCanvasView(QGraphicsView):
     context_menu_requested = Signal(object, object)
     delete_selected_requested = Signal()
     copy_requested = Signal()
+    copy_style_requested = Signal()
     duplicate_requested = Signal()
     paste_requested = Signal()
+    paste_style_requested = Signal()
     group_requested = Signal()
     ungroup_requested = Signal()
     lock_toggle_requested = Signal()
@@ -3846,7 +3848,10 @@ class PdfCanvasView(QGraphicsView):
         mods = event.modifiers()
         if mods & Qt.KeyboardModifier.ControlModifier:
             if event.key() == Qt.Key.Key_C:
-                self.copy_requested.emit()
+                if mods & Qt.KeyboardModifier.ShiftModifier:
+                    self.copy_style_requested.emit()
+                else:
+                    self.copy_requested.emit()
                 event.accept()
                 return
             if event.key() == Qt.Key.Key_D:
@@ -3854,7 +3859,10 @@ class PdfCanvasView(QGraphicsView):
                 event.accept()
                 return
             if event.key() == Qt.Key.Key_V:
-                self.paste_requested.emit()
+                if mods & Qt.KeyboardModifier.ShiftModifier:
+                    self.paste_style_requested.emit()
+                else:
+                    self.paste_requested.emit()
                 event.accept()
                 return
             if event.key() == Qt.Key.Key_G:
