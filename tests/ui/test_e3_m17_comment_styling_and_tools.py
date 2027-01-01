@@ -365,7 +365,8 @@ def test_text_and_callout_box_shape_and_border_style_editor(
             assert grp.isHidden() is False
             assert grp.shape_combo.isHidden() is False
             assert grp.border_style_combo.isHidden() is False
-            assert grp.border_width_spin.isHidden() is False
+            assert grp.border_width_spin.isHidden() is True
+            assert grp.border_color_btn.isHidden() is False
             assert grp.opacity_spin.isHidden() is True
             assert grp.show_value_cb.isHidden() is True
             assert tab._annot_start_cap_combo.isHidden() is True
@@ -375,11 +376,13 @@ def test_text_and_callout_box_shape_and_border_style_editor(
             grp.border_style_combo.setCurrentIndex(
                 grp.border_style_combo.findData(LabelBorderStyle.DOUBLE)
             )
-            grp.border_width_spin.setValue(2.0)
+            grp.set_border_color((0.75, 0.12, 0.18))
             spec = tab.session.get_annotation(uid).spec
             assert spec.label_style.shape is LabelShape.HEXAGON
             assert spec.label_style.border_style is LabelBorderStyle.DOUBLE
-            assert spec.label_style.border_width == pytest.approx(2.0)
+            assert spec.label_style.border_color == pytest.approx((0.75, 0.12, 0.18))
+            grp.border_color_reset_btn.click()
+            assert tab.session.get_annotation(uid).spec.label_style.border_color is None
 
         tab.edit_element("annotation", a_rect)
         assert tab._annot_label_style_group.isHidden() is True
@@ -575,6 +578,39 @@ def test_copy_paste_style_shortcuts_context_menu_and_single_undo(
         tab.undo_stack.redo()
         assert tab.session.get_measurement(m_tgt).spec.end_cap is LineEndStyle.TICK
         assert tab.session.get_annotation(a_tgt).spec.label_style.shape is LabelShape.PILL
+
+        # Copying style from AREA/ANGLE must NOT clobber target LINE/ARROW/DISTANCE caps
+        m_area = tab.add_measurement(
+            MeasurementSpec(
+                page_number=1,
+                kind=MeasurementKind.AREA,
+                points=(Point2D(80, 500), Point2D(180, 500), Point2D(180, 580)),
+                unit=MeasureUnit.M,
+                calibration=cal,
+                color=(0.35, 0.20, 0.78),
+                label_style=LabelStyle(shape=LabelShape.HEXAGON),
+            )
+        )
+        a_arrow_caps = tab.add_annotation(
+            AnnotationSpec(
+                page_number=1,
+                kind=AnnotationKind.ARROW,
+                points=(Point2D(240, 500), Point2D(420, 500)),
+                line_start_cap=LineEndStyle.DOT,
+                line_end_cap=LineEndStyle.DIAMOND,
+            )
+        )
+        tab._canvas.select_overlay("measurement", m_area)
+        assert tab.copy_style_from_selected() is True
+        tab._canvas.select_overlays([("measurement", m_tgt), ("annotation", a_arrow_caps)])
+        assert tab.paste_style_to_selected() == 2
+        assert tab.session.get_measurement(m_tgt).spec.end_cap is LineEndStyle.TICK
+        assert tab.session.get_measurement(m_tgt).spec.label_style.shape is LabelShape.HEXAGON
+        assert tab.session.get_annotation(a_arrow_caps).spec.line_start_cap is LineEndStyle.DOT
+        assert tab.session.get_annotation(a_arrow_caps).spec.line_end_cap is LineEndStyle.DIAMOND
+        assert tab.session.get_annotation(a_arrow_caps).spec.color == pytest.approx(
+            (0.35, 0.20, 0.78)
+        )
     finally:
         tab.close_document()
         tab.close()

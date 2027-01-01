@@ -459,7 +459,7 @@ class _LabelStyleEditorGroup(QGroupBox):
             self._form, self.border_style_combo, True, self._border_style_lbl
         )
         _set_form_row_visible(
-            self._form, self.border_width_spin, True, self._border_width_lbl
+            self._form, self.border_width_spin, is_full, self._border_width_lbl
         )
         _set_form_row_visible(
             self._form, self._border_color_row, True, self._border_color_lbl
@@ -6663,6 +6663,10 @@ class PdfViewerTab(QWidget):
                 if m_entry is None:
                     continue
                 ms = m_entry.spec
+                has_caps = ms.kind in (
+                    MeasurementKind.DISTANCE,
+                    MeasurementKind.POLYLINE,
+                )
                 self._copied_style = _CopiedVisualStyle(
                     source_kind="measurement",
                     color=ms.color,
@@ -6670,9 +6674,9 @@ class PdfViewerTab(QWidget):
                     line_style=ms.line_style,
                     opacity=ms.opacity,
                     label_style=ms.label_style,
-                    end_cap=ms.end_cap,
-                    line_start_cap=ms.end_cap,
-                    line_end_cap=ms.end_cap,
+                    end_cap=ms.end_cap if has_caps else None,
+                    line_start_cap=ms.end_cap if has_caps else None,
+                    line_end_cap=ms.end_cap if has_caps else None,
                     fill_color=ms.label_style.bg_color,
                     bg_opacity=ms.label_style.bg_opacity if ms.label_style.bg_enabled else 0.0,
                     font_size=ms.label_style.font_size,
