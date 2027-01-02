@@ -427,6 +427,45 @@ QToolButton:checked {{
     font-weight: 600;
 }}
 
+QToolButton[compactIcon="true"], QPushButton[compactIcon="true"] {{
+    background-color: {p["surface_alt"]};
+    color: {p["text"]};
+    border: 1px solid {p["border"]};
+    border-radius: 4px;
+    padding: 2px;
+}}
+
+QToolButton[compactIcon="true"]:hover, QPushButton[compactIcon="true"]:hover {{
+    border-color: {p["border_strong"]};
+    background-color: {p["selection_bg"]};
+}}
+
+QToolButton[compactIcon="true"]:pressed, QPushButton[compactIcon="true"]:pressed {{
+    background-color: {p["accent_soft"]};
+    border-color: {p["accent"]};
+}}
+
+QToolButton[compactIcon="true"]:checked, QPushButton[compactIcon="true"]:checked {{
+    background-color: {p["accent_soft"]};
+    border-color: {p["accent"]};
+    color: {p["accent"]};
+    font-weight: 600;
+}}
+
+QToolButton[compactIcon="true"]:checked:hover, QPushButton[compactIcon="true"]:checked:hover {{
+    background-color: {p["selection_bg"]};
+    border-color: {p["accent"]};
+}}
+
+QToolButton[compactIcon="true"]:disabled,
+QToolButton[compactIcon="true"]:disabled:hover,
+QPushButton[compactIcon="true"]:disabled,
+QPushButton[compactIcon="true"]:disabled:hover {{
+    color: {p["disabled_text"]};
+    background-color: {p["disabled_bg"]};
+    border-color: {p["disabled_border"]};
+}}
+
 QToolButton[popupMode="1"] {{
     padding-right: 16px;
 }}
@@ -727,6 +766,18 @@ QToolButton[dockTitleBtn="true"] {{
 QToolButton[dockTitleBtn="true"]:hover {{
     background-color: {p["selection_bg"]};
     border-color: {p["border_strong"]};
+}}
+
+QToolButton[dockTitleBtn="true"]:pressed {{
+    background-color: {p["accent_soft"]};
+    border-color: {p["accent"]};
+}}
+
+QToolButton[dockTitleBtn="true"]:disabled,
+QToolButton[dockTitleBtn="true"]:disabled:hover {{
+    color: {p["disabled_text"]};
+    background-color: transparent;
+    border-color: transparent;
 }}
 
 QToolButton[dockCloseBtn="true"]:hover {{
