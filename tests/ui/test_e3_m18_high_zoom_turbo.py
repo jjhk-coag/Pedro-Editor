@@ -359,9 +359,12 @@ def test_proactive_draft_pass1_on_large_jump_or_25ms_ema_and_auto_chain_aa(
         qapp.processEvents()
         tab.open_document(a0_pdf)
         canvas = tab._canvas
+        canvas._hires_idle_timer.stop()
+        canvas._pan_hd_timer.stop()
         page_item = canvas.page_item
         assert isinstance(page_item, TiledPageItem)
         renderer = canvas._pdf_renderer
+        assert _wait_until(qapp, lambda: not renderer.is_busy(), timeout_s=5.0)
 
         # Fast page EMA (10 ms < 25 ms): small 1.2x step skips draft; 2.0x jump triggers draft!
         renderer._page_render_ms[(page_item._doc_key, page_item._source_page_index)] = 10.0
