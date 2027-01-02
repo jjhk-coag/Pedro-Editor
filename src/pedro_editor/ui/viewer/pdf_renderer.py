@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover - fallback if QtPdf is missing
 MAX_VIEWPORT_BITMAP_SIDE = 4096
 _QTPDF_MAX_SCALED_SIDE = 600_000
 _MAX_OPEN_DOCS = 3
-_SLOW_PAGE_THRESHOLD_MS = 60.0
+_SLOW_PAGE_THRESHOLD_MS = 25.0
 _DRAFT_SCALE_FACTOR = 0.5
 
 
@@ -58,6 +58,7 @@ class ViewportRenderRequest:
     dpr: float
     clip_scene_rect: QRectF
     draft: bool = False
+    aa_clip_scene_rect: QRectF | None = None
 
 
 @dataclass(frozen=True)
@@ -91,14 +92,25 @@ def _composite_on_white_rgb32(img: QImage) -> QImage:
     """Composite transparent-paper PDFium ARGB32 output onto opaque white RGB32.
 
     QtPdf/PDFium renders page paper as transparent ``(0, 0, 0, 0)``. Converting
-    directly to ``Format_RGB32`` turns paper solid black; compositing onto a
-    white ``Format_RGB32`` surface preserves white paper, prevents L2-over-L1
+    directly to ``Format_RGB32`` turns paper solid black; compositing white
+    behind the image in-place with ``CompositionMode_DestinationOver`` preserves
+    exact white paper, avoids a second full-frame allocation, prevents L2-over-L1
     ghosting, and enables zero-copy ``0.01 ms`` ``QPixmap.fromImage`` uploads.
     """
     if img.isNull() or img.format() == QImage.Format.Format_RGB32:
         return img
     if not img.hasAlphaChannel():
         return img.convertToFormat(QImage.Format.Format_RGB32)
+    if img.format() in (
+        QImage.Format.Format_ARGB32,
+        QImage.Format.Format_ARGB32_Premultiplied,
+    ):
+        painter = QPainter(img)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOver)
+        painter.fillRect(img.rect(), Qt.GlobalColor.white)
+        painter.end()
+        if img.reinterpretAsFormat(QImage.Format.Format_RGB32):
+            return img
     out = QImage(img.size(), QImage.Format.Format_RGB32)
     out.fill(Qt.GlobalColor.white)
     painter = QPainter(out)
@@ -122,13 +134,18 @@ def _compute_viewport_geometry(
     est_w = clip.width() * eff_scale
     est_h = clip.height() * eff_scale
     max_est = max(est_w, est_h, 1.0)
-    if max_est > MAX_VIEWPORT_BITMAP_SIDE:
-        eff_scale *= MAX_VIEWPORT_BITMAP_SIDE / max_est
+    # Leave 2 px headroom so outward floor/ceil pixel snapping stays <= MAX_VIEWPORT_BITMAP_SIDE
+    max_side_limit = float(MAX_VIEWPORT_BITMAP_SIDE - 2)
+    if max_est > max_side_limit:
+        eff_scale *= max_side_limit / max_est
 
-    clip_x = max(0, round(clip.left() * eff_scale))
-    clip_y = max(0, round(clip.top() * eff_scale))
-    clip_w = max(1, round(clip.width() * eff_scale))
-    clip_h = max(1, round(clip.height() * eff_scale))
+    # Snap outward (floor/ceil) so actual_rect always fully covers clip without 0.5 px edge misses
+    clip_x = max(0, math.floor(clip.left() * eff_scale))
+    clip_y = max(0, math.floor(clip.top() * eff_scale))
+    clip_r = math.ceil(clip.right() * eff_scale)
+    clip_b = math.ceil(clip.bottom() * eff_scale)
+    clip_w = max(1, min(MAX_VIEWPORT_BITMAP_SIDE, clip_r - clip_x))
+    clip_h = max(1, min(MAX_VIEWPORT_BITMAP_SIDE, clip_b - clip_y))
     actual_rect = QRectF(
         clip_x / eff_scale,
         clip_y / eff_scale,
@@ -294,6 +311,28 @@ class _PdfViewportWorker(QObject):
                         img,
                         req.draft,
                     )
+                    if req.draft:
+                        with self._lock:
+                            if self._state.get("pending") is None:
+                                aa_clip = (
+                                    req.aa_clip_scene_rect
+                                    if req.aa_clip_scene_rect is not None
+                                    else req.clip_scene_rect
+                                )
+                                self._state["pending"] = ViewportRenderRequest(
+                                    generation=req.generation,
+                                    doc_key=req.doc_key,
+                                    pdf_bytes=req.pdf_bytes,
+                                    doc_path=req.doc_path,
+                                    source_page_index=req.source_page_index,
+                                    rotation_delta=req.rotation_delta,
+                                    page_width_pt=req.page_width_pt,
+                                    page_height_pt=req.page_height_pt,
+                                    zoom=req.zoom,
+                                    dpr=req.dpr,
+                                    clip_scene_rect=aa_clip,
+                                    draft=False,
+                                )
             elif full_req is not None:
                 try:
                     full_result = self._render_full_page(full_req)
@@ -675,6 +714,11 @@ class AsyncPdfViewportRenderer(QObject):
                     )
                     # Auto-chain Pass 2 (100% native AA) if no newer zoom superseded this draft
                     if self._qtpdf_pending_vp is None:
+                        aa_clip = (
+                            req.aa_clip_scene_rect
+                            if req.aa_clip_scene_rect is not None
+                            else req.clip_scene_rect
+                        )
                         self._qtpdf_pending_vp = ViewportRenderRequest(
                             generation=req.generation,
                             doc_key=req.doc_key,
@@ -686,7 +730,7 @@ class AsyncPdfViewportRenderer(QObject):
                             page_height_pt=req.page_height_pt,
                             zoom=req.zoom,
                             dpr=req.dpr,
-                            clip_scene_rect=req.clip_scene_rect,
+                            clip_scene_rect=aa_clip,
                             draft=False,
                         )
                 else:
@@ -727,6 +771,12 @@ class AsyncPdfViewportRenderer(QObject):
                 return
             self._state["busy"] = True
         self._trigger_worker.emit()
+
+    def cancel_pending_viewport(self) -> None:
+        """Drop any queued (not yet started) viewport render superseded by a cache/L1 hit."""
+        self._qtpdf_pending_vp = None
+        with self._lock:
+            self._state["pending"] = None
 
     def submit(self, req: ViewportRenderRequest) -> None:
         """Submit a viewport render request using 1-in-flight latest-wins coalescing."""
