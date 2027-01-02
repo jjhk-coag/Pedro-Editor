@@ -97,6 +97,7 @@ from pedro_editor.ui.viewer.brush_engine import (
     ui_size_to_pt,
 )
 from pedro_editor.ui.viewer.pdf_renderer import (
+    MAX_VIEWPORT_BITMAP_SIDE,
     AsyncPdfViewportRenderer,
     FullPageRenderRequest,
     ViewportRenderRequest,
@@ -135,7 +136,13 @@ TILE_ZOOM_TIERS: tuple[float, ...] = (
     64.0,
 )
 _MAX_TILE_PIXMAPS = 128
-_MAX_HD_CACHE_ENTRIES = 8
+_MAX_HD_CACHE_ENTRIES = 24
+_MAX_HD_CACHE_BYTES = 160 * 1024 * 1024
+_HD_SETTLED_OVERSCAN = 0.11
+_HD_PROACTIVE_DRAFT_JUMP_RATIO = 1.6
+_HD_CACHE_ZOOM_MIN_RATIO = 0.92
+_HD_CACHE_ZOOM_MAX_RATIO = 2.25
+_MAX_PAINT_STACK_LAYERS = 5
 _MAX_PDF_BYTES_CACHE_SIZE = 64 * 1024 * 1024
 _PDF_BYTES_CACHE_LOCK = threading.Lock()
 _PDF_BYTES_CACHE: OrderedDict[str, bytes] = OrderedDict()
@@ -455,17 +462,23 @@ class TiledPageItem(QGraphicsItem):
         self._hires_generation: int = 0
         self._deferred_hires: tuple[int, float, QImage] | None = None
         self._tile_pixmaps: OrderedDict[tuple[int, int, int], QPixmap] = OrderedDict()
-        # Tier L2: HD viewport buffer + 8-entry LRU cache + fast Pass-1 draft buffer
+        # Tier L2: HD viewport buffer + byte-budgeted LRU cache + live-stream & Pass-1 draft buffers
         self._hd_pixmap: QPixmap | None = None
         self._hd_rect: QRectF = QRectF()
         self._hd_zoom: float = 0.0
+        self._stream_hd_pixmap: QPixmap | None = None
+        self._stream_hd_rect: QRectF = QRectF()
+        self._stream_hd_zoom: float = 0.0
+        self._stream_hd_gen: int = 0
         self._draft_hd_pixmap: QPixmap | None = None
         self._draft_hd_rect: QRectF = QRectF()
         self._draft_hd_zoom: float = 0.0
+        self._draft_hd_gen: int = 0
         self._inflight_hd_spec: tuple[float, QRectF] | None = None
-        self._hd_cache: OrderedDict[tuple[int, int, int], tuple[float, QRectF, QPixmap]] = (
+        self._hd_cache: OrderedDict[tuple[int, int, int], tuple[float, QRectF, QPixmap, int]] = (
             OrderedDict()
         )
+        self._hd_cache_bytes: int = 0
         self._applied_generation: int = 0
         self._deferred_hd: tuple[int, float, QRectF, QImage] | None = None
         self._last_hd_swap_time: float = 0.0
@@ -532,16 +545,52 @@ class TiledPageItem(QGraphicsItem):
         self._deferred_hires = None
         self._promote_hires(scale, img)
 
+    @staticmethod
+    def _pixmap_bytes(pm: QPixmap) -> int:
+        if pm.isNull():
+            return 0
+        bpp = max(1, pm.depth() // 8)
+        return int(pm.width()) * int(pm.height()) * bpp
+
+    @staticmethod
+    def _rect_contains_with_tol(outer: QRectF, inner: QRectF, zoom: float) -> bool:
+        if inner.isEmpty() or outer.isEmpty():
+            return False
+        tol = min(0.5 / max(float(zoom), 0.1), inner.width() * 0.05, inner.height() * 0.05)
+        check = inner.adjusted(tol, tol, -tol, -tol) if tol > 0.0 else inner
+        return outer.contains(check)
+
     def _store_hd_cache(self, zoom: float, rect: QRectF, pm: QPixmap) -> None:
+        if pm.isNull() or rect.isEmpty():
+            return
+        z_f = float(zoom)
         key = (
-            round(zoom * 100.0),
-            round(rect.center().x() / 32.0),
-            round(rect.center().y() / 32.0),
+            round(z_f * 100.0),
+            round(rect.center().x() * max(0.25, z_f) / 256.0),
+            round(rect.center().y() * max(0.25, z_f) / 256.0),
         )
-        self._hd_cache[key] = (float(zoom), QRectF(rect), pm)
+        existing = self._hd_cache.get(key)
+        if existing is not None:
+            ex_z, ex_rect, ex_pm, ex_bytes = existing
+            # Never replace a wider covering settled overscan bitmap with a narrower slice
+            if (
+                not ex_pm.isNull()
+                and abs(ex_z - z_f) <= 0.01 * max(z_f, 0.01)
+                and ex_rect.contains(rect)
+                and (ex_rect.width() * ex_rect.height()) > (rect.width() * rect.height()) * 1.02
+            ):
+                self._hd_cache.move_to_end(key)
+                return
+            self._hd_cache_bytes = max(0, self._hd_cache_bytes - ex_bytes)
+        nbytes = self._pixmap_bytes(pm)
+        self._hd_cache[key] = (z_f, QRectF(rect), pm, nbytes)
+        self._hd_cache_bytes += nbytes
         self._hd_cache.move_to_end(key)
-        while len(self._hd_cache) > _MAX_HD_CACHE_ENTRIES:
-            self._hd_cache.popitem(last=False)
+        while len(self._hd_cache) > _MAX_HD_CACHE_ENTRIES or (
+            self._hd_cache_bytes > _MAX_HD_CACHE_BYTES and len(self._hd_cache) > 1
+        ):
+            _ev_key, (_ez, _er, _epm, ev_bytes) = self._hd_cache.popitem(last=False)
+            self._hd_cache_bytes = max(0, self._hd_cache_bytes - ev_bytes)
 
     def _find_cached_hd(
         self, target_zoom: float, visible_rect: QRectF
@@ -549,13 +598,32 @@ class TiledPageItem(QGraphicsItem):
         vis = visible_rect.intersected(self.boundingRect())
         if vis.isEmpty():
             return None
+        t_zoom = max(MIN_ZOOM, float(target_zoom))
+        best_key: tuple[int, int, int] | None = None
+        best_entry: tuple[float, QRectF, QPixmap] | None = None
+        best_score: tuple[int, float] = (9, float("inf"))
         for key in reversed(self._hd_cache):
-            c_zoom, c_rect, c_pm = self._hd_cache[key]
+            c_zoom, c_rect, c_pm, _c_bytes = self._hd_cache[key]
             if c_pm.isNull():
                 continue
-            if 0.92 * target_zoom <= c_zoom <= 1.35 * target_zoom and c_rect.contains(vis):
-                self._hd_cache.move_to_end(key)
-                return (c_zoom, c_rect, c_pm)
+            if not (
+                _HD_CACHE_ZOOM_MIN_RATIO * t_zoom <= c_zoom <= _HD_CACHE_ZOOM_MAX_RATIO * t_zoom
+            ):
+                continue
+            if not self._rect_contains_with_tol(c_rect, vis, t_zoom):
+                continue
+            ratio = c_zoom / t_zoom
+            # Tier 0: native/supersampled (>= 0.98x), closest to 1.0x wins;
+            # Tier 1: slightly under-sampled (0.92x..0.98x).
+            tier = 0 if ratio >= 0.98 else 1
+            score = (tier, abs(math.log(max(ratio, 1e-3))))
+            if score < best_score:
+                best_score = score
+                best_key = key
+                best_entry = (c_zoom, c_rect, c_pm)
+        if best_key is not None and best_entry is not None:
+            self._hd_cache.move_to_end(best_key)
+            return best_entry
         return None
 
     def clear_buffers(self) -> None:
@@ -566,12 +634,18 @@ class TiledPageItem(QGraphicsItem):
         self._hd_pixmap = None
         self._hd_rect = QRectF()
         self._hd_zoom = 0.0
+        self._stream_hd_pixmap = None
+        self._stream_hd_rect = QRectF()
+        self._stream_hd_zoom = 0.0
+        self._stream_hd_gen = 0
         self._draft_hd_pixmap = None
         self._draft_hd_rect = QRectF()
         self._draft_hd_zoom = 0.0
+        self._draft_hd_gen = 0
         self._inflight_hd_spec = None
         self._deferred_hd = None
         self._hd_cache.clear()
+        self._hd_cache_bytes = 0
         self._tile_pixmaps.clear()
         self._base_pixmap = QPixmap()
 
@@ -588,15 +662,17 @@ class TiledPageItem(QGraphicsItem):
             return False
         return (
             abs(float(target_zoom) - inf_z) / max(inf_z, 0.01) <= 0.02
-            and inf_rect.contains(clip)
+            and self._rect_contains_with_tol(inf_rect, clip, target_zoom)
         )
 
-    def _promote_hd(self, gen: int, zoom: float, rect: QRectF, img: QImage) -> None:
+    def _promote_hd_pixmap(self, gen: int, zoom: float, rect: QRectF, pm: QPixmap) -> None:
         new_rect = QRectF(rect)
-        pm = QPixmap.fromImage(img)
         self._hd_pixmap = pm
         self._hd_rect = new_rect
         self._hd_zoom = float(zoom)
+        self._stream_hd_pixmap = None
+        self._stream_hd_rect = QRectF()
+        self._stream_hd_zoom = 0.0
         self._draft_hd_pixmap = None
         self._draft_hd_rect = QRectF()
         self._draft_hd_zoom = 0.0
@@ -606,6 +682,9 @@ class TiledPageItem(QGraphicsItem):
         self._last_crisp_tier = select_tile_zoom_tier(zoom)
         self._last_hd_swap_time = time.perf_counter()
         self.update()
+
+    def _promote_hd(self, gen: int, zoom: float, rect: QRectF, img: QImage) -> None:
+        self._promote_hd_pixmap(gen, zoom, rect, QPixmap.fromImage(img))
 
     def apply_hd_draft(
         self,
@@ -620,14 +699,16 @@ class TiledPageItem(QGraphicsItem):
         if (
             doc_key != self._doc_key
             or source_page_index != self._source_page_index
-            or gen < self._applied_generation
-            or gen < self._generation - 1
+            or gen <= self._applied_generation
+            or (self._interactive_zooming and gen <= self._stream_hd_gen)
+            or gen < self._draft_hd_gen
             or img.isNull()
         ):
             return
         self._draft_hd_pixmap = QPixmap.fromImage(img)
         self._draft_hd_rect = QRectF(rect)
         self._draft_hd_zoom = float(zoom)
+        self._draft_hd_gen = gen
         self.update()
 
     def flush_deferred_hd(self) -> bool:
@@ -643,8 +724,20 @@ class TiledPageItem(QGraphicsItem):
         if pending is not None:
             self._deferred_hd = None
             gen, zoom, rect, img = pending
-            self._promote_hd(gen, zoom, rect, img)
+            if (
+                self._stream_hd_pixmap is not None
+                and not self._stream_hd_pixmap.isNull()
+                and self._stream_hd_gen == gen
+                and abs(self._stream_hd_zoom - zoom) < 1e-6
+            ):
+                self._promote_hd_pixmap(gen, zoom, rect, self._stream_hd_pixmap)
+            else:
+                self._promote_hd(gen, zoom, rect, img)
             promoted = True
+        elif self._stream_hd_pixmap is not None:
+            self._stream_hd_pixmap = None
+            self._stream_hd_rect = QRectF()
+            self._stream_hd_zoom = 0.0
         return promoted
 
     def apply_hd_viewport(
@@ -659,20 +752,78 @@ class TiledPageItem(QGraphicsItem):
         if (
             doc_key != self._doc_key
             or source_page_index != self._source_page_index
-            or gen < self._applied_generation
-            or gen < self._generation - 1
             or img.isNull()
         ):
             return
-        # Strictly defer HD upload/swap while actively zooming (zero mid-burst hitches!)
+        new_rect = QRectF(rect)
+        pm = QPixmap.fromImage(img)
+        # Always populate the byte-budgeted HD cache so zoom-out hits 0 ms immediately
+        self._store_hd_cache(zoom, new_rect, pm)
+        if gen < self._applied_generation or (
+            self._interactive_zooming and gen < self._stream_hd_gen
+        ):
+            return
+        # Stream completed 0.01 ms RGB32 renders immediately onto screen during active zoom
+        # bursts while retaining _deferred_hd promotion on settle.
         if self._interactive_zooming and (
             (self._hd_pixmap is not None and not self._hd_pixmap.isNull())
             or not self._base_pixmap.isNull()
         ):
-            self._deferred_hd = (gen, float(zoom), QRectF(rect), img)
+            self._stream_hd_pixmap = pm
+            self._stream_hd_rect = new_rect
+            self._stream_hd_zoom = float(zoom)
+            self._stream_hd_gen = max(self._stream_hd_gen, gen)
+            if gen >= self._draft_hd_gen:
+                self._draft_hd_pixmap = None
+                self._draft_hd_rect = QRectF()
+                self._draft_hd_zoom = 0.0
+            self._inflight_hd_spec = None
+            self._deferred_hd = (gen, float(zoom), new_rect, img)
+            self._last_hd_swap_time = time.perf_counter()
+            self.update()
             return
         self._deferred_hd = None
-        self._promote_hd(gen, zoom, rect, img)
+        self._promote_hd_pixmap(gen, zoom, new_rect, pm)
+
+    def _compute_settled_overscan_rect(
+        self, clip: QRectF, zoom: float, dpr: float
+    ) -> QRectF:
+        """Expand ``clip`` by ~11% per side within page bounds and bitmap-side cap."""
+        bounds = self.boundingRect()
+        eff_scale = max(0.05, float(zoom) * max(1.0, float(dpr)))
+        max_side_pt = float(MAX_VIEWPORT_BITMAP_SIDE - 4) / eff_scale
+        avail_x = max(0.0, (max_side_pt - clip.width()) * 0.5)
+        avail_y = max(0.0, (max_side_pt - clip.height()) * 0.5)
+        ow = min(clip.width() * _HD_SETTLED_OVERSCAN, avail_x)
+        oh = min(clip.height() * _HD_SETTLED_OVERSCAN, avail_y)
+        if ow <= 0.0 and oh <= 0.0:
+            return clip
+        return clip.adjusted(-ow, -oh, ow, oh).intersected(bounds)
+
+    def _current_displayed_zoom_for(self, clip: QRectF, dpr: float) -> float:
+        """Estimate the best currently displayed resolution covering ``clip`` (in zoom units)."""
+        best = 0.0
+        if (
+            self._interactive_zooming
+            and self._stream_hd_pixmap is not None
+            and not self._stream_hd_pixmap.isNull()
+            and self._stream_hd_rect.intersects(clip)
+        ):
+            best = max(best, self._stream_hd_zoom)
+        if (
+            self._hd_pixmap is not None
+            and not self._hd_pixmap.isNull()
+            and self._hd_rect.intersects(clip)
+        ):
+            best = max(best, self._hd_zoom)
+        if best > 0.0:
+            return best
+        base_scale = (
+            self._hires_scale
+            if (self._hires_pixmap is not None and not self._hires_pixmap.isNull())
+            else self._base_scale
+        )
+        return (base_scale / max(1.0, float(dpr))) if base_scale > 0.0 else 0.0
 
     def request_hd_viewport(
         self,
@@ -681,37 +832,68 @@ class TiledPageItem(QGraphicsItem):
         *,
         dpr: float = 1.0,
     ) -> None:
-        """Request a clipped 1-shot HD viewport render (exact viewport) from PDFium."""
+        """Request a clipped 1-shot HD viewport render (0% overscan draft, 11% settled AA)."""
         if self._renderer is None:
             return
         if self._pdf_bytes is None and self._doc_path is None:
             return
         # Skip L2 viewport render completely when L1 full-page Hi-Res covers this zoom (0 ms!)
         if self.hires_covers_zoom(target_zoom, dpr):
+            self._renderer.cancel_pending_viewport()
             return
-        # Serve revisited deep-zoom levels from the 8-entry LRU cache (0 ms!)
+        # Serve exact-zoom AND covering higher-res cached bitmaps with 0 ms reload!
         cached = self._find_cached_hd(target_zoom, visible_rect)
         if cached is not None:
             c_zoom, c_rect, c_pm = cached
+            self._renderer.cancel_pending_viewport()
+            self._generation += 1
+            self._applied_generation = max(self._applied_generation, self._generation)
             self._hd_pixmap = c_pm
             self._hd_rect = QRectF(c_rect)
             self._hd_zoom = float(c_zoom)
+            self._stream_hd_pixmap = None
+            self._stream_hd_rect = QRectF()
+            self._stream_hd_zoom = 0.0
             self._draft_hd_pixmap = None
             self._draft_hd_rect = QRectF()
+            self._draft_hd_zoom = 0.0
             self._inflight_hd_spec = None
-            if not self._interactive_zooming:
-                self.update()
+            self._deferred_hd = None
+            self.update()
             return
         bounds = self.boundingRect()
         clip = visible_rect.intersected(bounds)
         if clip.isEmpty():
             return
         clamped_zoom = max(MIN_ZOOM, min(MAX_ZOOM, float(target_zoom)))
+        eff_dpr = max(1.0, float(dpr))
         if self.has_matching_inflight(clamped_zoom, clip):
             return
         self._generation += 1
-        use_draft = self._renderer.is_slow_page(self._doc_key, self._source_page_index)
-        self._inflight_hd_spec = (clamped_zoom, QRectF(clip))
+        cur_ref_z = self._current_displayed_zoom_for(clip, eff_dpr)
+        jump_ratio = (
+            max(clamped_zoom / cur_ref_z, cur_ref_z / clamped_zoom)
+            if cur_ref_z > 0.0
+            else _HD_PROACTIVE_DRAFT_JUMP_RATIO
+        )
+        use_draft = (
+            jump_ratio >= _HD_PROACTIVE_DRAFT_JUMP_RATIO
+            or self._renderer.is_slow_page(self._doc_key, self._source_page_index)
+        )
+        settled_aa_clip = self._compute_settled_overscan_rect(clip, clamped_zoom, eff_dpr)
+        if use_draft:
+            # Pass 1 draft: 0% overscan; auto-chained Pass 2 uses 11% overscan only when settled
+            req_clip = clip
+            aa_clip: QRectF | None = None if self._interactive_zooming else settled_aa_clip
+        elif self._interactive_zooming:
+            # Mid-burst single-pass: 0% overscan for lowest latency
+            req_clip = clip
+            aa_clip = None
+        else:
+            # Settled high-zoom AA: 11% overscan so revisiting levels hits cache reliably
+            req_clip = settled_aa_clip
+            aa_clip = None
+        self._inflight_hd_spec = (clamped_zoom, QRectF(req_clip))
         req = ViewportRenderRequest(
             generation=self._generation,
             doc_key=self._doc_key,
@@ -722,9 +904,10 @@ class TiledPageItem(QGraphicsItem):
             page_width_pt=float(bounds.width()),
             page_height_pt=float(bounds.height()),
             zoom=clamped_zoom,
-            dpr=max(1.0, float(dpr)),
-            clip_scene_rect=clip,
+            dpr=eff_dpr,
+            clip_scene_rect=req_clip,
             draft=use_draft,
+            aa_clip_scene_rect=aa_clip,
         )
         self._renderer.submit(req)
 
@@ -908,13 +1091,120 @@ class TiledPageItem(QGraphicsItem):
         sh = vis.height() / dest_rect.height() * ph
         painter.drawPixmap(vis, pixmap, QRectF(sx, sy, sw, sh))
 
+    def _paint_l2_stack(
+        self,
+        painter: QPainter,
+        bounds: QRectF,
+        exposed: QRectF,
+        raw_zoom: float,
+        dpr: float,
+        use_l1: bool,
+    ) -> None:
+        """Draw zero-overdraw exact L2 or retained concentric multi-layer crisp stack."""
+        # Collect unique full-AA layers intersecting exposed (streamed, active HD, and cache)
+        seen_ids: set[int] = set()
+        aa_layers: list[tuple[float, QRectF, QPixmap]] = []
+
+        def _add_aa(z: float, r: QRectF, pm: QPixmap | None) -> None:
+            if pm is None or pm.isNull() or z <= 0.0 or not r.intersects(exposed):
+                return
+            pid = id(pm)
+            if pid in seen_ids:
+                return
+            seen_ids.add(pid)
+            aa_layers.append((z, r, pm))
+
+        if self._interactive_zooming:
+            _add_aa(self._stream_hd_zoom, self._stream_hd_rect, self._stream_hd_pixmap)
+        _add_aa(self._hd_zoom, self._hd_rect, self._hd_pixmap)
+        for c_zoom, c_rect, c_pm, _c_bytes in reversed(self._hd_cache.values()):
+            _add_aa(c_zoom, c_rect, c_pm)
+
+        # Fast-path: single zero-overdraw blit when one full-AA layer covers exposed sharply
+        best_single: tuple[QRectF, QPixmap] | None = None
+        best_single_score: tuple[int, float] = (9, float("inf"))
+        for lz, lr, lpm in aa_layers:
+            if (
+                0.90 * raw_zoom <= lz <= _HD_CACHE_ZOOM_MAX_RATIO * raw_zoom
+                and self._rect_contains_with_tol(lr, exposed, raw_zoom)
+            ):
+                ratio = lz / max(raw_zoom, 1e-4)
+                tier = 0 if ratio >= 0.98 else 1
+                score = (tier, abs(math.log(max(ratio, 1e-3))))
+                if score < best_single_score:
+                    best_single_score = score
+                    best_single = (lr, lpm)
+        if best_single is not None:
+            self._draw_cropped_pixmap(painter, best_single[0], best_single[1], exposed)
+            return
+
+        # Retained multi-layer crisp stack: keep sharp prior zoom layers underneath
+        # during multi-level zoom-out instead of snapping to blurry L0/L1.
+        base_scale = self._hires_scale if use_l1 else self._base_scale
+        base_eff_zoom = (base_scale / max(1.0, dpr)) if base_scale > 0.0 else 0.0
+        # Tuple: (effective_zoom, priority_aa, rect, pixmap)
+        candidates: list[tuple[float, int, QRectF, QPixmap]] = []
+        for lz, lr, lpm in aa_layers:
+            if lz <= base_eff_zoom * 1.05 or lz > raw_zoom * 8.0:
+                continue
+            vis = lr.intersected(exposed)
+            if vis.width() * raw_zoom < 12.0 or vis.height() * raw_zoom < 12.0:
+                continue
+            candidates.append((lz, 1, lr, lpm))
+
+        if (
+            self._draft_hd_pixmap is not None
+            and not self._draft_hd_pixmap.isNull()
+            and self._draft_hd_rect.intersects(exposed)
+        ):
+            draft_eff = max(0.05, self._draft_hd_zoom * 0.5)
+            if draft_eff > base_eff_zoom * 1.02:
+                candidates.append((draft_eff, 0, self._draft_hd_rect, self._draft_hd_pixmap))
+
+        # Sort from sharpest to coarsest so we can cull occluded lower layers and skip L0/L1
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        selected_top_down: list[tuple[QRectF, QPixmap]] = []
+        selected_vis_rects: list[QRectF] = []
+        fully_covered = False
+
+        for _ez, _prio, lr, lpm in candidates:
+            vis = lr.intersected(exposed)
+            if any(
+                self._rect_contains_with_tol(higher_r, vis, raw_zoom)
+                for higher_r in selected_vis_rects
+            ):
+                continue
+            covers_all = self._rect_contains_with_tol(lr, exposed, raw_zoom)
+            if len(selected_top_down) < _MAX_PAINT_STACK_LAYERS:
+                selected_top_down.append((lr, lpm))
+                selected_vis_rects.append(vis)
+                if covers_all:
+                    fully_covered = True
+                    break
+            elif covers_all:
+                # Replace the coarsest non-covering slot with this full-viewport crisp floor
+                selected_top_down[-1] = (lr, lpm)
+                selected_vis_rects[-1] = vis
+                fully_covered = True
+                break
+
+        if not fully_covered:
+            if use_l1:
+                self._draw_cropped_pixmap(painter, bounds, self._hires_pixmap, exposed)  # type: ignore[arg-type]
+            elif not self._base_pixmap.isNull():
+                self._draw_cropped_pixmap(painter, bounds, self._base_pixmap, exposed)
+
+        # Paint bottom-to-top (widest/coarser crisp layer first, sharpest center last)
+        for lr, lpm in reversed(selected_top_down):
+            self._draw_cropped_pixmap(painter, lr, lpm, exposed)
+
     def paint(  # noqa: N802
         self,
         painter: QPainter,
         option: QStyleOptionGraphicsItem,
         widget: QWidget | None = None,
     ) -> None:
-        """Render single-layer cropped overview or PDFium HD bitmap with zero overdraw."""
+        """Render cropped L0/L1 overview or retained multi-layer L2 PDFium stack."""
         _ = widget
         bounds = self.boundingRect()
         painter.fillRect(bounds, QColor(255, 255, 255))
@@ -935,33 +1225,16 @@ class TiledPageItem(QGraphicsItem):
         eff_zoom = raw_zoom * dpr
 
         hires_valid = self._hires_pixmap is not None and not self._hires_pixmap.isNull()
-        hd_valid = self._hd_pixmap is not None and not self._hd_pixmap.isNull()
-        draft_valid = self._draft_hd_pixmap is not None and not self._draft_hd_pixmap.isNull()
-        hd_covers = hd_valid and self._hd_rect.contains(exposed)
         need_l2 = (not hires_valid) or (eff_zoom > self._hires_scale * 1.05)
         use_l1 = hires_valid and (eff_zoom > self._base_scale * 1.05 or self._base_pixmap.isNull())
 
-        if hd_covers and need_l2:
-            # Zero-overdraw single-layer L2 viewport HD blit
-            self._draw_cropped_pixmap(painter, self._hd_rect, self._hd_pixmap, exposed)  # type: ignore[arg-type]
-        else:
+        if not need_l2:
             if use_l1:
                 self._draw_cropped_pixmap(painter, bounds, self._hires_pixmap, exposed)  # type: ignore[arg-type]
             elif not self._base_pixmap.isNull():
                 self._draw_cropped_pixmap(painter, bounds, self._base_pixmap, exposed)
-            # Fast Pass-1 aliased draft fills newly revealed outer areas on ultra-dense CAD
-            if draft_valid and need_l2 and self._draft_hd_rect.intersects(exposed):
-                self._draw_cropped_pixmap(
-                    painter, self._draft_hd_rect, self._draft_hd_pixmap, exposed  # type: ignore[arg-type]
-                )
-            # Always retain prior crisp AA center even during zoom-out / interactive zoom!
-            if (
-                hd_valid
-                and need_l2
-                and self._hd_rect.intersects(exposed)
-                and self._hd_zoom >= raw_zoom * 0.40
-            ):
-                self._draw_cropped_pixmap(painter, self._hd_rect, self._hd_pixmap, exposed)  # type: ignore[arg-type]
+        else:
+            self._paint_l2_stack(painter, bounds, exposed, raw_zoom, dpr, use_l1)
 
         # Never dispatch partial-exposedRect HD renders from inside paint()!
         if self._renderer is None:
@@ -1972,10 +2245,8 @@ class PdfCanvasView(QGraphicsView):
         if self._page_item is None or self._smooth_zoom_timer.isActive():
             return
         vis = self.mapToScene(self.viewport().rect()).boundingRect()
-        # Modest 15% overscan on pan settle cushions micro-scrolls without hitting the 4096 cap
-        ow = vis.width() * 0.15
-        oh = vis.height() * 0.15
-        self._request_hd_for_current_view(visible_rect=vis.adjusted(-ow, -oh, ow, oh))
+        # Settled request_hd_viewport automatically adds bounded 11% overscan
+        self._request_hd_for_current_view(visible_rect=vis)
 
     def _request_hd_for_current_view(
         self,
@@ -2043,16 +2314,16 @@ class PdfCanvasView(QGraphicsView):
                 dpr = self._viewport_dpr()
                 if not self._page_item.hires_covers_zoom(self._zoom_factor, dpr):
                     vis_rect = self.mapToScene(self.viewport().rect()).boundingRect()
+                    clipped_vis = vis_rect.intersected(self._page_item.boundingRect())
                     hd_ok = (
                         self._page_item._hd_pixmap is not None
                         and not self._page_item._hd_pixmap.isNull()
-                        and self._page_item._hd_rect.contains(
-                            vis_rect.intersected(self._page_item.boundingRect())
+                        and self._page_item._rect_contains_with_tol(
+                            self._page_item._hd_rect, clipped_vis, self._zoom_factor
                         )
-                        and self._page_item._hd_zoom > 0.0
-                        and abs(self._zoom_factor - self._page_item._hd_zoom)
-                        / max(self._page_item._hd_zoom, 0.01)
-                        <= 0.03
+                        and _HD_CACHE_ZOOM_MIN_RATIO * self._zoom_factor
+                        <= self._page_item._hd_zoom
+                        <= _HD_CACHE_ZOOM_MAX_RATIO * self._zoom_factor
                     )
                     if not hd_ok and not self._page_item.has_matching_inflight(
                         self._zoom_factor, vis_rect
@@ -2133,10 +2404,12 @@ class PdfCanvasView(QGraphicsView):
             self._smooth_anchor_vp = None
             self._hd_refine_timer.stop()
             self._hd_request_timer.stop()
+            self._pan_hd_timer.stop()
             self._pending_hd_target = None
             if self._page_item is not None:
                 self._page_item.set_interactive_zooming(False)
         else:
+            self._pan_hd_timer.stop()
             if self._page_item is not None:
                 self._page_item.set_interactive_zooming(True)
             if not self._smooth_zoom_timer.isActive():
@@ -3021,6 +3294,7 @@ class PdfCanvasView(QGraphicsView):
                     else:
                         self._page_item.prefetch_tiles_for_zoom(target, pred_rect)
                 self._hd_refine_timer.stop()
+                self._pan_hd_timer.stop()
                 if not self._smooth_zoom_timer.isActive():
                     self._smooth_zoom_timer.setInterval(self._refresh_interval_ms())
                     self._smooth_last_tick = 0.0
