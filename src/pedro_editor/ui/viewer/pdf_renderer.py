@@ -7,7 +7,8 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from enum import IntEnum
 from pathlib import Path
 
 import pymupdf
@@ -40,6 +41,17 @@ _QTPDF_MAX_SCALED_SIDE = 600_000
 _MAX_OPEN_DOCS = 3
 _SLOW_PAGE_THRESHOLD_MS = 25.0
 _DRAFT_SCALE_FACTOR = 0.5
+_MAX_SPECULATIVE_QUEUE = 6
+
+
+class RenderPriority(IntEnum):
+    """Strict render dispatch priorities (lower value = higher priority)."""
+
+    INTERACTIVE_VP = 0
+    CTRL_PREBAKE = 1
+    HOVER_FOVEA = 2
+    SETTLE_LOOKAHEAD = 3
+    L1_HIRES = 4
 
 
 @dataclass(frozen=True)
@@ -59,6 +71,10 @@ class ViewportRenderRequest:
     clip_scene_rect: QRectF
     draft: bool = False
     aa_clip_scene_rect: QRectF | None = None
+    priority: int = RenderPriority.INTERACTIVE_VP
+    speculative: bool = False
+    cache_bucket: str = "vp"
+    slot_tag: str = ""
 
 
 @dataclass(frozen=True)
@@ -146,14 +162,16 @@ def _compute_viewport_geometry(
     clip_b = math.ceil(clip.bottom() * eff_scale)
     clip_w = max(1, min(MAX_VIEWPORT_BITMAP_SIDE, clip_r - clip_x))
     clip_h = max(1, min(MAX_VIEWPORT_BITMAP_SIDE, clip_b - clip_y))
-    actual_rect = QRectF(
-        clip_x / eff_scale,
-        clip_y / eff_scale,
-        clip_w / eff_scale,
-        clip_h / eff_scale,
-    )
     scaled_w = max(clip_x + clip_w, round(req.page_width_pt * eff_scale))
     scaled_h = max(clip_y + clip_h, round(req.page_height_pt * eff_scale))
+    actual_sx = scaled_w / max(1.0, float(req.page_width_pt))
+    actual_sy = scaled_h / max(1.0, float(req.page_height_pt))
+    actual_rect = QRectF(
+        clip_x / actual_sx,
+        clip_y / actual_sy,
+        clip_w / actual_sx,
+        clip_h / actual_sy,
+    )
     return (actual_rect, eff_scale, clip_x, clip_y, clip_w, clip_h, scaled_w, scaled_h)
 
 
@@ -196,7 +214,9 @@ def _build_qtpdf_viewport_options(
             | QPdfDocumentRenderOptions.RenderFlag.OptimizedForLcd
         )
     opts.setScaledSize(QSize(scaled_w, scaled_h))
-    opts.setScaledClipRect(QRect(clip_x, clip_y, clip_w, clip_h))
+    # Compensate for QtPdf's QRect::right()-left() (inclusive right/bottom) off-by-one in
+    # scaledClipRect so clipped viewport & fovea renders align to 0.000 px with L1 and overlays.
+    opts.setScaledClipRect(QRect(clip_x, clip_y, clip_w + 1, clip_h + 1))
     return opts
 
 
@@ -243,6 +263,7 @@ class _PdfViewportWorker(QObject):
     """Fallback worker running in a dedicated QThread (for >64MB/PyMuPDF fallback & unit tests)."""
 
     rendered = Signal(int, str, int, float, object, object, bool)
+    speculative_rendered = Signal(int, str, int, float, object, object, str)
     full_page_rendered = Signal(int, str, int, float, object)
 
     def __init__(
@@ -280,21 +301,30 @@ class _PdfViewportWorker(QObject):
     def process_pending(self) -> None:
         while True:
             req: ViewportRenderRequest | None = None
+            spec_req: ViewportRenderRequest | None = None
             full_req: FullPageRenderRequest | None = None
             with self._lock:
-                # Viewport HD requests always preempt background full-page pre-baking
+                # Strict priority: INTERACTIVE_VP > speculative (by priority) > L1_HIRES
                 pending_vp: ViewportRenderRequest | None = self._state.get("pending")  # type: ignore[assignment]
                 if pending_vp is not None:
                     req = pending_vp
                     self._state["pending"] = None
                 else:
-                    pending_full: FullPageRenderRequest | None = self._state.get("pending_full")  # type: ignore[assignment]
-                    if pending_full is not None:
-                        full_req = pending_full
-                        self._state["pending_full"] = None
+                    pending_spec: list[ViewportRenderRequest] = self._state.get("pending_spec")  # type: ignore[assignment]
+                    if pending_spec:
+                        best_idx = min(
+                            range(len(pending_spec)),
+                            key=lambda idx: int(pending_spec[idx].priority),
+                        )
+                        spec_req = pending_spec.pop(best_idx)
                     else:
-                        self._state["busy"] = False
-                        return
+                        pending_full: FullPageRenderRequest | None = self._state.get("pending_full")  # type: ignore[assignment]
+                        if pending_full is not None:
+                            full_req = pending_full
+                            self._state["pending_full"] = None
+                        else:
+                            self._state["busy"] = False
+                            return
             if req is not None:
                 try:
                     result = self._render_one(req)
@@ -333,6 +363,22 @@ class _PdfViewportWorker(QObject):
                                     clip_scene_rect=aa_clip,
                                     draft=False,
                                 )
+            elif spec_req is not None:
+                try:
+                    spec_result = self._render_one(spec_req)
+                except Exception:
+                    spec_result = None
+                if spec_result is not None:
+                    actual_rect, img = spec_result
+                    self.speculative_rendered.emit(
+                        spec_req.generation,
+                        spec_req.doc_key,
+                        spec_req.source_page_index,
+                        spec_req.zoom,
+                        actual_rect,
+                        img,
+                        spec_req.cache_bucket,
+                    )
             elif full_req is not None:
                 try:
                     full_result = self._render_full_page(full_req)
@@ -477,6 +523,7 @@ class AsyncPdfViewportRenderer(QObject):
 
     viewport_ready = Signal(int, str, int, float, object, object)
     viewport_draft_ready = Signal(int, str, int, float, object, object)
+    speculative_ready = Signal(int, str, int, float, object, object, str)
     full_page_ready = Signal(int, str, int, float, object)
     _trigger_worker = Signal()
     _invalidate_signal = Signal(str)
@@ -494,6 +541,7 @@ class AsyncPdfViewportRenderer(QObject):
             tuple[int, str, ViewportRenderRequest | FullPageRenderRequest, object, float] | None
         ) = None
         self._qtpdf_pending_vp: ViewportRenderRequest | None = None
+        self._qtpdf_spec_queue: list[ViewportRenderRequest] = []
         self._qtpdf_pending_full: FullPageRenderRequest | None = None
         self._page_render_ms: dict[tuple[str, int], float] = {}
         self._qtpdf_renderer: object | None = None
@@ -506,7 +554,12 @@ class AsyncPdfViewportRenderer(QObject):
         # Fallback worker thread (lazy start on first fallback submission; always available
         # for unit tests invoking renderer._worker._render_one directly).
         self._lock = threading.Lock()
-        self._state: dict[str, object] = {"pending": None, "pending_full": None, "busy": False}
+        self._state: dict[str, object] = {
+            "pending": None,
+            "pending_spec": [],
+            "pending_full": None,
+            "busy": False,
+        }
         self._thread = QThread(self)
         self._worker = _PdfViewportWorker(self._lock, self._state)
         self._worker.moveToThread(self._thread)
@@ -517,6 +570,9 @@ class AsyncPdfViewportRenderer(QObject):
         self._close_all_signal.connect(self._worker.close_all, Qt.ConnectionType.QueuedConnection)
         self._worker.rendered.connect(
             self._on_fallback_rendered, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.speculative_rendered.connect(
+            self._on_fallback_speculative_rendered, Qt.ConnectionType.QueuedConnection
         )
         self._worker.full_page_rendered.connect(
             self.full_page_ready.emit, Qt.ConnectionType.QueuedConnection
@@ -543,6 +599,20 @@ class AsyncPdfViewportRenderer(QObject):
         else:
             self.viewport_ready.emit(gen, doc_key, source_page_index, zoom, rect, img)
 
+    def _on_fallback_speculative_rendered(
+        self,
+        gen: int,
+        doc_key: str,
+        source_page_index: int,
+        zoom: float,
+        rect: object,
+        img: object,
+        cache_bucket: str,
+    ) -> None:
+        if self._shut_down:
+            return
+        self.speculative_ready.emit(gen, doc_key, source_page_index, zoom, rect, img, cache_bucket)
+
     def page_render_ms(self, doc_key: str, source_page_index: int) -> float:
         """Return exponential moving average of full-res AA viewport render time (ms)."""
         return self._page_render_ms.get((doc_key, source_page_index), 0.0)
@@ -554,6 +624,61 @@ class AsyncPdfViewportRenderer(QObject):
     def is_busy(self) -> bool:
         """Return True while a C++ QtPdf render is currently in flight."""
         return self._qtpdf_in_flight is not None
+
+    def in_flight_priority(self) -> int | None:
+        """Return the ``RenderPriority`` of the currently executing QtPdf render, if any."""
+        in_flight = self._qtpdf_in_flight
+        if in_flight is None:
+            return None
+        _rid, kind, req, _meta, _t0 = in_flight
+        if kind == "full":
+            return int(RenderPriority.L1_HIRES)
+        if isinstance(req, ViewportRenderRequest):
+            return int(req.priority)
+        return int(RenderPriority.INTERACTIVE_VP)
+
+    def has_interactive_vp_work(self) -> bool:
+        """Return True when an INTERACTIVE_VP job is currently in flight or queued."""
+        if self._qtpdf_pending_vp is not None:
+            return True
+        if self._qtpdf_in_flight is not None and self._qtpdf_in_flight[1] == "vp":
+            return True
+        with self._lock:
+            return self._state.get("pending") is not None
+
+    def has_active_interactive_or_ctrl(self) -> bool:
+        """Return True when interactive viewport or Ctrl-prebake work is active or queued."""
+        if self._qtpdf_pending_vp is not None:
+            return True
+        prio = self.in_flight_priority()
+        if prio is not None and prio <= int(RenderPriority.CTRL_PREBAKE):
+            return True
+        return any(
+            int(r.priority) <= int(RenderPriority.CTRL_PREBAKE) for r in self._qtpdf_spec_queue
+        )
+
+    def pending_speculative_count(self) -> int:
+        """Return number of queued speculative renders waiting in the priority queue."""
+        return len(self._qtpdf_spec_queue)
+
+    @staticmethod
+    def _enqueue_spec_item(
+        queue: list[ViewportRenderRequest], req: ViewportRenderRequest
+    ) -> None:
+        if int(req.priority) <= int(RenderPriority.CTRL_PREBAKE):
+            queue[:] = [r for r in queue if int(r.priority) < int(RenderPriority.HOVER_FOVEA)]
+        if req.slot_tag:
+            for idx, existing in enumerate(queue):
+                if existing.slot_tag == req.slot_tag:
+                    queue[idx] = req
+                    return
+        queue.append(req)
+        while len(queue) > _MAX_SPECULATIVE_QUEUE:
+            worst_idx = max(
+                range(len(queue)),
+                key=lambda idx: (int(queue[idx].priority), -idx),
+            )
+            queue.pop(worst_idx)
 
     def _record_render_ms(self, doc_key: str, source_page_index: int, elapsed_ms: float) -> None:
         key = (doc_key, source_page_index)
@@ -615,7 +740,7 @@ class AsyncPdfViewportRenderer(QObject):
             return
         self._flush_deferred_evicts()
 
-        # Viewport HD requests ALWAYS preempt background L1 full-page pre-baking
+        # Priority 0: INTERACTIVE_VP ALWAYS preempts speculative & background L1 work
         if self._qtpdf_pending_vp is not None:
             req = self._qtpdf_pending_vp
             self._qtpdf_pending_vp = None
@@ -652,6 +777,44 @@ class AsyncPdfViewportRenderer(QObject):
             self._qtpdf_in_flight = (req_id, "vp", req, actual_rect, t0)
             return
 
+        # Priority 1..3: CTRL_PREBAKE > HOVER_FOVEA > SETTLE_LOOKAHEAD
+        while self._qtpdf_spec_queue:
+            best_idx = min(
+                range(len(self._qtpdf_spec_queue)),
+                key=lambda idx: (int(self._qtpdf_spec_queue[idx].priority), idx),
+            )
+            spec_req = self._qtpdf_spec_queue.pop(best_idx)
+            geom = _compute_viewport_geometry(spec_req)
+            if geom is None:
+                continue
+            actual_rect, _scale, clip_x, clip_y, clip_w, clip_h, scaled_w, scaled_h = geom
+            if (
+                spec_req.pdf_bytes is None
+                or scaled_w > _QTPDF_MAX_SCALED_SIDE
+                or scaled_h > _QTPDF_MAX_SCALED_SIDE
+            ):
+                self._submit_fallback_spec(spec_req)
+                continue
+            qdoc = self._get_or_open_qtpdf_doc(spec_req.doc_key, spec_req.pdf_bytes)
+            if qdoc is None or not (0 <= spec_req.source_page_index < qdoc.pageCount()):  # type: ignore[attr-defined]
+                self._submit_fallback_spec(spec_req)
+                continue
+            if self._qtpdf_active_doc_key != spec_req.doc_key:
+                self._qtpdf_renderer.setDocument(qdoc)  # type: ignore[attr-defined]
+                self._qtpdf_active_doc_key = spec_req.doc_key
+            opts = _build_qtpdf_viewport_options(
+                spec_req, clip_x, clip_y, clip_w, clip_h, scaled_w, scaled_h
+            )
+            t0 = time.perf_counter()
+            req_id = int(
+                self._qtpdf_renderer.requestPage(  # type: ignore[attr-defined]
+                    spec_req.source_page_index, QSize(clip_w, clip_h), opts
+                )
+            )
+            self._qtpdf_in_flight = (req_id, "spec", spec_req, actual_rect, t0)
+            return
+
+        # Priority 4: L1_HIRES full-page background mipmap
         if self._qtpdf_pending_full is not None:
             full_req = self._qtpdf_pending_full
             self._qtpdf_pending_full = None
@@ -743,6 +906,17 @@ class AsyncPdfViewportRenderer(QObject):
                         meta,
                         rgb32,
                     )
+            elif kind == "spec" and isinstance(req, ViewportRenderRequest):
+                # Speculative pre-bakes never touch _page_render_ms EMA or trigger 2-pass draft
+                self.speculative_ready.emit(
+                    req.generation,
+                    req.doc_key,
+                    req.source_page_index,
+                    req.zoom,
+                    meta,
+                    rgb32,
+                    req.cache_bucket,
+                )
             elif kind == "full" and isinstance(req, FullPageRenderRequest):
                 self.full_page_ready.emit(
                     req.generation,
@@ -763,6 +937,16 @@ class AsyncPdfViewportRenderer(QObject):
             self._state["busy"] = True
         self._trigger_worker.emit()
 
+    def _submit_fallback_spec(self, req: ViewportRenderRequest) -> None:
+        self._ensure_fallback_thread()
+        with self._lock:
+            pending_spec: list[ViewportRenderRequest] = self._state["pending_spec"]  # type: ignore[assignment]
+            self._enqueue_spec_item(pending_spec, req)
+            if self._state["busy"]:
+                return
+            self._state["busy"] = True
+        self._trigger_worker.emit()
+
     def _submit_fallback_full(self, req: FullPageRenderRequest) -> None:
         self._ensure_fallback_thread()
         with self._lock:
@@ -778,15 +962,46 @@ class AsyncPdfViewportRenderer(QObject):
         with self._lock:
             self._state["pending"] = None
 
+    def cancel_speculative(self, min_priority: int = RenderPriority.CTRL_PREBAKE) -> None:
+        """Drop queued speculative jobs at or below urgency ``min_priority``."""
+        cutoff = int(min_priority)
+        self._qtpdf_spec_queue = [
+            r for r in self._qtpdf_spec_queue if int(r.priority) < cutoff
+        ]
+        with self._lock:
+            pending_spec: list[ViewportRenderRequest] = self._state["pending_spec"]  # type: ignore[assignment]
+            self._state["pending_spec"] = [
+                r for r in pending_spec if int(r.priority) < cutoff
+            ]
+
     def submit(self, req: ViewportRenderRequest) -> None:
-        """Submit a viewport render request using 1-in-flight latest-wins coalescing."""
+        """Submit an interactive viewport render, preempting queued speculative pre-bakes."""
         if self._shut_down:
             return
+        self.cancel_speculative()
         if self._can_use_qtpdf_vp(req):
             self._qtpdf_pending_vp = req
             self._dispatch_next_qtpdf()
             return
         self._submit_fallback_vp(req)
+
+    def submit_speculative(self, req: ViewportRenderRequest) -> None:
+        """Submit a background speculative fovea/lookahead AA render into the priority queue."""
+        if self._shut_down:
+            return
+        norm_prio = max(int(RenderPriority.CTRL_PREBAKE), int(req.priority))
+        norm_req = replace(
+            req,
+            draft=False,
+            aa_clip_scene_rect=None,
+            speculative=True,
+            priority=norm_prio,
+        )
+        if self._can_use_qtpdf_vp(norm_req):
+            self._enqueue_spec_item(self._qtpdf_spec_queue, norm_req)
+            self._dispatch_next_qtpdf()
+            return
+        self._submit_fallback_spec(norm_req)
 
     def submit_full_page(self, req: FullPageRenderRequest) -> None:
         """Submit a background full-page Hi-Res (L1 mipmap) render request."""
@@ -806,8 +1021,12 @@ class AsyncPdfViewportRenderer(QObject):
             self._page_render_ms.pop(k, None)
         if self._qtpdf_pending_vp is not None and self._qtpdf_pending_vp.doc_key == doc_key:
             self._qtpdf_pending_vp = None
+        self._qtpdf_spec_queue = [r for r in self._qtpdf_spec_queue if r.doc_key != doc_key]
         if self._qtpdf_pending_full is not None and self._qtpdf_pending_full.doc_key == doc_key:
             self._qtpdf_pending_full = None
+        with self._lock:
+            pending_spec: list[ViewportRenderRequest] = self._state["pending_spec"]  # type: ignore[assignment]
+            self._state["pending_spec"] = [r for r in pending_spec if r.doc_key != doc_key]
         if self._qtpdf_in_flight is not None and self._qtpdf_in_flight[2].doc_key == doc_key:
             self._qtpdf_deferred_evict.add(doc_key)
         else:
@@ -821,6 +1040,7 @@ class AsyncPdfViewportRenderer(QObject):
             return
         self._shut_down = True
         self._qtpdf_pending_vp = None
+        self._qtpdf_spec_queue.clear()
         self._qtpdf_pending_full = None
         self._qtpdf_in_flight = None
         self._qtpdf_deferred_evict.clear()
@@ -834,6 +1054,7 @@ class AsyncPdfViewportRenderer(QObject):
             self._close_qtpdf_entry(key)
         with self._lock:
             self._state["pending"] = None
+            self._state["pending_spec"] = []
             self._state["pending_full"] = None
         if self._thread.isRunning():
             self._close_all_signal.emit()
