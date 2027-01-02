@@ -65,8 +65,9 @@ class ThumbnailSidebar(QWidget):
 
         self._close_btn = QToolButton()
         self._close_btn.setText("×")
+        self._close_btn.setProperty("compactIcon", True)
         self._close_btn.setAutoRaise(True)
-        self._close_btn.setFixedSize(22, 22)
+        self._close_btn.setFixedSize(24, 24)
         self._close_btn.clicked.connect(self.close_requested.emit)
         header.addWidget(self._close_btn)
         self._header_widget.setVisible(show_header)
