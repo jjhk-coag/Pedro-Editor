@@ -230,6 +230,7 @@ class LabelStyle:
     bold: bool = True
     italic: bool = False
     align_with_line: bool = False
+    rotation: float = 0.0
     offset_x: float = 0.0
     offset_y: float = 0.0
     show_leader: bool = True
@@ -291,6 +292,12 @@ class LabelStyle:
             "align_with_line",
             _validate_bool(self.align_with_line, "align_with_line"),
         )
+        rot = _validate_finite_number(self.rotation, "LabelStyle.rotation")
+        if not (-180.0 <= rot <= 180.0):
+            raise InvalidInputError(
+                f"LabelStyle.rotation must be in [-180.0, 180.0], got {self.rotation!r}"
+            )
+        object.__setattr__(self, "rotation", rot)
         object.__setattr__(
             self, "offset_x", _validate_finite_number(self.offset_x, "offset_x")
         )
@@ -635,6 +642,15 @@ def _measurement_line_angle_deg(spec: MeasurementSpec) -> float:
     if spec.kind in (MeasurementKind.DISTANCE, MeasurementKind.POLYLINE):
         return _primary_polyline_angle_deg(spec.points)
     return 0.0
+
+
+def effective_label_rotation_deg(
+    style: LabelStyle,
+    line_angle_deg: float = 0.0,
+) -> float:
+    """Return effective label rotation: aligned segment angle plus ``style.rotation``."""
+    base = _normalize_upright_angle(line_angle_deg) if style.align_with_line else 0.0
+    return base + style.rotation
 
 
 def _format_measurement_display_label(
@@ -1025,11 +1041,12 @@ def _draw_styled_pdf_label(
     pad_x = max(6.0, style.font_size * 0.6) + extra_x
     box_w = max(24.0, max_line_w + 2.0 * pad_x)
 
-    angle_deg = _normalize_upright_angle(line_angle_deg) if style.align_with_line else 0.0
+    align_angle = _normalize_upright_angle(line_angle_deg) if style.align_with_line else 0.0
+    angle_deg = effective_label_rotation_deg(style, line_angle_deg)
     has_offset = abs(style.offset_x) > 1e-6 or abs(style.offset_y) > 1e-6
 
-    if style.align_with_line and abs(angle_deg) > 1e-3:
-        rad = math.radians(angle_deg)
+    if style.align_with_line and abs(align_angle) > 1e-3:
+        rad = math.radians(align_angle)
         gap = box_h * 0.5 + 6.0
         base_cx = anchor_x + math.sin(rad) * gap
         base_cy = anchor_y - math.cos(rad) * gap

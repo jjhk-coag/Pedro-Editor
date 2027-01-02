@@ -75,6 +75,10 @@ from pedro_editor.core import (
     rotate_pages,
     split_pdf,
 )
+from pedro_editor.ui.extended_tooltips import (
+    install_extended_tooltips,
+    set_extended_tooltip,
+)
 from pedro_editor.ui.file_backstage import FileBackstageView
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.icons import get_icon
@@ -148,10 +152,15 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(560, 400)
         self.resize(1280, 820)
         self.setAcceptDrops(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            install_extended_tooltips(app)
         self._build_ui()
         self._restore_saved_state()
         self._apply_current_theme()
         self._retranslate_ui()
+        self._sync_qat_and_title()
         self._set_status_ready()
         QShortcut(QKeySequence("F1"), self, self.show_shortcuts_dialog)
         QShortcut(QKeySequence("F11"), self, self.toggle_fullscreen)
@@ -530,8 +539,97 @@ class MainWindow(QMainWindow):
         if isinstance(lang, str):
             self.set_language(lang)
 
+    def _update_window_title(self) -> None:
+        base = self._t("app_title")
+        if hasattr(self, "_viewer_tab") and self._viewer_tab.document_path is not None:
+            doc_name = self._viewer_tab.document_path.name
+            dirty = "*" if self._viewer_tab.session.is_dirty else ""
+            self.setWindowTitle(f"{doc_name}{dirty} — {base}")
+        else:
+            self.setWindowTitle(base)
+
+    def _sync_qat_and_title(self) -> None:
+        self._update_window_title()
+        if not hasattr(self, "_viewer_tab") or not hasattr(self, "_qat_save_btn"):
+            return
+        has_doc = self._viewer_tab.document_path is not None
+        can_undo = self._viewer_tab.undo_stack.canUndo()
+        can_redo = self._viewer_tab.undo_stack.canRedo()
+        self._set_qat_state(
+            self._qat_save_btn,
+            has_doc,
+            f"{self._t('viewer_save_copy')} (Ctrl+S)",
+            "reason_no_document",
+            "ext_tip_save",
+        )
+        self._set_qat_state(
+            self._qat_print_btn,
+            has_doc,
+            f"{self._t('bs_print')} (Ctrl+P)",
+            "reason_no_document",
+            "ext_tip_print",
+        )
+        self._set_qat_state(
+            self._qat_undo_btn,
+            can_undo,
+            f"{self._t('viewer_undo')} (Ctrl+Z)",
+            "reason_nothing_to_undo",
+            "ext_tip_undo",
+        )
+        self._set_qat_state(
+            self._qat_redo_btn,
+            can_redo,
+            f"{self._t('viewer_redo')} (Ctrl+Y)",
+            "reason_nothing_to_redo",
+            "ext_tip_redo",
+        )
+        if hasattr(self, "_use_open_pdf_btn"):
+            lbl_u = self._t("ribbon_use_open_pdf")
+            base_tip = f"{lbl_u} — {self._t('proc_tip_use_open')}"
+            self._set_qat_state(
+                self._use_open_pdf_btn,
+                has_doc,
+                base_tip,
+                "reason_no_document",
+                "proc_tip_use_open",
+            )
+
+    def _set_qat_state(
+        self,
+        btn: QToolButton,
+        enabled: bool,
+        base_tip: str,
+        reason_key: str,
+        ext_key: str,
+    ) -> None:
+        btn.setEnabled(bool(enabled))
+        if enabled:
+            btn.setToolTip(base_tip)
+        else:
+            btn.setToolTip(
+                f"{base_tip}\n({self._t('disabled_reason_prefix')}: {self._t(reason_key)})"
+            )
+        set_extended_tooltip(btn, self._t(ext_key))
+
+    def _on_undo_redo_state_changed(self, can_undo: bool, can_redo: bool) -> None:
+        if hasattr(self, "_qat_undo_btn"):
+            self._set_qat_state(
+                self._qat_undo_btn,
+                can_undo,
+                f"{self._t('viewer_undo')} (Ctrl+Z)",
+                "reason_nothing_to_undo",
+                "ext_tip_undo",
+            )
+            self._set_qat_state(
+                self._qat_redo_btn,
+                can_redo,
+                f"{self._t('viewer_redo')} (Ctrl+Y)",
+                "reason_nothing_to_redo",
+                "ext_tip_redo",
+            )
+
     def _retranslate_ui(self) -> None:
-        self.setWindowTitle(self._t("app_title"))
+        self._update_window_title()
 
         for lbl, key in self._label_bindings:
             lbl.setText(self._t(key))
@@ -581,19 +679,31 @@ class MainWindow(QMainWindow):
             self._ribbon.setTabText(3, self._t("ribbon_view"))
         if hasattr(self, "_file_btn"):
             self._file_btn.setText(self._t("ribbon_file"))
+            self._file_btn.setToolTip(self._t("ribbon_file"))
+            set_extended_tooltip(self._file_btn, self._t("ext_tip_file"))
+        if hasattr(self, "_theme_combo"):
+            self._theme_combo.setToolTip(self._t("theme_label").rstrip(":"))
+            set_extended_tooltip(self._theme_combo, self._t("ext_tip_theme"))
+        if hasattr(self, "_shortcuts_btn"):
+            self._shortcuts_btn.setToolTip(self._t("shortcuts_btn"))
+            set_extended_tooltip(self._shortcuts_btn, self._t("ext_tip_shortcuts"))
+        if hasattr(self, "_lang_combo"):
+            self._lang_combo.setToolTip(self._t("language_label").rstrip(":"))
+            set_extended_tooltip(self._lang_combo, self._t("ext_tip_lang"))
         if hasattr(self, "_qat_open_btn"):
             self._qat_open_btn.setToolTip(f"{self._t('viewer_open_pdf')} (Ctrl+O)")
-            self._qat_save_btn.setToolTip(f"{self._t('viewer_save_copy')} (Ctrl+S)")
-            self._qat_print_btn.setToolTip(f"{self._t('bs_print')} (Ctrl+P)")
-            self._qat_undo_btn.setToolTip(f"{self._t('viewer_undo')} (Ctrl+Z)")
-            self._qat_redo_btn.setToolTip(f"{self._t('viewer_redo')} (Ctrl+Y)")
+            set_extended_tooltip(self._qat_open_btn, self._t("ext_tip_open"))
+            self._sync_qat_and_title()
         if hasattr(self, "_proc_back_btn"):
             self._proc_back_btn.setText(self._t("proc_back_to_editor"))
             self._proc_back_btn.setToolTip(self._t("proc_tip_back"))
+            set_extended_tooltip(self._proc_back_btn, self._t("proc_tip_back"))
             self._proc_open_btn.setText(self._t("proc_open_file_btn"))
             self._proc_open_btn.setToolTip(self._t("proc_tip_open"))
+            set_extended_tooltip(self._proc_open_btn, self._t("proc_tip_open"))
             self._proc_new_btn.setText(self._t("proc_new_blank_btn"))
             self._proc_new_btn.setToolTip(self._t("proc_tip_new_blank"))
+            set_extended_tooltip(self._proc_new_btn, self._t("proc_tip_new_blank"))
         if hasattr(self, "_backstage"):
             self._backstage.retranslate_ui(self._lang)
         if hasattr(self, "_comp_estimate_lbl"):
@@ -616,10 +726,11 @@ class MainWindow(QMainWindow):
                     btn.setText(label)
                     tip = self._t(proc_tip_keys[idx - 1])
                     btn.setToolTip(f"{label} — {tip}")
+                    set_extended_tooltip(btn, tip)
         if hasattr(self, "_use_open_pdf_btn"):
             lbl_u = self._t("ribbon_use_open_pdf")
             self._use_open_pdf_btn.setText(lbl_u)
-            self._use_open_pdf_btn.setToolTip(f"{lbl_u} — {self._t('proc_tip_use_open')}")
+            self._sync_qat_and_title()
         if hasattr(self, "_proc_preview_pane"):
             self._proc_preview_pane.retranslate_ui(self._lang)
 
@@ -749,8 +860,8 @@ class MainWindow(QMainWindow):
             self._qat_redo_btn,
         ):
             left_c_l.addWidget(qb)
-        self._viewer_tab.undo_stack.canUndoChanged.connect(self._qat_undo_btn.setEnabled)
-        self._viewer_tab.undo_stack.canRedoChanged.connect(self._qat_redo_btn.setEnabled)
+        self._viewer_tab.session_state_changed.connect(self._sync_qat_and_title)
+        self._viewer_tab.undo_redo_state_changed.connect(self._on_undo_redo_state_changed)
 
         self._ribbon = QTabWidget()
         self._ribbon.setMaximumHeight(118)
@@ -1158,12 +1269,12 @@ class MainWindow(QMainWindow):
         self._tabs.setCurrentIndex(0)
 
     def _on_backstage_close_current(self) -> None:
-        self._viewer_tab.close_tab(self._viewer_tab._active_doc_idx)
-        self.open_backstage(0)
+        if self._viewer_tab.close_tab(self._viewer_tab._active_doc_idx, prompt=True):
+            self.open_backstage(0)
 
     def _on_backstage_close_all(self) -> None:
-        self._viewer_tab.close_all_documents()
-        self.open_backstage(0)
+        if self._viewer_tab.close_all_documents(prompt=True):
+            self.open_backstage(0)
 
     def _on_backstage_grid_changed(self, mode_str: str) -> None:
         self._viewer_tab.set_grid_mode(
@@ -2249,11 +2360,14 @@ class MainWindow(QMainWindow):
         super().dropEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        """Persist window/workspace preferences and close all open PDF handles cleanly."""
+        """Prompt for unsaved changes, persist preferences, and close all open PDF handles."""
+        if not self._viewer_tab.confirm_unsaved_changes():
+            event.ignore()
+            return
         self._prefs.set_window_geometry(bytes(self.saveGeometry()))
         self._prefs.set_workspace_state(self._viewer_tab.save_workspace_state())
         self._proc_preview_pane.close_document()
-        self._viewer_tab.close_all_documents()
+        self._viewer_tab.close_all_documents(prompt=False)
         for snap in self._proc_temp_snapshots:
             if snap.exists():
                 snap.unlink(missing_ok=True)
@@ -2266,6 +2380,8 @@ def main() -> int:
     app = QApplication.instance()
     if app is None:
         app = QApplication(sys.argv)
+    if isinstance(app, QApplication):
+        install_extended_tooltips(app)
     window = MainWindow()
     window.show()
     return app.exec()

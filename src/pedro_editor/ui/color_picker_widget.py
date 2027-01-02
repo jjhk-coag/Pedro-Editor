@@ -18,8 +18,16 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
+from pedro_editor.ui.extended_tooltips import set_extended_tooltip
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.preferences import AppPreferences
+
+DEFAULT_RECENT_COLORS: tuple[str, ...] = (
+    "#DC2626",
+    "#2563EB",
+    "#059669",
+    "#0F172A",
+)
 
 QUICK_SWATCHES: tuple[str, ...] = (
     "#0F172A",
@@ -126,6 +134,7 @@ class DualColorControl(QWidget):
     """Two-slot color switcher: click inactive slot to swap instantly, or active to pick."""
 
     active_color_changed = Signal(object)
+    recent_colors_changed = Signal()
 
     def __init__(
         self,
@@ -182,6 +191,10 @@ class DualColorControl(QWidget):
         self._slot_btns[0].setToolTip(tr("dual_color_slot1", lang))
         self._slot_btns[1].setToolTip(tr("dual_color_slot2", lang))
         self._menu_btn.setToolTip(tr("colors_recent", lang))
+        desc = tr("ext_tip_dual_color", lang)
+        set_extended_tooltip(self._slot_btns[0], desc)
+        set_extended_tooltip(self._slot_btns[1], desc)
+        set_extended_tooltip(self._menu_btn, desc)
 
     def set_active_color(self, rgb: tuple[float, float, float]) -> None:
         self._colors[self._active_slot] = (float(rgb[0]), float(rgb[1]), float(rgb[2]))
@@ -204,6 +217,7 @@ class DualColorControl(QWidget):
         def _picked(rgb: tuple[float, float, float]) -> None:
             self._colors[self._active_slot] = rgb
             self._refresh_swatches()
+            self.recent_colors_changed.emit()
             self.active_color_changed.emit(rgb)
 
         show_color_menu_with_recents(
@@ -225,3 +239,125 @@ class DualColorControl(QWidget):
                 btn.setStyleSheet(
                     f"background-color: {hx}; border: 1px solid #94A3B8; border-radius: 4px;"
                 )
+
+
+class RecentColorsStrip(QWidget):
+    """Compact ribbon palette showing a subtle title above 4 live-synced recent color swatches."""
+
+    color_selected = Signal(object)
+
+    def __init__(
+        self,
+        *,
+        preferences: AppPreferences | None = None,
+        lang: str = DEFAULT_LANGUAGE,
+        swatch_count: int = 4,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._prefs = preferences
+        self._lang = lang
+        self._swatch_count = max(1, int(swatch_count))
+        self._hex_colors: list[str] = list(DEFAULT_RECENT_COLORS[: self._swatch_count])
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(2, 0, 2, 0)
+        layout.setSpacing(2)
+
+        self._title_lbl = QLabel()
+        self._title_lbl.setProperty("muted", True)
+        self._title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._title_lbl.setStyleSheet("font-size: 7.5pt; padding: 0px;")
+        layout.addWidget(self._title_lbl)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(3)
+        self._swatch_btns: list[QToolButton] = []
+        for idx in range(self._swatch_count):
+            btn = QToolButton()
+            btn.setFixedSize(18, 18)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, i=idx: self._on_swatch_clicked(i))
+            row.addWidget(btn)
+            self._swatch_btns.append(btn)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        self.retranslate_ui(lang)
+        self.refresh()
+
+    @property
+    def swatch_buttons(self) -> tuple[QToolButton, ...]:
+        """Tuple of the 4 swatch ``QToolButton`` widgets."""
+        return tuple(self._swatch_btns)
+
+    @property
+    def title_label(self) -> QLabel:
+        """Subtle caption label rendered above the swatches."""
+        return self._title_lbl
+
+    @property
+    def swatch_colors(self) -> tuple[str, ...]:
+        """Current uppercase ``#RRGGBB`` strings shown in the strip."""
+        return tuple(self._hex_colors)
+
+    def _compute_palette(self) -> list[str]:
+        merged: list[str] = []
+        if self._prefs is not None:
+            for hx in self._prefs.get_recent_colors():
+                norm = hx.strip().upper()
+                if norm.startswith("#") and norm not in merged:
+                    merged.append(norm)
+        for hx in DEFAULT_RECENT_COLORS:
+            if hx not in merged:
+                merged.append(hx)
+        return merged[: self._swatch_count]
+
+    def refresh(self) -> None:
+        """Reload swatches from ``AppPreferences`` (padded with classic defaults)."""
+        self._hex_colors = self._compute_palette()
+        tip_desc = tr("ext_tip_recent_colors", self._lang)
+        title_txt = tr("colors_recent_short", self._lang)
+        for btn, hx in zip(self._swatch_btns, self._hex_colors, strict=True):
+            btn.setStyleSheet(
+                f"background-color: {hx}; border: 1px solid #64748B; "
+                f"border-radius: 3px; padding: 0px;"
+            )
+            btn.setToolTip(f"{title_txt}: {hx}")
+            set_extended_tooltip(btn, tip_desc)
+
+    def record_color(self, rgb_or_hex: tuple[float, float, float] | str) -> None:
+        """Record a color into ``AppPreferences`` and refresh the 4 visible swatches."""
+        hx = (
+            rgb_or_hex.strip().upper()
+            if isinstance(rgb_or_hex, str)
+            else _rgb_to_hex(rgb_or_hex)
+        )
+        if self._prefs is not None:
+            self._prefs.add_recent_color(hx)
+            self.refresh()
+            return
+        updated = [hx] + [c for c in self._hex_colors if c != hx]
+        self._hex_colors = updated[: self._swatch_count]
+        tip_desc = tr("ext_tip_recent_colors", self._lang)
+        title_txt = tr("colors_recent_short", self._lang)
+        for btn, col in zip(self._swatch_btns, self._hex_colors, strict=True):
+            btn.setStyleSheet(
+                f"background-color: {col}; border: 1px solid #64748B; "
+                f"border-radius: 3px; padding: 0px;"
+            )
+            btn.setToolTip(f"{title_txt}: {col}")
+            set_extended_tooltip(btn, tip_desc)
+
+    def retranslate_ui(self, lang: str) -> None:
+        self._lang = lang
+        self._title_lbl.setText(tr("colors_recent_short", lang))
+        self.refresh()
+
+    def _on_swatch_clicked(self, idx: int) -> None:
+        if 0 <= idx < len(self._hex_colors):
+            hx = self._hex_colors[idx]
+            rgb = _hex_to_rgb(hx)
+            self.record_color(hx)
+            self.color_selected.emit(rgb)

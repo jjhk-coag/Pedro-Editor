@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from pedro_editor.ui.extended_tooltips import set_extended_tooltip
 from pedro_editor.ui.i18n import DEFAULT_LANGUAGE, tr
 from pedro_editor.ui.icons import get_icon
 from pedro_editor.ui.preferences import ThemeMode
@@ -67,10 +68,13 @@ class FileBackstageView(QWidget):
         super().__init__(parent)
         self._lang = lang if lang in ("pl", "en") else DEFAULT_LANGUAGE
         self._dark = False
+        self._doc_available = False
         self._recent_paths: list[Path] = []
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
         self._build_ui()
         self.retranslate_ui(self._lang)
         self.apply_theme(False)
+        self.set_document_available(False)
 
     def _t(self, key: str) -> str:
         return tr(key, self._lang)
@@ -418,15 +422,34 @@ class FileBackstageView(QWidget):
         if btn is not None:
             btn.setChecked(True)
 
+    def _apply_doc_action_state(
+        self, btn: QPushButton, base_label_key: str, ext_key: str
+    ) -> None:
+        btn.setEnabled(self._doc_available)
+        base_tip = self._t(base_label_key)
+        if self._doc_available:
+            btn.setToolTip(base_tip)
+        else:
+            reason = self._t("reason_no_document")
+            btn.setToolTip(f"{base_tip}\n({self._t('disabled_reason_prefix')}: {reason})")
+        set_extended_tooltip(btn, self._t(ext_key))
+
+    def _refresh_doc_action_states(self) -> None:
+        for btn, label_key, ext_key in (
+            (self._save_btn, "bs_save_copy", "ext_tip_bs_save"),
+            (self._save_as_btn, "bs_save_as", "ext_tip_bs_save_as"),
+            (self._print_btn, "bs_print", "ext_tip_bs_print"),
+            (self._process_cur_btn, "bs_process_current", "ext_tip_bs_proc_cur"),
+            (self._proc_cur_action_btn, "bs_process_current", "ext_tip_bs_proc_cur"),
+            (self._close_doc_btn, "bs_close_doc", "ext_tip_bs_close"),
+            (self._close_all_btn, "bs_close_all", "ext_tip_bs_close_all"),
+        ):
+            self._apply_doc_action_state(btn, label_key, ext_key)
+
     def set_document_available(self, available: bool) -> None:
-        """Enable or disable document-dependent Backstage actions."""
-        self._save_btn.setEnabled(available)
-        self._save_as_btn.setEnabled(available)
-        self._print_btn.setEnabled(available)
-        self._process_cur_btn.setEnabled(available)
-        self._proc_cur_action_btn.setEnabled(available)
-        self._close_doc_btn.setEnabled(available)
-        self._close_all_btn.setEnabled(available)
+        """Enable or disable document-dependent Backstage actions with reason tooltips."""
+        self._doc_available = bool(available)
+        self._refresh_doc_action_states()
 
     def set_recent_files(self, paths: list[Path]) -> None:
         """Populate the searchable Recent Files list."""
@@ -484,21 +507,37 @@ class FileBackstageView(QWidget):
     def retranslate_ui(self, lang: str) -> None:
         self._lang = lang if lang in ("pl", "en") else "en"
         self._back_btn.setText(self._t("bs_back"))
+        self._back_btn.setToolTip(f"{self._t('bs_back')} (Esc)")
+        set_extended_tooltip(self._back_btn, self._t("ext_tip_bs_back"))
         self._nav_open_btn.setText(self._t("bs_open"))
+        self._nav_open_btn.setToolTip(self._t("bs_open"))
+        set_extended_tooltip(self._nav_open_btn, self._t("ext_tip_bs_open"))
         self._save_btn.setText(self._t("bs_save_copy"))
         self._save_as_btn.setText(self._t("bs_save_as"))
         self._print_btn.setText(self._t("bs_print"))
         self._process_cur_btn.setText(self._t("bs_process_current"))
         self._nav_new_btn.setText(self._t("bs_new_doc"))
+        self._nav_new_btn.setToolTip(self._t("bs_new_doc"))
+        set_extended_tooltip(self._nav_new_btn, self._t("ext_tip_bs_new"))
         self._nav_proc_btn.setText(self._t("bs_processing"))
+        self._nav_proc_btn.setToolTip(self._t("bs_processing"))
+        set_extended_tooltip(self._nav_proc_btn, self._t("ext_tip_bs_proc"))
         self._nav_props_btn.setText(self._t("bs_doc_props"))
+        self._nav_props_btn.setToolTip(self._t("bs_doc_props"))
+        set_extended_tooltip(self._nav_props_btn, self._t("ext_tip_bs_props"))
         self._close_doc_btn.setText(self._t("bs_close_doc"))
         self._close_all_btn.setText(self._t("bs_close_all"))
         self._nav_prefs_btn.setText(self._t("bs_preferences"))
+        self._nav_prefs_btn.setToolTip(self._t("bs_preferences"))
+        set_extended_tooltip(self._nav_prefs_btn, self._t("ext_tip_bs_prefs"))
 
         self._open_title.setText(self._t("bs_open"))
         self._open_browse_btn.setText(self._t("bs_browse"))
+        self._open_browse_btn.setToolTip(f"{self._t('viewer_open_pdf')} (Ctrl+O)")
+        set_extended_tooltip(self._open_browse_btn, self._t("ext_tip_open"))
         self._open_new_blank_btn.setText(self._t("bs_new_blank_quick"))
+        self._open_new_blank_btn.setToolTip(self._t("bs_new_blank_quick"))
+        set_extended_tooltip(self._open_new_blank_btn, self._t("ext_tip_bs_new"))
         self._recent_title.setText(self._t("bs_recent_files"))
         self._recent_search.setPlaceholderText(self._t("bs_recent_search"))
 
@@ -521,6 +560,8 @@ class FileBackstageView(QWidget):
         self._proc_desc.setText(self._t("bs_processing_desc"))
         self._proc_cur_action_btn.setText(self._t("bs_process_current"))
         self._proc_new_action_btn.setText(self._t("bs_process_standalone"))
+        self._proc_new_action_btn.setToolTip(self._t("bs_process_standalone"))
+        set_extended_tooltip(self._proc_new_action_btn, self._t("ext_tip_bs_proc"))
         tip_map = {
             "tab_compress": "proc_tip_compress",
             "tab_convert": "proc_tip_convert",
@@ -534,7 +575,10 @@ class FileBackstageView(QWidget):
         for btn, key, _icon in self._proc_cards:
             btn.setText(self._t(key))
             if key in tip_map:
-                btn.setToolTip(self._t(tip_map[key]))
+                desc = self._t(tip_map[key])
+                btn.setToolTip(self._t(key))
+                set_extended_tooltip(btn, desc)
+        self._refresh_doc_action_states()
 
         self._props_title.setText(self._t("bs_doc_props"))
         self._props_grp.setTitle(self._t("bs_doc_props_group"))

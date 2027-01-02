@@ -575,9 +575,14 @@ _ICON_PATHS: dict[str, str] = {
 }
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=512)
 def _render_icon_pixmap(
-    name: str, ink: str, accent: str, tint: str, size: int
+    name: str,
+    ink: str,
+    accent: str,
+    tint: str,
+    size: int,
+    opacity: float = 1.0,
 ) -> QPixmap:
     body = _ICON_PATHS.get(name, _ICON_PATHS["viewer"])
     fg_svg = (
@@ -587,25 +592,56 @@ def _render_icon_pixmap(
         .replace("{accent}", accent)
         .replace("{tint}", tint)
     )
+    if opacity < 0.99:
+        # Neutralize hard-coded white fills inside disabled icons (e.g. save/print)
+        fg_svg = fg_svg.replace('fill="#FFFFFF"', f'fill="{tint}"')
     dpr = 2
-    pixmap = QPixmap(size * dpr, size * dpr)
-    pixmap.setDevicePixelRatio(float(dpr))
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
+    src_pixmap = QPixmap(size * dpr, size * dpr)
+    src_pixmap.setDevicePixelRatio(float(dpr))
+    src_pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(src_pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     QSvgRenderer(QByteArray(fg_svg.encode("utf-8"))).render(
         painter, QRectF(0.0, 0.0, float(size), float(size))
     )
     painter.end()
-    return pixmap
+    if opacity >= 0.99:
+        return src_pixmap
+
+    # Composite rendered monochrome pixmap once at uniform alpha so overlapping strokes never darken
+    out_pixmap = QPixmap(size * dpr, size * dpr)
+    out_pixmap.setDevicePixelRatio(float(dpr))
+    out_pixmap.fill(Qt.GlobalColor.transparent)
+    out_painter = QPainter(out_pixmap)
+    out_painter.setOpacity(opacity)
+    out_painter.drawPixmap(0, 0, src_pixmap)
+    out_painter.end()
+    return out_pixmap
 
 
 def get_icon(name: str, *, dark: bool = False, size: int = 18) -> QIcon:
-    """Return a cached crisp 2x HiDPI 3-color vector SVG ``QIcon``."""
+    """Return a cached crisp 2x HiDPI 3-color vector SVG ``QIcon`` with Disabled pixmap."""
+    px_size = max(12, size)
     ink = "#E2E8F0" if dark else "#1E293B"
     cat = _ICON_CATEGORY.get(name, "neutral")
     acc_l, tint_l, acc_d, tint_d = _PALETTES[cat]
     accent = acc_d if dark else acc_l
     tint = tint_d if dark else tint_l
-    return QIcon(_render_icon_pixmap(name, ink, accent, tint, max(12, size)))
+
+    normal_pm = _render_icon_pixmap(name, ink, accent, tint, px_size, 1.0)
+    disabled_ink = "#94A3B8" if dark else "#64748B"
+    disabled_pm = _render_icon_pixmap(
+        name,
+        disabled_ink,
+        disabled_ink,
+        "none",
+        px_size,
+        0.35,
+    )
+    icon = QIcon()
+    icon.addPixmap(normal_pm, QIcon.Mode.Normal, QIcon.State.Off)
+    icon.addPixmap(normal_pm, QIcon.Mode.Normal, QIcon.State.On)
+    icon.addPixmap(disabled_pm, QIcon.Mode.Disabled, QIcon.State.Off)
+    icon.addPixmap(disabled_pm, QIcon.Mode.Disabled, QIcon.State.On)
+    return icon
