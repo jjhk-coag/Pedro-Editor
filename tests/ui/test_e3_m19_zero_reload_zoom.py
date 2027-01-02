@@ -864,9 +864,11 @@ def test_pyramid_ring_retention_invariants_and_clean_teardown(
         # Clean teardown on open_document (set_page), clear_page, and shutdown_renderer
         canvas._hover_fovea_timer.start(5000)
         canvas._settle_lookahead_timer.start(5000)
+        canvas._burst_settle_timer.start(5000)
         tab.open_document(a0_pdf2)
         assert not canvas._hover_fovea_timer.isActive()
         assert not canvas._settle_lookahead_timer.isActive()
+        assert not canvas._burst_settle_timer.isActive()
         assert page_item._fovea_cache_bytes == 0
         assert len(page_item._fovea_cache) == 0
 
@@ -874,18 +876,22 @@ def test_pyramid_ring_retention_invariants_and_clean_teardown(
         assert isinstance(new_item, TiledPageItem)
         canvas._hover_fovea_timer.start(5000)
         canvas._settle_lookahead_timer.start(5000)
+        canvas._burst_settle_timer.start(5000)
         canvas.clear_page()
         assert not canvas._hover_fovea_timer.isActive()
         assert not canvas._settle_lookahead_timer.isActive()
+        assert not canvas._burst_settle_timer.isActive()
         assert new_item._fovea_cache_bytes == 0
         assert len(new_item._fovea_cache) == 0
         assert canvas._pdf_renderer.pending_speculative_count() == 0
 
         canvas._hover_fovea_timer.start(5000)
         canvas._settle_lookahead_timer.start(5000)
+        canvas._burst_settle_timer.start(5000)
         canvas.shutdown_renderer()
         assert not canvas._hover_fovea_timer.isActive()
         assert not canvas._settle_lookahead_timer.isActive()
+        assert not canvas._burst_settle_timer.isActive()
         assert not canvas._pdf_renderer._thread.isRunning()
         assert len(canvas._pdf_renderer._qtpdf_docs) == 0
     finally:
@@ -967,4 +973,161 @@ def test_qtpdf_clipped_viewport_subpixel_alignment_across_zooms_and_rotations(
             assert err_y_px <= 0.5, f"Y alignment error {err_y_px:.2f}px at z={z}, rot={rot_delta}"
     finally:
         renderer.shutdown()
+
+
+def test_real_paced_burst_preserves_leapfrog_zero_drafts_and_never_downgrades_hd_zoom(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """30-35 ms/notch Ctrl+Wheel zoom-in bursts emit 0 aliased drafts & never clobber leapfrog."""
+    pano_pdf = _create_dense_panoramic_pdf(tmp_path / "paced_burst_m19.pdf", n_lines=600)
+    tab = PdfViewerTab(lang="pl")
+    try:
+        tab.resize(1280, 800)
+        tab.show()
+        qapp.processEvents()
+        tab.open_document(pano_pdf)
+        canvas = tab._canvas
+        page_item = canvas.page_item
+        assert isinstance(page_item, TiledPageItem)
+        renderer = canvas._pdf_renderer
+        assert _wait_until(
+            qapp,
+            lambda: page_item._hires_pixmap is not None and not renderer.is_busy(),
+            timeout_s=6.0,
+        )
+
+        # 1) Direct downgrade-guard check: late lower-zoom frame must NOT downgrade _hd_zoom
+        #    while zooming in, yet MUST still populate _hd_cache for zoom-out.
+        page_item._hd_cache.clear()
+        page_item._hd_cache_bytes = 0
+        page_item._applied_generation = 0
+        page_item._promote_hd(
+            5, 8.44, QRectF(2300.0, 650.0, 400.0, 300.0), _solid_img(200, 150, QColor(20, 200, 40))
+        )
+        page_item.apply_hd_viewport(
+            6,
+            page_item._doc_key,
+            0,
+            5.37,
+            QRectF(2200.0, 600.0, 600.0, 400.0),
+            _solid_img(200, 150, QColor(200, 40, 20)),
+            current_view_zoom=8.27,
+        )
+        assert page_item._hd_zoom == 8.44
+        assert any(abs(z - 5.37) < 0.01 for z, *_ in page_item._hd_cache.values())
+
+        # Genuine zoom-out (current_view_zoom == 5.37) DOES promote 5.37 normally
+        page_item.apply_hd_viewport(
+            7,
+            page_item._doc_key,
+            0,
+            5.37,
+            QRectF(2200.0, 600.0, 600.0, 400.0),
+            _solid_img(200, 150, QColor(200, 40, 20)),
+            current_view_zoom=5.37,
+        )
+        assert page_item._hd_zoom == 5.37
+
+        # 2) Real-paced 35 ms/notch 5-notch burst (200% -> 588%) with heavy page EMA (95 ms)
+        #    and pre-baked fovea [5.0, 11.0]: mid-burst _finish_interactive_zoom MUST NOT clobber
+        #    leapfrog or leak draft=True.
+        canvas.set_zoom(2.0)
+        canvas.centerOn(2500.0, 800.0)
+        qapp.processEvents()
+        assert _wait_until(qapp, lambda: not renderer.is_busy(), timeout_s=5.0)
+        canvas._pan_hd_timer.stop()
+        canvas._settle_lookahead_timer.stop()
+        canvas._hover_fovea_timer.stop()
+        renderer._page_render_ms[(page_item._doc_key, 0)] = 95.0
+
+        vp_pos = QPointF(canvas.viewport().width() * 0.5, canvas.viewport().height() * 0.5)
+        inv0, ok0 = canvas.viewportTransform().inverted()
+        assert ok0
+        anchor_scene = inv0.map(vp_pos)
+        page_item.apply_speculative_patch(
+            page_item._doc_key,
+            0,
+            5.0,
+            QRectF(anchor_scene.x() - 120.0, anchor_scene.y() - 90.0, 240.0, 180.0),
+            _solid_img(200, 150, QColor(240, 240, 240)),
+            cache_bucket="fovea",
+        )
+        page_item.apply_speculative_patch(
+            page_item._doc_key,
+            0,
+            11.0,
+            QRectF(anchor_scene.x() - 50.0, anchor_scene.y() - 50.0, 100.0, 100.0),
+            _solid_img(200, 200, QColor(240, 240, 240)),
+            cache_bucket="fovea",
+        )
+
+        submits: list[tuple[float, bool, bool]] = []
+        draft_signals: list[float] = []
+        orig_submit = renderer.submit
+
+        def _spy_submit(req: ViewportRenderRequest) -> None:
+            submits.append(
+                (round(req.zoom, 2), bool(req.draft), bool(page_item._interactive_zooming))
+            )
+            orig_submit(req)
+
+        renderer.submit = _spy_submit  # type: ignore[method-assign]
+        renderer.viewport_draft_ready.connect(
+            lambda _g, _dk, _p, z, _r, _im: draft_signals.append(float(z))
+        )
+        try:
+            prev_hd_z = page_item._hd_zoom
+            for idx in range(5):
+                we = QWheelEvent(
+                    vp_pos,
+                    vp_pos,
+                    QPoint(0, 0),
+                    QPoint(0, 120),
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.ControlModifier,
+                    Qt.ScrollPhase.NoScrollPhase,
+                    False,
+                )
+                canvas.wheelEvent(we)
+                # Pace 35 ms between notches, processing Qt events (so 16 ms smooth ticks finish
+                # mid-burst just like real Windows desktop!)
+                if idx < 4:
+                    step_end = time.perf_counter() + 0.035
+                    while time.perf_counter() < step_end:
+                        qapp.processEvents()
+                        if page_item._hd_zoom > 0.0 and canvas.zoom_factor > prev_hd_z * 0.9:
+                            assert page_item._hd_zoom >= prev_hd_z - 1e-4
+                            prev_hd_z = max(prev_hd_z, page_item._hd_zoom)
+                        time.sleep(0.004)
+            # Wait for 55 ms burst settle timer + final settled AA render
+            assert _wait_until(
+                qapp,
+                lambda: not canvas._smooth_zoom_timer.isActive()
+                and not canvas._burst_settle_timer.isActive()
+                and not renderer.is_busy(),
+                timeout_s=6.0,
+            )
+        finally:
+            renderer.submit = orig_submit  # type: ignore[method-assign]
+
+        # Zero aliased drafts submitted or emitted during the entire paced zoom-in burst!
+        assert all(not is_draft for _z, is_draft, _inter in submits), f"Leaked draft: {submits}"
+        assert draft_signals == []
+        # No mid-burst non-leapfrog clobber submits (<= 1 non-interactive final settle)
+        settled_submits = [s for s in submits if not s[2]]
+        assert len(settled_submits) <= 1, f"Mid-burst settle clobbered leapfrog: {submits}"
+        # Total submits stayed lean (<= 5 for 5 notches, never 8+ churn)
+        assert len(submits) <= 5, f"Excessive burst submits: {submits}"
+
+        # 3) Explicit end_interactive_zoom() still settles immediately with 0 dead wait
+        canvas.begin_interactive_zoom()
+        canvas._burst_settle_timer.start(5000)
+        canvas.end_interactive_zoom()
+        assert not canvas._burst_settle_timer.isActive()
+        assert not page_item._interactive_zooming
+    finally:
+        tab.close_all_documents()
+        tab._canvas.shutdown_renderer()
+        tab.close()
+
 
