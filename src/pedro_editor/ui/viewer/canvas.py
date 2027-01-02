@@ -6,13 +6,14 @@ import math
 import random
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 
 import pymupdf
 from PySide6.QtCore import (
+    QEvent,
     QObject,
     QPoint,
     QPointF,
@@ -27,6 +28,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QContextMenuEvent,
+    QCursor,
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
@@ -100,6 +102,7 @@ from pedro_editor.ui.viewer.pdf_renderer import (
     MAX_VIEWPORT_BITMAP_SIDE,
     AsyncPdfViewportRenderer,
     FullPageRenderRequest,
+    RenderPriority,
     ViewportRenderRequest,
 )
 from pedro_editor.ui.viewer.tile_cache import PdfTileCache
@@ -138,10 +141,16 @@ TILE_ZOOM_TIERS: tuple[float, ...] = (
 _MAX_TILE_PIXMAPS = 128
 _MAX_HD_CACHE_ENTRIES = 24
 _MAX_HD_CACHE_BYTES = 160 * 1024 * 1024
+_MAX_FOVEA_CACHE_ENTRIES = 24
+_MAX_FOVEA_CACHE_BYTES = 96 * 1024 * 1024
 _HD_SETTLED_OVERSCAN = 0.11
 _HD_PROACTIVE_DRAFT_JUMP_RATIO = 1.6
 _HD_CACHE_ZOOM_MIN_RATIO = 0.92
 _HD_CACHE_ZOOM_MAX_RATIO = 2.25
+_FOVEA_PAINT_MIN_RATIO = 0.50
+_FOVEA_PAINT_MAX_RATIO = 2.35
+_DRAFT_SUPPRESS_RES_RATIO = 0.45
+_DRAFT_SUPPRESS_EMA_MS = 45.0
 _MAX_PAINT_STACK_LAYERS = 5
 _MAX_PDF_BYTES_CACHE_SIZE = 64 * 1024 * 1024
 _PDF_BYTES_CACHE_LOCK = threading.Lock()
@@ -479,6 +488,12 @@ class TiledPageItem(QGraphicsItem):
             OrderedDict()
         )
         self._hd_cache_bytes: int = 0
+        self._fovea_cache: OrderedDict[
+            tuple[int, int, int], tuple[float, QRectF, QPixmap, int]
+        ] = OrderedDict()
+        self._fovea_cache_bytes: int = 0
+        self._pending_allow_draft: bool | None = None
+        self._pending_burst_anchor: QPointF | None = None
         self._applied_generation: int = 0
         self._deferred_hd: tuple[int, float, QRectF, QImage] | None = None
         self._last_hd_swap_time: float = 0.0
@@ -560,6 +575,28 @@ class TiledPageItem(QGraphicsItem):
         check = inner.adjusted(tol, tol, -tol, -tol) if tol > 0.0 else inner
         return outer.contains(check)
 
+    @staticmethod
+    def _zoom_octave(zoom: float) -> int:
+        return math.floor(math.log2(max(float(zoom), 0.05)))
+
+    def _pop_pyramid_lru_hd_cache(self) -> None:
+        """Evict oldest redundant octave entry first to preserve wide zoom-out pyramid rings."""
+        octave_counts: dict[int, int] = {}
+        for cz, _cr, _cpm, _cb in self._hd_cache.values():
+            octv = self._zoom_octave(cz)
+            octave_counts[octv] = octave_counts.get(octv, 0) + 1
+        keys = list(self._hd_cache.keys())
+        search_keys = keys[:-1] if len(keys) > 1 else keys
+        evict_key: tuple[int, int, int] | None = None
+        for k in search_keys:
+            if octave_counts.get(self._zoom_octave(self._hd_cache[k][0]), 0) >= 2:
+                evict_key = k
+                break
+        if evict_key is None:
+            evict_key = keys[0]
+        _ez, _er, _epm, ev_bytes = self._hd_cache.pop(evict_key)
+        self._hd_cache_bytes = max(0, self._hd_cache_bytes - ev_bytes)
+
     def _store_hd_cache(self, zoom: float, rect: QRectF, pm: QPixmap) -> None:
         if pm.isNull() or rect.isEmpty():
             return
@@ -589,8 +626,66 @@ class TiledPageItem(QGraphicsItem):
         while len(self._hd_cache) > _MAX_HD_CACHE_ENTRIES or (
             self._hd_cache_bytes > _MAX_HD_CACHE_BYTES and len(self._hd_cache) > 1
         ):
-            _ev_key, (_ez, _er, _epm, ev_bytes) = self._hd_cache.popitem(last=False)
-            self._hd_cache_bytes = max(0, self._hd_cache_bytes - ev_bytes)
+            self._pop_pyramid_lru_hd_cache()
+
+    def _store_fovea_cache(self, zoom: float, rect: QRectF, pm: QPixmap) -> None:
+        if pm.isNull() or rect.isEmpty():
+            return
+        z_f = float(zoom)
+        key = (
+            round(z_f * 100.0),
+            round(rect.center().x() * max(0.25, z_f) / 256.0),
+            round(rect.center().y() * max(0.25, z_f) / 256.0),
+        )
+        existing = self._fovea_cache.get(key)
+        if existing is not None:
+            ex_z, ex_rect, ex_pm, ex_bytes = existing
+            if (
+                not ex_pm.isNull()
+                and abs(ex_z - z_f) <= 0.01 * max(z_f, 0.01)
+                and ex_rect.contains(rect)
+                and (ex_rect.width() * ex_rect.height()) > (rect.width() * rect.height()) * 1.02
+            ):
+                self._fovea_cache.move_to_end(key)
+                return
+            self._fovea_cache_bytes = max(0, self._fovea_cache_bytes - ex_bytes)
+        nbytes = self._pixmap_bytes(pm)
+        self._fovea_cache[key] = (z_f, QRectF(rect), pm, nbytes)
+        self._fovea_cache_bytes += nbytes
+        self._fovea_cache.move_to_end(key)
+        while len(self._fovea_cache) > _MAX_FOVEA_CACHE_ENTRIES or (
+            self._fovea_cache_bytes > _MAX_FOVEA_CACHE_BYTES and len(self._fovea_cache) > 1
+        ):
+            _ev_key, (_ez, _er, _epm, ev_bytes) = self._fovea_cache.popitem(last=False)
+            self._fovea_cache_bytes = max(0, self._fovea_cache_bytes - ev_bytes)
+
+    def apply_speculative_patch(
+        self,
+        doc_key: str,
+        source_page_index: int,
+        zoom: float,
+        rect: QRectF,
+        img: QImage,
+        cache_bucket: str = "fovea",
+    ) -> bool:
+        """Store a pre-baked speculative fovea or zoom-out ring without altering active HD state."""
+        if (
+            doc_key != self._doc_key
+            or source_page_index != self._source_page_index
+            or img.isNull()
+            or rect.isEmpty()
+        ):
+            return False
+        pm = QPixmap.fromImage(img)
+        if pm.isNull():
+            return False
+        new_rect = QRectF(rect)
+        z_f = float(zoom)
+        if cache_bucket == "vp":
+            self._store_hd_cache(z_f, new_rect, pm)
+        else:
+            self._store_fovea_cache(z_f, new_rect, pm)
+        return True
 
     def _find_cached_hd(
         self, target_zoom: float, visible_rect: QRectF
@@ -599,32 +694,67 @@ class TiledPageItem(QGraphicsItem):
         if vis.isEmpty():
             return None
         t_zoom = max(MIN_ZOOM, float(target_zoom))
+        best_cache: OrderedDict[tuple[int, int, int], tuple[float, QRectF, QPixmap, int]] | None = (
+            None
+        )
         best_key: tuple[int, int, int] | None = None
         best_entry: tuple[float, QRectF, QPixmap] | None = None
-        best_score: tuple[int, float] = (9, float("inf"))
-        for key in reversed(self._hd_cache):
-            c_zoom, c_rect, c_pm, _c_bytes = self._hd_cache[key]
-            if c_pm.isNull():
-                continue
-            if not (
-                _HD_CACHE_ZOOM_MIN_RATIO * t_zoom <= c_zoom <= _HD_CACHE_ZOOM_MAX_RATIO * t_zoom
-            ):
-                continue
-            if not self._rect_contains_with_tol(c_rect, vis, t_zoom):
-                continue
-            ratio = c_zoom / t_zoom
-            # Tier 0: native/supersampled (>= 0.98x), closest to 1.0x wins;
-            # Tier 1: slightly under-sampled (0.92x..0.98x).
-            tier = 0 if ratio >= 0.98 else 1
-            score = (tier, abs(math.log(max(ratio, 1e-3))))
-            if score < best_score:
-                best_score = score
-                best_key = key
-                best_entry = (c_zoom, c_rect, c_pm)
-        if best_key is not None and best_entry is not None:
-            self._hd_cache.move_to_end(best_key)
+        best_score: tuple[int, float, int] = (9, float("inf"), 9)
+        for cache_rank, cache in ((0, self._hd_cache), (1, self._fovea_cache)):
+            for key in reversed(cache):
+                c_zoom, c_rect, c_pm, _c_bytes = cache[key]
+                if c_pm.isNull():
+                    continue
+                if not (
+                    _HD_CACHE_ZOOM_MIN_RATIO * t_zoom
+                    <= c_zoom
+                    <= _HD_CACHE_ZOOM_MAX_RATIO * t_zoom
+                ):
+                    continue
+                if not self._rect_contains_with_tol(c_rect, vis, t_zoom):
+                    continue
+                ratio = c_zoom / t_zoom
+                # Tier 0: native/supersampled (>= 0.98x), closest to 1.0x wins;
+                # Tier 1: slightly under-sampled (0.92x..0.98x).
+                tier = 0 if ratio >= 0.98 else 1
+                score = (tier, abs(math.log(max(ratio, 1e-3))), cache_rank)
+                if score < best_score:
+                    best_score = score
+                    best_cache = cache
+                    best_key = key
+                    best_entry = (c_zoom, c_rect, c_pm)
+        if best_cache is not None and best_key is not None and best_entry is not None:
+            best_cache.move_to_end(best_key)
             return best_entry
         return None
+
+    def is_region_cached(self, target_zoom: float, patch_rect: QRectF) -> bool:
+        """Return True when ``_hd_cache`` or ``_fovea_cache`` already covers the core region."""
+        vis = patch_rect.intersected(self.boundingRect())
+        if vis.isEmpty():
+            return True
+        inset_x = vis.width() * 0.12
+        inset_y = vis.height() * 0.12
+        core = vis.adjusted(inset_x, inset_y, -inset_x, -inset_y)
+        check = core if not core.isEmpty() else vis
+        return self._find_cached_hd(target_zoom, check) is not None
+
+    def find_covering_fovea_zoom(
+        self, target_zoom: float, anchor_scene: QPointF
+    ) -> float | None:
+        """Return highest fovea-cached zoom covering ``anchor_scene`` for ``target_zoom``."""
+        t_zoom = max(MIN_ZOOM, float(target_zoom))
+        best_z: float | None = None
+        for f_zoom, f_rect, f_pm, _f_bytes in reversed(self._fovea_cache.values()):
+            if f_pm.isNull():
+                continue
+            if not (
+                _HD_CACHE_ZOOM_MIN_RATIO * t_zoom <= f_zoom <= _HD_CACHE_ZOOM_MAX_RATIO * t_zoom
+            ):
+                continue
+            if f_rect.contains(anchor_scene) and (best_z is None or f_zoom > best_z):
+                best_z = f_zoom
+        return best_z
 
     def clear_buffers(self) -> None:
         """Explicitly release all cached QPixmap/QImage buffers for bounded RAM."""
@@ -644,14 +774,24 @@ class TiledPageItem(QGraphicsItem):
         self._draft_hd_gen = 0
         self._inflight_hd_spec = None
         self._deferred_hd = None
+        self._pending_allow_draft = None
+        self._pending_burst_anchor = None
         self._hd_cache.clear()
         self._hd_cache_bytes = 0
+        self._fovea_cache.clear()
+        self._fovea_cache_bytes = 0
         self._tile_pixmaps.clear()
         self._base_pixmap = QPixmap()
 
-    def has_matching_inflight(self, target_zoom: float, visible_rect: QRectF) -> bool:
+    def has_matching_inflight(
+        self,
+        target_zoom: float,
+        visible_rect: QRectF,
+        *,
+        anchor_scene: QPointF | None = None,
+    ) -> bool:
         """Return True if an active PDFium job already covers ``(target_zoom, visible_rect)``."""
-        if self._renderer is None or not self._renderer.is_busy():
+        if self._renderer is None or not self._renderer.has_interactive_vp_work():
             return False
         spec = self._inflight_hd_spec
         if spec is None:
@@ -660,10 +800,16 @@ class TiledPageItem(QGraphicsItem):
         clip = visible_rect.intersected(self.boundingRect())
         if clip.isEmpty():
             return False
-        return (
-            abs(float(target_zoom) - inf_z) / max(inf_z, 0.01) <= 0.02
-            and self._rect_contains_with_tol(inf_rect, clip, target_zoom)
-        )
+        t_zoom = float(target_zoom)
+        if (
+            abs(t_zoom - inf_z) / max(inf_z, 0.01) <= 0.02
+            and self._rect_contains_with_tol(inf_rect, clip, t_zoom)
+        ):
+            return True
+        if self._interactive_zooming and t_zoom <= inf_z <= t_zoom * _FOVEA_PAINT_MAX_RATIO:
+            check_pt = anchor_scene if anchor_scene is not None else clip.center()
+            return inf_rect.contains(check_pt)
+        return False
 
     def _promote_hd_pixmap(self, gen: int, zoom: float, rect: QRectF, pm: QPixmap) -> None:
         new_rect = QRectF(rect)
@@ -816,6 +962,13 @@ class TiledPageItem(QGraphicsItem):
             and self._hd_rect.intersects(clip)
         ):
             best = max(best, self._hd_zoom)
+        clip_area = max(1e-6, clip.width() * clip.height())
+        for f_zoom, f_rect, f_pm, _f_bytes in reversed(self._fovea_cache.values()):
+            if f_pm.isNull():
+                continue
+            inter = f_rect.intersected(clip)
+            if not inter.isEmpty() and (inter.width() * inter.height()) >= 0.40 * clip_area:
+                best = max(best, f_zoom)
         if best > 0.0:
             return best
         base_scale = (
@@ -825,14 +978,63 @@ class TiledPageItem(QGraphicsItem):
         )
         return (base_scale / max(1.0, float(dpr))) if base_scale > 0.0 else 0.0
 
+    def should_allow_smooth_draft(
+        self, target_zoom: float, visible_rect: QRectF, dpr: float = 1.0
+    ) -> bool:
+        """Return True only when displayed resolution is <0.45x target AND page EMA >= 45 ms."""
+        if self._renderer is None:
+            return False
+        clip = visible_rect.intersected(self.boundingRect())
+        if clip.isEmpty():
+            return False
+        clamped_zoom = max(MIN_ZOOM, min(MAX_ZOOM, float(target_zoom)))
+        cur_ref_z = self._current_displayed_zoom_for(clip, max(1.0, float(dpr)))
+        cur_res_ratio = (cur_ref_z / clamped_zoom) if cur_ref_z > 0.0 else 0.0
+        page_ema = self._renderer.page_render_ms(self._doc_key, self._source_page_index)
+        return cur_res_ratio < _DRAFT_SUPPRESS_RES_RATIO and page_ema >= _DRAFT_SUPPRESS_EMA_MS
+
+    def _should_use_draft(
+        self,
+        clamped_zoom: float,
+        clip: QRectF,
+        eff_dpr: float,
+        allow_draft: bool | None,
+    ) -> bool:
+        if self._renderer is None or allow_draft is False:
+            return False
+        cur_ref_z = self._current_displayed_zoom_for(clip, eff_dpr)
+        cur_res_ratio = (cur_ref_z / clamped_zoom) if cur_ref_z > 0.0 else 0.0
+        page_ema = self._renderer.page_render_ms(self._doc_key, self._source_page_index)
+        if allow_draft is True:
+            return True
+        if self._interactive_zooming:
+            return (
+                cur_res_ratio < _DRAFT_SUPPRESS_RES_RATIO
+                and page_ema >= _DRAFT_SUPPRESS_EMA_MS
+            )
+        jump_ratio = (
+            max(clamped_zoom / cur_ref_z, cur_ref_z / clamped_zoom)
+            if cur_ref_z > 0.0
+            else _HD_PROACTIVE_DRAFT_JUMP_RATIO
+        )
+        return jump_ratio >= _HD_PROACTIVE_DRAFT_JUMP_RATIO or self._renderer.is_slow_page(
+            self._doc_key, self._source_page_index
+        )
+
     def request_hd_viewport(
         self,
         target_zoom: float,
         visible_rect: QRectF,
         *,
         dpr: float = 1.0,
+        allow_draft: bool | None = None,
+        anchor_scene: QPointF | None = None,
     ) -> None:
         """Request a clipped 1-shot HD viewport render (0% overscan draft, 11% settled AA)."""
+        eff_allow_draft = allow_draft if allow_draft is not None else self._pending_allow_draft
+        eff_anchor = anchor_scene if anchor_scene is not None else self._pending_burst_anchor
+        self._pending_allow_draft = None
+        self._pending_burst_anchor = None
         if self._renderer is None:
             return
         if self._pdf_bytes is None and self._doc_path is None:
@@ -867,19 +1069,10 @@ class TiledPageItem(QGraphicsItem):
             return
         clamped_zoom = max(MIN_ZOOM, min(MAX_ZOOM, float(target_zoom)))
         eff_dpr = max(1.0, float(dpr))
-        if self.has_matching_inflight(clamped_zoom, clip):
+        if self.has_matching_inflight(clamped_zoom, clip, anchor_scene=eff_anchor):
             return
         self._generation += 1
-        cur_ref_z = self._current_displayed_zoom_for(clip, eff_dpr)
-        jump_ratio = (
-            max(clamped_zoom / cur_ref_z, cur_ref_z / clamped_zoom)
-            if cur_ref_z > 0.0
-            else _HD_PROACTIVE_DRAFT_JUMP_RATIO
-        )
-        use_draft = (
-            jump_ratio >= _HD_PROACTIVE_DRAFT_JUMP_RATIO
-            or self._renderer.is_slow_page(self._doc_key, self._source_page_index)
-        )
+        use_draft = self._should_use_draft(clamped_zoom, clip, eff_dpr, eff_allow_draft)
         settled_aa_clip = self._compute_settled_overscan_rect(clip, clamped_zoom, eff_dpr)
         if use_draft:
             # Pass 1 draft: 0% overscan; auto-chained Pass 2 uses 11% overscan only when settled
@@ -908,6 +1101,9 @@ class TiledPageItem(QGraphicsItem):
             clip_scene_rect=req_clip,
             draft=use_draft,
             aa_clip_scene_rect=aa_clip,
+            priority=RenderPriority.INTERACTIVE_VP,
+            speculative=False,
+            cache_bucket="vp",
         )
         self._renderer.submit(req)
 
@@ -1104,6 +1300,7 @@ class TiledPageItem(QGraphicsItem):
         # Collect unique full-AA layers intersecting exposed (streamed, active HD, and cache)
         seen_ids: set[int] = set()
         aa_layers: list[tuple[float, QRectF, QPixmap]] = []
+        fovea_layers: list[tuple[float, QRectF, QPixmap]] = []
 
         def _add_aa(z: float, r: QRectF, pm: QPixmap | None) -> None:
             if pm is None or pm.isNull() or z <= 0.0 or not r.intersects(exposed):
@@ -1120,10 +1317,25 @@ class TiledPageItem(QGraphicsItem):
         for c_zoom, c_rect, c_pm, _c_bytes in reversed(self._hd_cache.values()):
             _add_aa(c_zoom, c_rect, c_pm)
 
+        # Include pre-baked fovea patches ONLY inside the moire-safe composite band
+        # [0.50x .. 2.35x] so idle 1.0x view never displays 2.5x/5.5x downscale seams.
+        min_fovea_z = _FOVEA_PAINT_MIN_RATIO * raw_zoom
+        max_fovea_z = _FOVEA_PAINT_MAX_RATIO * raw_zoom
+        for f_zoom, f_rect, f_pm, _f_bytes in reversed(self._fovea_cache.values()):
+            if f_pm.isNull() or not (min_fovea_z <= f_zoom <= max_fovea_z):
+                continue
+            if not f_rect.intersects(exposed):
+                continue
+            pid = id(f_pm)
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            fovea_layers.append((f_zoom, f_rect, f_pm))
+
         # Fast-path: single zero-overdraw blit when one full-AA layer covers exposed sharply
         best_single: tuple[QRectF, QPixmap] | None = None
         best_single_score: tuple[int, float] = (9, float("inf"))
-        for lz, lr, lpm in aa_layers:
+        for lz, lr, lpm in (*aa_layers, *fovea_layers):
             if (
                 0.90 * raw_zoom <= lz <= _HD_CACHE_ZOOM_MAX_RATIO * raw_zoom
                 and self._rect_contains_with_tol(lr, exposed, raw_zoom)
@@ -1142,32 +1354,48 @@ class TiledPageItem(QGraphicsItem):
         # during multi-level zoom-out instead of snapping to blurry L0/L1.
         base_scale = self._hires_scale if use_l1 else self._base_scale
         base_eff_zoom = (base_scale / max(1.0, dpr)) if base_scale > 0.0 else 0.0
-        # Tuple: (effective_zoom, priority_aa, rect, pixmap)
-        candidates: list[tuple[float, int, QRectF, QPixmap]] = []
+        # Tuple: (sweet_spot_1to1, effective_zoom, priority_aa, rect, pixmap)
+        # Near-1:1 native AA layers [0.95x..1.45x] outrank >1.45x downscaled layers so hairline
+        # CAD vectors stay razor sharp when a pre-baked fovea already matches the target zoom,
+        # while zoom-out stacks (>1.45x) preserve strict sharpest-on-top ordering.
+        sweet_lo = 0.95 * raw_zoom
+        sweet_hi = 1.45 * raw_zoom
+        candidates: list[tuple[int, float, int, QRectF, QPixmap]] = []
         for lz, lr, lpm in aa_layers:
             if lz <= base_eff_zoom * 1.05 or lz > raw_zoom * 8.0:
                 continue
             vis = lr.intersected(exposed)
             if vis.width() * raw_zoom < 12.0 or vis.height() * raw_zoom < 12.0:
                 continue
-            candidates.append((lz, 1, lr, lpm))
+            sweet = 1 if sweet_lo <= lz <= sweet_hi else 0
+            candidates.append((sweet, lz, 1, lr, lpm))
+
+        for fz, fr, fpm in fovea_layers:
+            if fz <= base_eff_zoom * 1.05:
+                continue
+            vis = fr.intersected(exposed)
+            if vis.width() * raw_zoom < 12.0 or vis.height() * raw_zoom < 12.0:
+                continue
+            sweet = 1 if sweet_lo <= fz <= sweet_hi else 0
+            candidates.append((sweet, fz, 1, fr, fpm))
 
         if (
             self._draft_hd_pixmap is not None
             and not self._draft_hd_pixmap.isNull()
             and self._draft_hd_rect.intersects(exposed)
         ):
-            draft_eff = max(0.05, self._draft_hd_zoom * 0.5)
+            # Keep aliased draft strictly below >=0.45x AA layers so draft never pops over AA
+            draft_eff = max(0.05, self._draft_hd_zoom * 0.44)
             if draft_eff > base_eff_zoom * 1.02:
-                candidates.append((draft_eff, 0, self._draft_hd_rect, self._draft_hd_pixmap))
+                candidates.append((0, draft_eff, 0, self._draft_hd_rect, self._draft_hd_pixmap))
 
         # Sort from sharpest to coarsest so we can cull occluded lower layers and skip L0/L1
-        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         selected_top_down: list[tuple[QRectF, QPixmap]] = []
         selected_vis_rects: list[QRectF] = []
         fully_covered = False
 
-        for _ez, _prio, lr, lpm in candidates:
+        for _sweet, _ez, _prio, lr, lpm in candidates:
             vis = lr.intersected(exposed)
             if any(
                 self._rect_contains_with_tol(higher_r, vis, raw_zoom)
@@ -1340,6 +1568,7 @@ class PdfCanvasView(QGraphicsView):
         self._pdf_renderer = AsyncPdfViewportRenderer(self)
         self._pdf_renderer.viewport_ready.connect(self._on_hd_viewport_ready)
         self._pdf_renderer.viewport_draft_ready.connect(self._on_hd_draft_ready)
+        self._pdf_renderer.speculative_ready.connect(self._on_speculative_ready)
         self._pdf_renderer.full_page_ready.connect(self._on_full_page_hires_ready)
         app = QApplication.instance()
         if app is not None:
@@ -1352,6 +1581,10 @@ class PdfCanvasView(QGraphicsView):
         self._updating_transform: bool = False
         self._smooth_last_tick: float = 0.0
         self._smooth_last_hd_zoom: float = 0.0
+        self._wheel_in_times: deque[float] = deque(maxlen=12)
+        self._last_cursor_vp_pos: QPointF | None = None
+        self._last_hover_baked_vp_pos: QPointF | None = None
+        self._last_hover_baked_zoom: float = 0.0
         self._smooth_zoom_timer = QTimer(self)
         self._smooth_zoom_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._smooth_zoom_timer.setInterval(16)
@@ -1365,6 +1598,7 @@ class PdfCanvasView(QGraphicsView):
         self._hd_request_timer.setInterval(0)
         self._hd_request_timer.timeout.connect(self._dispatch_coalesced_hd)
         self._pending_hd_target: tuple[float, QRectF] | None = None
+        self._pending_hd_burst_target: tuple[float, QPointF | None] | None = None
         self._pan_hd_timer = QTimer(self)
         self._pan_hd_timer.setSingleShot(True)
         self._pan_hd_timer.setInterval(12)
@@ -1373,6 +1607,14 @@ class PdfCanvasView(QGraphicsView):
         self._hires_idle_timer.setSingleShot(True)
         self._hires_idle_timer.setInterval(300)
         self._hires_idle_timer.timeout.connect(self._start_idle_hires)
+        self._hover_fovea_timer = QTimer(self)
+        self._hover_fovea_timer.setSingleShot(True)
+        self._hover_fovea_timer.setInterval(130)
+        self._hover_fovea_timer.timeout.connect(self._on_hover_fovea_timeout)
+        self._settle_lookahead_timer = QTimer(self)
+        self._settle_lookahead_timer.setSingleShot(True)
+        self._settle_lookahead_timer.setInterval(180)
+        self._settle_lookahead_timer.timeout.connect(self._on_settle_lookahead_timeout)
         self.horizontalScrollBar().valueChanged.connect(self._on_viewport_scrolled)
         self.verticalScrollBar().valueChanged.connect(self._on_viewport_scrolled)
 
@@ -1691,6 +1933,11 @@ class PdfCanvasView(QGraphicsView):
         self._hd_request_timer.stop()
         self._pan_hd_timer.stop()
         self._hires_idle_timer.stop()
+        self._hover_fovea_timer.stop()
+        self._settle_lookahead_timer.stop()
+        self._pending_hd_target = None
+        self._pending_hd_burst_target = None
+        self._wheel_in_times.clear()
         self._pdf_renderer.shutdown()
 
     def _on_hd_viewport_ready(
@@ -1719,6 +1966,33 @@ class PdfCanvasView(QGraphicsView):
             return
         self._page_item.apply_hd_draft(gen, doc_key, source_page_index, zoom, rect, img)
 
+    def _on_speculative_ready(
+        self,
+        _gen: int,
+        doc_key: str,
+        source_page_index: int,
+        zoom: float,
+        rect: object,
+        img: object,
+        cache_bucket: str,
+    ) -> None:
+        if self._page_item is None or not isinstance(rect, QRectF) or not isinstance(img, QImage):
+            return
+        stored = self._page_item.apply_speculative_patch(
+            doc_key, source_page_index, zoom, rect, img, cache_bucket=cache_bucket
+        )
+        if not stored:
+            return
+        vis = self.mapToScene(self.viewport().rect()).boundingRect()
+        if not rect.intersects(vis):
+            return
+        z_cur = max(MIN_ZOOM, self._zoom_factor)
+        if cache_bucket == "fovea":
+            if _FOVEA_PAINT_MIN_RATIO * z_cur <= zoom <= _FOVEA_PAINT_MAX_RATIO * z_cur:
+                self._page_item.update(rect.intersected(vis))
+        elif 0.45 * z_cur <= zoom <= _HD_CACHE_ZOOM_MAX_RATIO * z_cur:
+            self._page_item.update(rect.intersected(vis))
+
     def _on_full_page_hires_ready(
         self,
         gen: int,
@@ -1739,6 +2013,242 @@ class PdfCanvasView(QGraphicsView):
             return
         self._page_item.request_full_page_hires()
 
+    def _can_prebake_fovea(self) -> bool:
+        """Return True when canvas is idle and safe for speculative fovea pre-baking."""
+        if self._page_item is None or self._page_item._renderer is None:
+            return False
+        if self._page_item._pdf_bytes is None and self._page_item._doc_path is None:
+            return False
+        if self._page_item._interactive_zooming or self._smooth_zoom_timer.isActive():
+            return False
+        return not (
+            self._middle_panning
+            or self._painting_active
+            or self._pencil_drawing
+            or self._shape_dragging
+            or self._highlight_drawing
+            or self._native_area_dragging
+            or self._has_active_overlay_drag()
+        )
+
+    def _current_cursor_vp_pos(self) -> QPointF | None:
+        """Return cursor position in viewport coordinates when inside viewport bounds."""
+        vp_rect = QRectF(self.viewport().rect())
+        if self._last_cursor_vp_pos is not None and vp_rect.contains(self._last_cursor_vp_pos):
+            return QPointF(self._last_cursor_vp_pos)
+        local = self.viewport().mapFromGlobal(QCursor.pos())
+        if self.viewport().rect().contains(local):
+            return QPointF(local)
+        return None
+
+    def _fovea_patch_rect(
+        self,
+        anchor_scene: QPointF,
+        target_zoom: float,
+        dpr: float,
+        target_px_w: int,
+        target_px_h: int,
+    ) -> QRectF:
+        """Build a bounded cursor-centered scene rect targeting ``(target_px_w, target_px_h)``."""
+        if self._page_item is None:
+            return QRectF()
+        vp_rect = self.viewport().rect()
+        vp_px_w = max(1, round(vp_rect.width() * dpr))
+        vp_px_h = max(1, round(vp_rect.height() * dpr))
+        pw = min(MAX_VIEWPORT_BITMAP_SIDE - 4, max(768, min(target_px_w, vp_px_w)))
+        ph = min(MAX_VIEWPORT_BITMAP_SIDE - 4, max(768, min(target_px_h, vp_px_h)))
+        eff_scale = max(0.05, float(target_zoom) * max(1.0, float(dpr)))
+        scene_w = pw / eff_scale
+        scene_h = ph / eff_scale
+        raw_rect = QRectF(
+            float(anchor_scene.x()) - scene_w * 0.5,
+            float(anchor_scene.y()) - scene_h * 0.5,
+            scene_w,
+            scene_h,
+        )
+        return raw_rect.intersected(self._page_item.boundingRect())
+
+    def _submit_speculative_patch(
+        self,
+        target_zoom: float,
+        clip_rect: QRectF,
+        *,
+        dpr: float,
+        priority: RenderPriority,
+        cache_bucket: str,
+        slot_tag: str,
+    ) -> bool:
+        if self._page_item is None or self._page_item._renderer is None or clip_rect.isEmpty():
+            return False
+        bounds = self._page_item.boundingRect()
+        req = ViewportRenderRequest(
+            generation=0,
+            doc_key=self._page_item._doc_key,
+            pdf_bytes=self._page_item._pdf_bytes,
+            doc_path=self._page_item._doc_path,
+            source_page_index=self._page_item._source_page_index,
+            rotation_delta=self._page_item._page_rotation_delta,
+            page_width_pt=float(bounds.width()),
+            page_height_pt=float(bounds.height()),
+            zoom=max(MIN_ZOOM, min(MAX_ZOOM, float(target_zoom))),
+            dpr=max(1.0, float(dpr)),
+            clip_scene_rect=QRectF(clip_rect),
+            draft=False,
+            aa_clip_scene_rect=None,
+            priority=priority,
+            speculative=True,
+            cache_bucket=cache_bucket,
+            slot_tag=slot_tag,
+        )
+        self._pdf_renderer.submit_speculative(req)
+        return True
+
+    def _enqueue_fovea_pair(
+        self,
+        vp_pos: QPointF,
+        *,
+        priority: RenderPriority,
+        near_tag: str,
+        far_tag: str,
+    ) -> int:
+        """Enqueue cursor-centered 2.5x (1280x960) and 5.5x (1024x1024) fovea pre-bakes."""
+        if self._page_item is None:
+            return 0
+        inv_t, ok = self.viewportTransform().inverted()
+        anchor_scene = inv_t.map(vp_pos) if ok else self.mapToScene(vp_pos.toPoint())
+        if not self._page_item.boundingRect().contains(anchor_scene):
+            return 0
+        z0 = max(MIN_ZOOM, self._zoom_factor)
+        dpr = self._viewport_dpr()
+        queued = 0
+        tiers = (
+            (min(MAX_ZOOM, z0 * 2.5), 1280, 960, near_tag),
+            (min(MAX_ZOOM, z0 * 5.5), 1024, 1024, far_tag),
+        )
+        for z_tier, px_w, px_h, tag in tiers:
+            if z_tier <= z0 * 1.08:
+                continue
+            if self._page_item.hires_covers_zoom(z_tier, dpr):
+                continue
+            patch_rect = self._fovea_patch_rect(anchor_scene, z_tier, dpr, px_w, px_h)
+            if patch_rect.isEmpty() or patch_rect.width() < 0.25 or patch_rect.height() < 0.25:
+                continue
+            if self._page_item.is_region_cached(z_tier, patch_rect):
+                continue
+            if self._submit_speculative_patch(
+                z_tier,
+                patch_rect,
+                dpr=dpr,
+                priority=priority,
+                cache_bucket="fovea",
+                slot_tag=tag,
+            ):
+                queued += 1
+        return queued
+
+    def _schedule_ctrl_fovea_prebake(self) -> int:
+        """Immediately pre-bake cursor fovea tiers when the user presses Ctrl before scrolling."""
+        if not self._can_prebake_fovea():
+            return 0
+        vp_pos = self._current_cursor_vp_pos()
+        if vp_pos is None:
+            return 0
+        self._hover_fovea_timer.stop()
+        return self._enqueue_fovea_pair(
+            vp_pos,
+            priority=RenderPriority.CTRL_PREBAKE,
+            near_tag="ctrl_near",
+            far_tag="ctrl_far",
+        )
+
+    def _on_hover_fovea_timeout(self) -> None:
+        if not self._can_prebake_fovea():
+            return
+        if self._pdf_renderer.has_active_interactive_or_ctrl():
+            return
+        vp_pos = self._last_cursor_vp_pos
+        if vp_pos is None or not QRectF(self.viewport().rect()).contains(vp_pos):
+            return
+        self._last_hover_baked_vp_pos = QPointF(vp_pos)
+        self._last_hover_baked_zoom = self._zoom_factor
+        self._enqueue_fovea_pair(
+            vp_pos,
+            priority=RenderPriority.HOVER_FOVEA,
+            near_tag="hover_near",
+            far_tag="hover_far",
+        )
+
+    def _on_settle_lookahead_timeout(self) -> None:
+        if not self._can_prebake_fovea() or self._page_item is None:
+            return
+        if self._pdf_renderer.has_active_interactive_or_ctrl():
+            return
+        z0 = max(MIN_ZOOM, self._zoom_factor)
+        dpr = self._viewport_dpr()
+        bounds = self._page_item.boundingRect()
+        vis = self.mapToScene(self.viewport().rect()).boundingRect()
+        clipped_vis = vis.intersected(bounds)
+        if clipped_vis.isEmpty():
+            return
+
+        # 1. Zoom-in fovea (2.5x, 1280x960 px around cursor or viewport center)
+        vp_pos = self._current_cursor_vp_pos()
+        if vp_pos is not None:
+            inv_t, ok = self.viewportTransform().inverted()
+            anchor_scene = inv_t.map(vp_pos) if ok else self.mapToScene(vp_pos.toPoint())
+            if not bounds.contains(anchor_scene):
+                anchor_scene = clipped_vis.center()
+        else:
+            anchor_scene = clipped_vis.center()
+
+        z_in = min(MAX_ZOOM, z0 * 2.5)
+        if z_in > z0 * 1.08 and not self._page_item.hires_covers_zoom(z_in, dpr):
+            in_rect = self._fovea_patch_rect(anchor_scene, z_in, dpr, 1280, 960)
+            if (
+                not in_rect.isEmpty()
+                and in_rect.width() >= 0.25
+                and in_rect.height() >= 0.25
+                and not self._page_item.is_region_cached(z_in, in_rect)
+            ):
+                self._submit_speculative_patch(
+                    z_in,
+                    in_rect,
+                    dpr=dpr,
+                    priority=RenderPriority.SETTLE_LOOKAHEAD,
+                    cache_bucket="fovea",
+                    slot_tag="settle_in",
+                )
+
+        # 2. Zoom-out ring (0.5x, 2x wider scene rect around viewport center -> cache_bucket="vp")
+        z_out = max(MIN_ZOOM, z0 * 0.5)
+        if z_out < z0 * 0.92 and not self._page_item.hires_covers_zoom(z_out, dpr):
+            vp_rect = self.viewport().rect()
+            out_w = max(1.0, float(vp_rect.width())) / z_out
+            out_h = max(1.0, float(vp_rect.height())) / z_out
+            center = vis.center()
+            out_rect = QRectF(
+                center.x() - out_w * 0.5,
+                center.y() - out_h * 0.5,
+                out_w,
+                out_h,
+            ).intersected(bounds)
+            if not out_rect.isEmpty():
+                out_rect = self._page_item._compute_settled_overscan_rect(out_rect, z_out, dpr)
+            if (
+                not out_rect.isEmpty()
+                and out_rect.width() >= 0.25
+                and out_rect.height() >= 0.25
+                and not self._page_item.is_region_cached(z_out, out_rect)
+            ):
+                self._submit_speculative_patch(
+                    z_out,
+                    out_rect,
+                    dpr=dpr,
+                    priority=RenderPriority.SETTLE_LOOKAHEAD,
+                    cache_bucket="vp",
+                    slot_tag="settle_out",
+                )
+
     def set_page(
         self,
         page: pymupdf.Page,
@@ -1752,10 +2262,28 @@ class PdfCanvasView(QGraphicsView):
         page_rotation_delta: int = 0,
     ) -> None:
         """Display ``page`` using cached overview + async PDFium HD viewport renderer."""
+        self._smooth_zoom_timer.stop()
+        self._hd_refine_timer.stop()
+        self._hd_request_timer.stop()
+        self._pan_hd_timer.stop()
+        self._hires_idle_timer.stop()
+        self._hover_fovea_timer.stop()
+        self._settle_lookahead_timer.stop()
+        self._pending_hd_target = None
+        self._pending_hd_burst_target = None
+        self._smooth_target_zoom = None
+        self._smooth_anchor_scene = None
+        self._smooth_anchor_vp = None
+        self._wheel_in_times.clear()
+        self._last_hover_baked_vp_pos = None
+        self._last_hover_baked_zoom = 0.0
+        self._pdf_renderer.cancel_pending_viewport()
+        self._pdf_renderer.cancel_speculative()
         self.finish_inline_text_edit()
         self.cancel_draft()
         self.clear_overlays()
         if self._page_item is not None:
+            self._page_item.clear_buffers()
             self._scene.removeItem(self._page_item)
             self._page_item = None
 
@@ -1785,10 +2313,24 @@ class PdfCanvasView(QGraphicsView):
     def clear_page(self) -> None:
         """Remove current page and all overlays from the scene."""
         self._spray_timer.stop()
+        self._smooth_zoom_timer.stop()
+        self._hd_refine_timer.stop()
         self._hires_idle_timer.stop()
         self._hd_request_timer.stop()
         self._pan_hd_timer.stop()
+        self._hover_fovea_timer.stop()
+        self._settle_lookahead_timer.stop()
         self._pending_hd_target = None
+        self._pending_hd_burst_target = None
+        self._smooth_target_zoom = None
+        self._smooth_anchor_scene = None
+        self._smooth_anchor_vp = None
+        self._wheel_in_times.clear()
+        self._last_cursor_vp_pos = None
+        self._last_hover_baked_vp_pos = None
+        self._last_hover_baked_zoom = 0.0
+        self._pdf_renderer.cancel_pending_viewport()
+        self._pdf_renderer.cancel_speculative()
         self.cancel_draft()
         self.clear_overlays()
         if self._paint_item is not None:
@@ -2234,25 +2776,49 @@ class PdfCanvasView(QGraphicsView):
 
     def _dispatch_coalesced_hd(self) -> None:
         pending = self._pending_hd_target
+        burst_meta = self._pending_hd_burst_target
         if pending is None or self._page_item is None:
             return
         self._pending_hd_target = None
+        self._pending_hd_burst_target = None
         target, pred_rect = pending
+        anchor_scene = burst_meta[1] if burst_meta is not None else None
+        # During rapid zoom-in bursts, let an already-running leapfrog render finish instead
+        # of churning the queue on every intermediate notch.
+        is_leapfrog = burst_meta is not None and target > burst_meta[0] * 1.01
+        if (
+            is_leapfrog
+            and burst_meta is not None
+            and self._page_item._interactive_zooming
+            and self._page_item.has_matching_inflight(
+                burst_meta[0], pred_rect, anchor_scene=anchor_scene
+            )
+        ):
+            return
         self._smooth_last_hd_zoom = target
-        self._request_hd_for_current_view(target_zoom=target, visible_rect=pred_rect)
+        self._request_hd_for_current_view(
+            target_zoom=target,
+            visible_rect=pred_rect,
+            allow_draft=False if is_leapfrog else None,
+            anchor_scene=anchor_scene,
+        )
 
     def _on_pan_hd_timeout(self) -> None:
         if self._page_item is None or self._smooth_zoom_timer.isActive():
             return
         vis = self.mapToScene(self.viewport().rect()).boundingRect()
+        dpr = self._viewport_dpr()
+        allow_draft = self._page_item.should_allow_smooth_draft(self._zoom_factor, vis, dpr)
         # Settled request_hd_viewport automatically adds bounded 11% overscan
-        self._request_hd_for_current_view(visible_rect=vis)
+        self._request_hd_for_current_view(visible_rect=vis, allow_draft=allow_draft)
 
     def _request_hd_for_current_view(
         self,
         *,
         target_zoom: float | None = None,
         visible_rect: QRectF | None = None,
+        allow_draft: bool | None = None,
+        anchor_scene: QPointF | None = None,
     ) -> None:
         if self._page_item is None:
             return
@@ -2262,7 +2828,13 @@ class PdfCanvasView(QGraphicsView):
             if visible_rect is not None
             else self.mapToScene(self.viewport().rect()).boundingRect()
         )
-        self._page_item.request_hd_viewport(z, rect, dpr=self._viewport_dpr())
+        self._page_item._pending_allow_draft = allow_draft
+        self._page_item._pending_burst_anchor = anchor_scene
+        try:
+            self._page_item.request_hd_viewport(z, rect, dpr=self._viewport_dpr())
+        finally:
+            self._page_item._pending_allow_draft = None
+            self._page_item._pending_burst_anchor = None
 
     def _refresh_interval_ms(self) -> int:
         scr = self.screen()
@@ -2283,6 +2855,8 @@ class PdfCanvasView(QGraphicsView):
             or self._smooth_zoom_timer.isActive()
         ):
             return
+        self._hover_fovea_timer.stop()
+        self._settle_lookahead_timer.stop()
         self._reset_subpixel_offset()
         self._pan_hd_timer.start()
 
@@ -2296,6 +2870,8 @@ class PdfCanvasView(QGraphicsView):
         if self._page_item is not None:
             self._page_item.set_interactive_zooming(True)
         self._hd_refine_timer.stop()
+        self._hover_fovea_timer.stop()
+        self._settle_lookahead_timer.stop()
 
     def end_interactive_zoom(self) -> None:
         """Leave interactive zoom mode and render crisp HD content for the final scale."""
@@ -2328,9 +2904,15 @@ class PdfCanvasView(QGraphicsView):
                     if not hd_ok and not self._page_item.has_matching_inflight(
                         self._zoom_factor, vis_rect
                     ):
-                        self._request_hd_for_current_view(
-                            target_zoom=self._zoom_factor, visible_rect=vis_rect
+                        allow_draft = self._page_item.should_allow_smooth_draft(
+                            self._zoom_factor, vis_rect, dpr
                         )
+                        self._request_hd_for_current_view(
+                            target_zoom=self._zoom_factor,
+                            visible_rect=vis_rect,
+                            allow_draft=allow_draft,
+                        )
+                self._settle_lookahead_timer.start()
             self._page_item.update()
         # Sync handle sizes & UI zoom widgets once smooth animation settles.
         for stamp_item in self._stamp_items.values():
@@ -2397,6 +2979,8 @@ class PdfCanvasView(QGraphicsView):
     ) -> None:
         """Zoom to ``factor`` keeping the scene point under ``viewport_pos`` pinned sub-pixel."""
         clamped = max(MIN_ZOOM, min(MAX_ZOOM, float(factor)))
+        self._hover_fovea_timer.stop()
+        self._settle_lookahead_timer.stop()
         if not interactive:
             self._smooth_zoom_timer.stop()
             self._smooth_target_zoom = None
@@ -2406,6 +2990,9 @@ class PdfCanvasView(QGraphicsView):
             self._hd_request_timer.stop()
             self._pan_hd_timer.stop()
             self._pending_hd_target = None
+            self._pending_hd_burst_target = None
+            self._wheel_in_times.clear()
+            self._pdf_renderer.cancel_speculative()
             if self._page_item is not None:
                 self._page_item.set_interactive_zooming(False)
         else:
@@ -3259,6 +3846,8 @@ class PdfCanvasView(QGraphicsView):
         if modifiers & Qt.KeyboardModifier.ControlModifier:
             delta_y = event.angleDelta().y()
             if delta_y != 0:
+                self._hover_fovea_timer.stop()
+                self._settle_lookahead_timer.stop()
                 base = (
                     self._smooth_target_zoom
                     if self._smooth_target_zoom is not None
@@ -3266,6 +3855,7 @@ class PdfCanvasView(QGraphicsView):
                 )
                 target = max(MIN_ZOOM, min(MAX_ZOOM, base * (1.0018**delta_y)))
                 vp_pos = QPointF(event.position())
+                self._last_cursor_vp_pos = vp_pos
                 if (
                     self._smooth_anchor_scene is None
                     or self._smooth_anchor_vp is None
@@ -3281,15 +3871,55 @@ class PdfCanvasView(QGraphicsView):
                     )
                 self._smooth_anchor_vp = vp_pos
                 self._smooth_target_zoom = target
+
+                # Velocity-aware leapfrog overshoot during rapid zoom-in bursts
+                now = time.perf_counter()
+                if delta_y > 0:
+                    self._pdf_renderer.cancel_speculative(RenderPriority.HOVER_FOVEA)
+                    self._wheel_in_times.append(now)
+                    cutoff = now - 0.220
+                    while self._wheel_in_times and self._wheel_in_times[0] < cutoff:
+                        self._wheel_in_times.popleft()
+                    recent_in = len(self._wheel_in_times)
+                    if recent_in >= 3:
+                        leap_mult = 1.95
+                    elif recent_in == 2:
+                        leap_mult = 1.60
+                    else:
+                        leap_mult = 1.0
+                else:
+                    self._wheel_in_times.clear()
+                    self._pdf_renderer.cancel_speculative(RenderPriority.CTRL_PREBAKE)
+                    leap_mult = 1.0
+
+                req_zoom = min(MAX_ZOOM, target * leap_mult)
+                if (
+                    delta_y > 0
+                    and leap_mult > 1.0
+                    and self._page_item is not None
+                    and self._smooth_anchor_scene is not None
+                ):
+                    cov_z = self._page_item.find_covering_fovea_zoom(
+                        target, self._smooth_anchor_scene
+                    )
+                    if cov_z is not None:
+                        req_zoom = min(MAX_ZOOM, max(req_zoom, cov_z * 1.75))
+
                 pred_rect = self._predicted_visible_rect(
-                    target, self._smooth_anchor_scene, self._smooth_anchor_vp
+                    req_zoom, self._smooth_anchor_scene, self._smooth_anchor_vp
                 )
                 if self._page_item is not None:
                     self._page_item.set_interactive_zooming(True)
                     if self._hires_idle_timer.isActive():
                         self._hires_idle_timer.start(300)
                     if self._page_item._renderer is not None:
-                        self._pending_hd_target = (target, pred_rect)
+                        self._pending_hd_target = (req_zoom, pred_rect)
+                        self._pending_hd_burst_target = (
+                            target,
+                            QPointF(self._smooth_anchor_scene)
+                            if self._smooth_anchor_scene is not None
+                            else None,
+                        )
                         self._hd_request_timer.start()
                     else:
                         self._page_item.prefetch_tiles_for_zoom(target, pred_rect)
@@ -3760,11 +4390,37 @@ class PdfCanvasView(QGraphicsView):
     def _on_native_item_convert(self, obj: NativePdfObject) -> None:
         self.native_object_convert_requested.emit(obj)
 
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802
+        """Stop hover-dwell fovea timer when cursor leaves the canvas viewport."""
+        self._hover_fovea_timer.stop()
+        self._last_cursor_vp_pos = None
+        super().leaveEvent(event)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         """Update live drafting rubber-band geometry under the cursor (Ctrl snaps 30°)."""
+        vp_pos = QPointF(event.position())
+        self._last_cursor_vp_pos = vp_pos
         cursor_scene_pt = self.mapToScene(event.position().toPoint())
         self.cursor_coords_changed.emit(float(cursor_scene_pt.x()), float(cursor_scene_pt.y()))
         self._update_brush_cursor(cursor_scene_pt)
+        if self._can_prebake_fovea() and self._page_item is not None:
+            if self._page_item.boundingRect().contains(cursor_scene_pt):
+                moved_enough = (
+                    self._last_hover_baked_vp_pos is None
+                    or abs(self._zoom_factor - self._last_hover_baked_zoom)
+                    > 0.01 * max(self._zoom_factor, 0.01)
+                    or math.hypot(
+                        vp_pos.x() - self._last_hover_baked_vp_pos.x(),
+                        vp_pos.y() - self._last_hover_baked_vp_pos.y(),
+                    )
+                    >= 6.0
+                )
+                if moved_enough:
+                    self._hover_fovea_timer.start()
+            else:
+                self._hover_fovea_timer.stop()
+        else:
+            self._hover_fovea_timer.stop()
         if self._native_area_dragging and self._native_area_origin is not None:
             cur = self._clamp_scene_point_to_page(cursor_scene_pt)
             if cur is not None:
@@ -4119,6 +4775,8 @@ class PdfCanvasView(QGraphicsView):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         """Support drafting keys, clipboard paste, grouping, locking, and delete."""
+        if event.key() == Qt.Key.Key_Control and not event.isAutoRepeat():
+            self._schedule_ctrl_fovea_prebake()
         mods = event.modifiers()
         if mods & Qt.KeyboardModifier.ControlModifier:
             if event.key() == Qt.Key.Key_C:
