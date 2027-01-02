@@ -597,7 +597,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "reason_need_two_items": "select at least 2 elements to group",
         "reason_not_grouped": "selected element is not part of a group",
         "reason_locked": "unlock the element first",
-        "bs_back": "← Back",
+        "bs_back": "Back",
         "bs_open": "Open",
         "bs_save_copy": "Save Copy",
         "bs_save_as": "Save As...",
@@ -645,7 +645,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Detects pre-existing text, annotations, images, and vectors per page "
             "so you can copy them to clipboard or clone as editable overlays."
         ),
-        "proc_back_to_editor": "← Editor",
+        "proc_back_to_editor": "Editor",
         "proc_open_file_btn": "Open PDF...",
         "proc_new_blank_btn": "New Blank PDF",
         "compress_quality_pct": "Quality (%):",
@@ -712,6 +712,305 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "reason_no_style_source": "select a measurement or annotation to copy style from",
         "reason_no_copied_style": "copy a style first (Ctrl+Shift+C)",
         "reason_no_style_target": "select at least one measurement or annotation",
+        # M18: UI polish, label rotation, extended tooltips, disabled reasons, unsaved dialog
+        "viewer_label_rotation": "Label rotation:",
+        "viewer_label_reset_rot_tip": "Reset label rotation to 0°",
+        "colors_recent_short": "Recent colors",
+        "reason_no_document": "open a PDF document first",
+        "reason_empty_clipboard": "clipboard is empty",
+        "reason_nothing_to_undo": "nothing to undo",
+        "reason_nothing_to_redo": "nothing to redo",
+        "reason_cannot_flatten": "select a measurement, stamp, or comment to flatten",
+        "reason_first_page": "already on the first page",
+        "reason_last_page": "already on the last page",
+        "unsaved_title": "Unsaved Changes",
+        "unsaved_single_msg": "Document \"{name}\" has unsaved changes. Save before closing?",
+        "unsaved_multi_msg": (
+            "The following documents have unsaved changes:\n{names}\n\n"
+            "Save changes before closing?"
+        ),
+        "unsaved_btn_save": "Save",
+        "unsaved_btn_discard": "Close Without Saving",
+        "unsaved_btn_cancel": "Cancel",
+        "ext_tip_file": (
+            "Open the File Backstage menu to open, create, save, print, "
+            "inspect properties, or batch-process PDFs."
+        ),
+        "ext_tip_open": (
+            "Open an existing PDF document in a new editor tab without modifying the original file."
+        ),
+        "ext_tip_save": (
+            "Export a non-destructive copy of the current document including "
+            "all comments, measurements, and stamps."
+        ),
+        "ext_tip_print": (
+            "Open the Print dialog with live page preview, scaling, orientation, "
+            "and grayscale options."
+        ),
+        "ext_tip_undo": "Revert the last editing operation on the active document tab.",
+        "ext_tip_redo": "Reapply the last undone editing operation on the active document tab.",
+        "ext_tip_theme": (
+            "Switch application appearance between System, Light, and Dark themes."
+        ),
+        "ext_tip_lang": (
+            "Switch the interface language immediately between Polish and English."
+        ),
+        "ext_tip_shortcuts": (
+            "View the complete reference table of keyboard shortcuts and snapping modifiers."
+        ),
+        "ext_tip_select": (
+            "Select, move, resize, rotate, or right-click overlays; "
+            "drag a marquee to select multiple elements."
+        ),
+        "ext_tip_pan": (
+            "Drag the page smoothly in any direction. "
+            "Also available anytime by holding the middle mouse button."
+        ),
+        "ext_tip_copy": (
+            "Copy the selected overlays so they can be pasted onto the same or another page."
+        ),
+        "ext_tip_paste": (
+            "Paste copied overlays or insert an image or text from the system clipboard."
+        ),
+        "ext_tip_duplicate": (
+            "Create an immediate offset duplicate of every selected overlay in one step."
+        ),
+        "ext_tip_delete": (
+            "Delete all selected unlocked overlays (undoable with Ctrl+Z)."
+        ),
+        "ext_tip_zoom_in": (
+            "Zoom in toward the page center. "
+            "Use Ctrl+Mouse Wheel to zoom smoothly under the cursor."
+        ),
+        "ext_tip_zoom_out": (
+            "Zoom out from the current view. Use Ctrl+Mouse Wheel for smooth cursor-anchored zoom."
+        ),
+        "ext_tip_zoom_combo": (
+            "Choose a preset zoom level or type any percentage from 5% to 6400% and press Enter."
+        ),
+        "ext_tip_zoom_100": "Reset zoom to actual 100% (1:1 screen scale).",
+        "ext_tip_fit_width": (
+            "Scale the current page so its full width fits cleanly inside the viewport."
+        ),
+        "ext_tip_fit_page": (
+            "Scale the current page so the entire sheet is visible inside the viewport."
+        ),
+        "ext_tip_rotate_left": (
+            "Rotate the current page 90° counter-clockwise in memory (undoable, non-destructive)."
+        ),
+        "ext_tip_rotate_right": (
+            "Rotate the current page 90° clockwise in memory (undoable, non-destructive)."
+        ),
+        "ext_tip_thumbs": "Show or hide the dockable Pages & Bookmarks sidebar.",
+        "ext_tip_props": (
+            "Show or hide the Properties dock to inspect and style the selected object."
+        ),
+        "ext_tip_objects": (
+            "Open the searchable list of all measurements, comments, stamps, "
+            "and redactions in the active tab."
+        ),
+        "ext_tip_bookmarks": (
+            "Open the Bookmarks panel to jump to sections or add new PDF bookmarks."
+        ),
+        "ext_tip_statusbar": (
+            "Show or hide the bottom document status bar with coordinates, "
+            "page jumper, and zoom slider."
+        ),
+        "ext_tip_reset_layout": (
+            "Restore all dockable panels back to their default docked positions."
+        ),
+        "ext_tip_grid": (
+            "Toggle Ctrl-snap grid between the selected object's local frame "
+            "and the global page grid."
+        ),
+        "ext_tip_fullscreen": (
+            "Expand the workspace to full screen (press F11 again to exit)."
+        ),
+        "ext_tip_native_text": (
+            "Drag a rectangle over PDF text to detect it, copy to clipboard, "
+            "or convert to an editable overlay."
+        ),
+        "ext_tip_native_objects": (
+            "Drag a rectangle over PDF vectors, images, or annotations to detect "
+            "and clone them as editable overlays."
+        ),
+        "ext_tip_text": (
+            "Click or drag to place a framed text box with rich formatting, "
+            "background, and custom border shapes."
+        ),
+        "ext_tip_typewriter": (
+            "Place transparent borderless text directly on top of the PDF page."
+        ),
+        "ext_tip_callout": (
+            "Place a text box linked with a pointer leader arrow "
+            "aimed at a specific drawing detail."
+        ),
+        "ext_tip_note": (
+            "Drop a compact sticky note icon onto the page to hold review comments."
+        ),
+        "ext_tip_highlight": (
+            "Drag across text or drawings to apply a translucent highlighter stroke "
+            "(auto-snaps to PDF text)."
+        ),
+        "ext_tip_underline": "Draw an underline beneath text or important notes on the page.",
+        "ext_tip_strikethrough": "Draw a strikeout line across superseded text or drawing items.",
+        "ext_tip_line": (
+            "Draw a straight vector line with customizable end caps, live calibrated length, "
+            "and optional rotated caption."
+        ),
+        "ext_tip_arrow": (
+            "Draw a directional arrow with customizable start/end caps and optional caption."
+        ),
+        "ext_tip_polyline_shape": (
+            "Click vertices to draw a multi-segment open polyline; "
+            "double-click or press Enter to finish."
+        ),
+        "ext_tip_polygon_free": (
+            "Click vertices to draw a custom closed polygon shape; "
+            "double-click or press Enter to close."
+        ),
+        "ext_tip_cloud": (
+            "Draw an architectural revision cloud box to highlight drawing changes."
+        ),
+        "ext_tip_shapes": (
+            "Pick preset geometric shapes: Rectangle, Square, Ellipse, Circle, "
+            "or regular N-sided polygons."
+        ),
+        "ext_tip_custom_shapes": (
+            "Insert previously saved custom vector shapes or save the currently selected shape "
+            "to your library."
+        ),
+        "ext_tip_shape_dim": (
+            "Insert a shape with exact real-world dimensions "
+            "computed from the active drawing scale."
+        ),
+        "ext_tip_pencil": (
+            "Sketch crisp textured freehand graphite strokes on the vector paint layer."
+        ),
+        "ext_tip_pen": (
+            "Draw smooth clean ink lines ideal for signatures and quick redline markups."
+        ),
+        "ext_tip_fineliner": (
+            "Draw ultra-precise uniform fine lines for technical sketching."
+        ),
+        "ext_tip_brush": (
+            "Paint soft tapered brush strokes with adjustable width and opacity."
+        ),
+        "ext_tip_crayon": "Draw dry textured crayon strokes for expressive sketching.",
+        "ext_tip_watercolor": (
+            "Paint translucent layered watercolor strokes that blend softly."
+        ),
+        "ext_tip_marker": "Draw bold chisel-tip marker strokes for vivid emphasis.",
+        "ext_tip_spray": "Apply soft stippled airbrush spray particles along the cursor path.",
+        "ext_tip_eraser": (
+            "Erase freehand paint strokes cleanly without touching PDF content or vector overlays."
+        ),
+        "ext_tip_dual_color": (
+            "Click the inactive swatch to swap instantly between two colors, "
+            "or click the active swatch to pick a new color."
+        ),
+        "ext_tip_recent_colors": (
+            "Click any of the 4 recent color swatches to immediately apply it "
+            "to the active drawing tool."
+        ),
+        "ext_tip_brush_size": (
+            "Adjust the stroke thickness in pixels for the active freehand drawing tool."
+        ),
+        "ext_tip_brush_opacity": (
+            "Adjust stroke opacity (5%–100%) for the active freehand drawing tool."
+        ),
+        "ext_tip_stamp": (
+            "Click to place the active stamp on the page, or click the side arrow "
+            "to choose presets, custom stamps, or open the Stamp Manager."
+        ),
+        "ext_tip_redact": (
+            "Draw a permanent redaction box that securely removes underlying PDF content on export."
+        ),
+        "ext_tip_flatten_item": (
+            "Permanently bake only the currently selected measurement, stamp, or comment "
+            "into the page content (undoable before save)."
+        ),
+        "ext_tip_calibrate": (
+            "Pick two points of a known dimension on the drawing to compute the exact file scale."
+        ),
+        "ext_tip_distance": (
+            "Measure the linear distance between two points "
+            "(hold Ctrl to snap angles, Shift to snap edges)."
+        ),
+        "ext_tip_polyline": (
+            "Measure cumulative length along multiple connected segments; double-click to finish."
+        ),
+        "ext_tip_area": (
+            "Measure polygon area and perimeter in calibrated real-world units; "
+            "double-click to close."
+        ),
+        "ext_tip_angle": (
+            "Click three points (arm 1, vertex, arm 2) to measure the interior angle in degrees."
+        ),
+        "ext_tip_scale_combo": (
+            "Select a standard CAD/architectural scale ratio (1:1 to 1:500) "
+            "applied to default-scale measurements."
+        ),
+        "ext_tip_unit_combo": (
+            "Select the display unit (m, cm, mm) for measurements and live line length readouts."
+        ),
+        "ext_tip_new_tab": "Open another PDF file in a separate isolated document tab.",
+        "ext_tip_first_page": "Jump immediately to the first page of the active document.",
+        "ext_tip_prev_page": "Go to the previous page of the active document.",
+        "ext_tip_page_spin": "Type a page number or use the arrows to jump directly to any page.",
+        "ext_tip_next_page": "Go to the next page of the active document.",
+        "ext_tip_last_page": "Jump immediately to the last page of the active document.",
+        "ext_tip_zoom_slider": (
+            "Drag smoothly along the logarithmic slider to zoom from 10% up to 6400%."
+        ),
+        "ext_tip_cursor_coords": (
+            "Live cursor position on the active PDF page expressed in millimeters "
+            "from the top-left corner."
+        ),
+        "ext_tip_doc_info": (
+            "Active document filename, physical sheet size in millimeters, "
+            "and current drawing scale."
+        ),
+        "ext_tip_bs_back": (
+            "Close the File menu and return to your active document workspace (Esc)."
+        ),
+        "ext_tip_bs_open": (
+            "Browse for PDF files on disk or reopen a recently viewed document."
+        ),
+        "ext_tip_bs_save": (
+            "Save a non-destructive copy of the active document without overwriting the original."
+        ),
+        "ext_tip_bs_save_as": (
+            "Choose a new filename and folder to export a copy of the active PDF."
+        ),
+        "ext_tip_bs_print": (
+            "Preview and print all or selected pages of the active PDF document."
+        ),
+        "ext_tip_bs_proc_cur": (
+            "Send the currently open document (including unsaved edits) "
+            "directly to PDF Processing Studio."
+        ),
+        "ext_tip_bs_new": (
+            "Create a new blank multi-page PDF document in standard ISO/Letter formats (A4–A0)."
+        ),
+        "ext_tip_bs_proc": (
+            "Open batch PDF tools: Compress, Convert, Pages, Split & Merge, "
+            "Rotate, Reorder, Flatten, and Watermark."
+        ),
+        "ext_tip_bs_props": (
+            "Inspect file path, disk size, page dimensions, scale, metadata, "
+            "and overlay counts for the active PDF."
+        ),
+        "ext_tip_bs_close": (
+            "Close the currently active document tab (prompts if there are unsaved changes)."
+        ),
+        "ext_tip_bs_close_all": (
+            "Close all open document tabs (prompts if any tab has unsaved changes)."
+        ),
+        "ext_tip_bs_prefs": (
+            "Configure theme, language, snapping grid mode, beta native object detection, "
+            "and shortcuts."
+        ),
     },
     "pl": {
         # App header & common
@@ -1316,7 +1615,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "reason_need_two_items": "zaznacz co najmniej 2 elementy, aby zgrupować",
         "reason_not_grouped": "zaznaczony element nie należy do grupy",
         "reason_locked": "najpierw odblokuj element",
-        "bs_back": "← Wróć",
+        "bs_back": "Wróć",
         "bs_open": "Otwórz",
         "bs_save_copy": "Zapisz kopię",
         "bs_save_as": "Zapisz jako...",
@@ -1364,7 +1663,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Wykrywa istniejący tekst, adnotacje, obrazy i wektory na aktywnej stronie, "
             "aby łatwo kopiować je do schowka lub jako edytowalne elementy."
         ),
-        "proc_back_to_editor": "← Edytor",
+        "proc_back_to_editor": "Edytor",
         "proc_open_file_btn": "Otwórz PDF...",
         "proc_new_blank_btn": "Nowy pusty PDF",
         "compress_quality_pct": "Jakość (%):",
@@ -1433,6 +1732,313 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "reason_no_style_source": "zaznacz pomiar lub adnotację, aby skopiować styl",
         "reason_no_copied_style": "najpierw skopiuj styl (Ctrl+Shift+C)",
         "reason_no_style_target": "zaznacz co najmniej jeden pomiar lub adnotację",
+        # M18: UI polish, label rotation, extended tooltips, disabled reasons, unsaved dialog
+        "viewer_label_rotation": "Obrót etykiety:",
+        "viewer_label_reset_rot_tip": "Przywróć obrót etykiety do 0°",
+        "colors_recent_short": "Ostatnie kolory",
+        "reason_no_document": "najpierw otwórz dokument PDF",
+        "reason_empty_clipboard": "schowek jest pusty",
+        "reason_nothing_to_undo": "brak operacji do cofnięcia",
+        "reason_nothing_to_redo": "brak operacji do ponowienia",
+        "reason_cannot_flatten": "zaznacz pomiar, pieczątkę lub komentarz do spłaszczenia",
+        "reason_first_page": "jesteś już na pierwszej stronie",
+        "reason_last_page": "jesteś już na ostatniej stronie",
+        "unsaved_title": "Niezapisane zmiany",
+        "unsaved_single_msg": (
+            "Dokument „{name}” zawiera niezapisane zmiany. Zapisać przed zamknięciem?"
+        ),
+        "unsaved_multi_msg": (
+            "Następujące dokumenty zawierają niezapisane zmiany:\n{names}\n\n"
+            "Zapisać zmiany przed zamknięciem?"
+        ),
+        "unsaved_btn_save": "Zapisz",
+        "unsaved_btn_discard": "Zamknij bez zapisywania",
+        "unsaved_btn_cancel": "Anuluj",
+        "ext_tip_file": (
+            "Otwiera menu Plik z dostępem do otwierania, tworzenia, zapisu, "
+            "drukowania, właściwości i przetwarzania PDF."
+        ),
+        "ext_tip_open": (
+            "Otwiera istniejący plik PDF w nowej karcie edytora bez modyfikacji oryginału."
+        ),
+        "ext_tip_save": (
+            "Eksportuje niedestrukcyjną kopię dokumentu wraz ze wszystkimi "
+            "komentarzami, pomiarami i pieczątkami."
+        ),
+        "ext_tip_print": (
+            "Otwiera okno drukowania z podglądem na żywo, skalowaniem, "
+            "orientacją i trybem skali szarości."
+        ),
+        "ext_tip_undo": "Cofa ostatnią operację edycji w bieżącej karcie dokumentu.",
+        "ext_tip_redo": "Ponawia ostatnio cofniętą operację edycji w bieżącej karcie dokumentu.",
+        "ext_tip_theme": (
+            "Przełącza motyw wizualny aplikacji między systemowym, jasnym i ciemnym."
+        ),
+        "ext_tip_lang": (
+            "Przełącza język interfejsu na żywo między polskim a angielskim."
+        ),
+        "ext_tip_shortcuts": (
+            "Wyświetla pełną listę skrótów klawiszowych oraz modyfikatorów przyciągania."
+        ),
+        "ext_tip_select": (
+            "Zaznacza, przesuwa, skaluje i obraca obiekty; "
+            "przeciągnięcie ramki zaznacza wiele elementów naraz."
+        ),
+        "ext_tip_pan": (
+            "Swobodnie przesuwa widok strony w dowolnym kierunku. "
+            "Dostępne zawsze pod środkowym przyciskiem myszy."
+        ),
+        "ext_tip_copy": (
+            "Kopiuje zaznaczone obiekty, aby wkleić je na tej samej lub innej stronie."
+        ),
+        "ext_tip_paste": (
+            "Wkleja skopiowane obiekty lub wstawia obraz bądź tekst ze schowka systemowego."
+        ),
+        "ext_tip_duplicate": (
+            "Tworzy natychmiastowy duplikat zaznaczonych obiektów z niewielkim przesunięciem."
+        ),
+        "ext_tip_delete": (
+            "Usuwa wszystkie zaznaczone odblokowane obiekty (można cofnąć przez Ctrl+Z)."
+        ),
+        "ext_tip_zoom_in": (
+            "Powiększa widok strony. Użyj Ctrl+Kółko myszy, aby płynnie zbliżać pod kursorem."
+        ),
+        "ext_tip_zoom_out": (
+            "Pomniejsza widok strony. Użyj Ctrl+Kółko myszy, aby płynnie oddalać pod kursorem."
+        ),
+        "ext_tip_zoom_combo": (
+            "Wybierz gotowy poziom powiększenia lub wpisz dowolny procent (5%–6400%) "
+            "i naciśnij Enter."
+        ),
+        "ext_tip_zoom_100": "Ustawia powiększenie na rzeczywisty rozmiar 100%.",
+        "ext_tip_fit_width": (
+            "Dopasowuje powiększenie tak, aby cała szerokość strony mieściła się w oknie."
+        ),
+        "ext_tip_fit_page": (
+            "Dopasowuje powiększenie tak, aby cała strona była widoczna w oknie."
+        ),
+        "ext_tip_rotate_left": (
+            "Obraca bieżącą stronę o 90° w lewo w pamięci "
+            "(niedestrukcyjnie, z możliwością cofnięcia)."
+        ),
+        "ext_tip_rotate_right": (
+            "Obraca bieżącą stronę o 90° w prawo w pamięci "
+            "(niedestrukcyjnie, z możliwością cofnięcia)."
+        ),
+        "ext_tip_thumbs": "Pokazuje lub ukrywa dokowalny panel miniatur stron i zakładek.",
+        "ext_tip_props": (
+            "Pokazuje lub ukrywa panel Właściwości do edycji parametrów "
+            "i stylu zaznaczonego obiektu."
+        ),
+        "ext_tip_objects": (
+            "Otwiera filtrowaną listę wszystkich pomiarów, komentarzy, pieczątek "
+            "i redakcji w aktywnym dokumencie."
+        ),
+        "ext_tip_bookmarks": (
+            "Otwiera zakładki dokumentu do szybkiej nawigacji i dodawania nowych wpisów."
+        ),
+        "ext_tip_statusbar": (
+            "Pokazuje lub ukrywa dolny pasek statusu ze współrzędnymi, "
+            "nawigacją stron i suwakiem powiększenia."
+        ),
+        "ext_tip_reset_layout": (
+            "Przywraca wszystkie panele narzędziowe do ich domyślnego układu dokowania."
+        ),
+        "ext_tip_grid": (
+            "Przełącza siatkę przyciągania (Ctrl) między lokalnym układem obiektu "
+            "a globalną siatką strony."
+        ),
+        "ext_tip_fullscreen": (
+            "Rozszerza obszar roboczy na pełny ekran (ponowne F11 przywraca okno)."
+        ),
+        "ext_tip_native_text": (
+            "Zaznacz prostokątem obszar na stronie, aby wykryć tekst PDF, "
+            "skopiować go lub zamienić w edytowalny obiekt."
+        ),
+        "ext_tip_native_objects": (
+            "Zaznacz prostokątem wektory, obrazy lub adnotacje PDF, "
+            "aby wykryć je i sklonować jako edytowalne obiekty."
+        ),
+        "ext_tip_text": (
+            "Kliknij lub przeciągnij, aby wstawić pole tekstowe z bogatym formatowaniem, "
+            "tłem i kształtem ramki."
+        ),
+        "ext_tip_typewriter": (
+            "Wstawia czysty tekst bez ramki i tła bezpośrednio na stronie PDF."
+        ),
+        "ext_tip_callout": (
+            "Wstawia opis w ramce połączony strzałką wskazującą na wybrany szczegół rysunku."
+        ),
+        "ext_tip_note": (
+            "Umieszcza na stronie ikonę notatki z treścią komentarza do przeglądu."
+        ),
+        "ext_tip_highlight": (
+            "Przeciągnij po tekście lub rysunku, aby nałożyć półprzezroczyste zakreślenie "
+            "z przyciąganiem do tekstu."
+        ),
+        "ext_tip_underline": "Dodaje podkreślenie pod tekstem lub istotnymi elementami na stronie.",
+        "ext_tip_strikethrough": "Przekreśla nieaktualny tekst lub elementy na stronie.",
+        "ext_tip_line": (
+            "Rysuje prostą linię wektorową z końcówkami, odczytem długości w skali "
+            "oraz opcjonalnym obracanym komentarzem."
+        ),
+        "ext_tip_arrow": (
+            "Rysuje strzałkę kierunkową z konfigurowalnymi grotami i opcjonalną etykietą."
+        ),
+        "ext_tip_polyline_shape": (
+            "Klikaj kolejne wierzchołki, aby narysować otwartą łamaną; "
+            "dwuklik lub Enter kończy rysowanie."
+        ),
+        "ext_tip_polygon_free": (
+            "Klikaj wierzchołki, aby narysować dowolny zamknięty wielokąt; "
+            "dwuklik lub Enter domyka figurę."
+        ),
+        "ext_tip_cloud": (
+            "Rysuje chmurkę rewizyjną do wyróżniania zmian na rysunkach technicznych."
+        ),
+        "ext_tip_shapes": (
+            "Wybierz gotowy kształt geometryczny: prostokąt, kwadrat, elipsę, "
+            "koło lub wielokąt foremny."
+        ),
+        "ext_tip_custom_shapes": (
+            "Wstawia zapisane własne kształty wektorowe lub zapisuje zaznaczony obiekt "
+            "w bibliotece."
+        ),
+        "ext_tip_shape_dim": (
+            "Wstawia figurę o dokładnych wymiarach rzeczywistych "
+            "przeliczonych z aktywnej skali rysunku."
+        ),
+        "ext_tip_pencil": (
+            "Rysuje odręczne kreski ołówkiem na wektorowej warstwie szkicu."
+        ),
+        "ext_tip_pen": (
+            "Rysuje gładkie linie tuszem idealne do podpisów i szybkich poprawek."
+        ),
+        "ext_tip_fineliner": (
+            "Rysuje cienkie, równomierne linie techniczne do precyzyjnych dopisków."
+        ),
+        "ext_tip_brush": (
+            "Maluje miękkie pociągnięcia pędzlem z regulacją grubości i krycia."
+        ),
+        "ext_tip_crayon": "Rysuje wyraziste, fakturowane kreski kredką.",
+        "ext_tip_watercolor": (
+            "Maluje półprzezroczyste pociągnięcia akwarelą o miękkim kryciu."
+        ),
+        "ext_tip_marker": "Rysuje szerokie linie zakreślającym mazakiem.",
+        "ext_tip_spray": "Nanosi rozproszony efekt aerografu wzdłuż toru kursora.",
+        "ext_tip_eraser": (
+            "Wymazuje odręczne pociągnięcia rysunku bez naruszania treści PDF "
+            "ani obiektów wektorowych."
+        ),
+        "ext_tip_dual_color": (
+            "Kliknij nieaktywny kwadrat, aby natychmiast przełączyć kolor, "
+            "lub aktywny, aby wybrać nowy."
+        ),
+        "ext_tip_recent_colors": (
+            "Kliknij dowolną z 4 próbek ostatnich kolorów, aby od razu ustawić ją "
+            "jako aktywny kolor rysowania."
+        ),
+        "ext_tip_brush_size": (
+            "Ustawia grubość kreski w pikselach dla wybranego narzędzia rysowania."
+        ),
+        "ext_tip_brush_opacity": (
+            "Ustawia poziom krycia (5%–100%) dla wybranego narzędzia rysowania."
+        ),
+        "ext_tip_stamp": (
+            "Kliknij, aby wstawić aktywną pieczątkę, lub rozwiń strzałkę obok, "
+            "aby wybrać szablon, własny stempel albo Menedżer stempli."
+        ),
+        "ext_tip_redact": (
+            "Zaznacza obszar redakcji, który trwale usuwa treść pod spodem podczas eksportu."
+        ),
+        "ext_tip_flatten_item": (
+            "Trwale wtapia wyłącznie zaznaczony pomiar, pieczątkę lub komentarz "
+            "w warstwę strony (można cofnąć przed zapisem)."
+        ),
+        "ext_tip_calibrate": (
+            "Wskaż dwa punkty o znanej długości na rysunku, "
+            "aby automatycznie skalibrować skalę pliku."
+        ),
+        "ext_tip_distance": (
+            "Mierzy odległość w linii prostej między dwoma punktami "
+            "(Ctrl przyciąga kąty, Shift krawędzie)."
+        ),
+        "ext_tip_polyline": (
+            "Mierzy łączną długość wzdłuż wielu połączonych odcinków; dwuklik kończy pomiar."
+        ),
+        "ext_tip_area": (
+            "Mierzy pole powierzchni i obwód wielokąta w rzeczywistych jednostkach; "
+            "dwuklik zamyka obszar."
+        ),
+        "ext_tip_angle": (
+            "Wskaż trzy punkty (ramię 1, wierzchołek, ramię 2), aby zmierzyć kąt w stopniach."
+        ),
+        "ext_tip_scale_combo": (
+            "Wybiera standardową skalę rysunku (od 1:1 do 1:500) "
+            "stosowaną do pomiarów powiązanych ze skalą pliku."
+        ),
+        "ext_tip_unit_combo": (
+            "Wybiera jednostkę wyświetlania (m, cm, mm) dla pomiarów i długości linii."
+        ),
+        "ext_tip_new_tab": "Otwiera kolejny plik PDF w osobnej, niezależnej karcie dokumentu.",
+        "ext_tip_first_page": "Przechodzi bezpośrednio na pierwszą stronę aktywnego dokumentu.",
+        "ext_tip_prev_page": "Przechodzi do poprzedniej strony aktywnego dokumentu.",
+        "ext_tip_page_spin": (
+            "Wpisz numer strony lub użyj strzałek, aby przejść do wybranej strony."
+        ),
+        "ext_tip_next_page": "Przechodzi do następnej strony aktywnego dokumentu.",
+        "ext_tip_last_page": "Przechodzi bezpośrednio na ostatnią stronę aktywnego dokumentu.",
+        "ext_tip_zoom_slider": (
+            "Przeciągnij suwak logarytmiczny, aby płynnie zmieniać powiększenie od 10% do 6400%."
+        ),
+        "ext_tip_cursor_coords": (
+            "Aktualna pozycja kursora na stronie PDF w milimetrach od lewego górnego narożnika."
+        ),
+        "ext_tip_doc_info": (
+            "Nazwa aktywnego pliku, fizyczny format strony w milimetrach "
+            "oraz aktywna skala rysunku."
+        ),
+        "ext_tip_bs_back": (
+            "Zamyka menu Plik i wraca do obszaru roboczego edytora (Esc)."
+        ),
+        "ext_tip_bs_open": (
+            "Pozwala otworzyć plik PDF z dysku lub wybrać jeden z ostatnio używanych dokumentów."
+        ),
+        "ext_tip_bs_save": (
+            "Zapisuje niedestrukcyjną kopię bieżącego dokumentu bez nadpisywania pliku źródłowego."
+        ),
+        "ext_tip_bs_save_as": (
+            "Pozwala wybrać nową nazwę i folder do zapisu kopii aktywnego pliku PDF."
+        ),
+        "ext_tip_bs_print": (
+            "Uruchamia podgląd i drukowanie wszystkich lub wybranych stron bieżącego dokumentu."
+        ),
+        "ext_tip_bs_proc_cur": (
+            "Przekazuje bieżący dokument (wraz z niezapisanymi zmianami) "
+            "bezpośrednio do narzędzi przetwarzania PDF."
+        ),
+        "ext_tip_bs_new": (
+            "Tworzy nowy pusty wielostronicowy dokument PDF "
+            "w standardowych formatach (A4–A0, Letter)."
+        ),
+        "ext_tip_bs_proc": (
+            "Otwiera studio narzędzi wsadowych: kompresję, konwersję, zarządzanie stronami, "
+            "podział/łączenie, obrót i znaki wodne."
+        ),
+        "ext_tip_bs_props": (
+            "Wyświetla ścieżkę pliku, rozmiar, wymiary strony, skalę, metadane "
+            "oraz liczbę obiektów w dokumencie."
+        ),
+        "ext_tip_bs_close": (
+            "Zamyka bieżącą kartę dokumentu (pyta o zapis w razie niezapisanych zmian)."
+        ),
+        "ext_tip_bs_close_all": (
+            "Zamyka wszystkie otwarte karty dokumentów (pyta o zapis w razie niezapisanych zmian)."
+        ),
+        "ext_tip_bs_prefs": (
+            "Pozwala zmienić motyw, język, siatkę przyciągania, tryb wykrywania obiektów PDF "
+            "oraz skróty."
+        ),
     },
 }
 

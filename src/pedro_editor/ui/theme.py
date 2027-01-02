@@ -115,6 +115,7 @@ def _ensure_chevron_icons(effective: EffectiveTheme) -> dict[str, str]:
     """Render crisp cached 12x12 SVG icons for chevrons, close ×, and checkbox ✓."""
     _THEME_ICON_DIR.mkdir(parents=True, exist_ok=True)
     color = "#E6EAF2" if effective == "dark" else "#1E293B"
+    disabled_color = "#5A6374" if effective == "dark" else "#94A3B8"
     close_color = "#E6EAF2" if effective == "dark" else "#1E293B"
     float_fill = "#1E222B" if effective == "dark" else "#FFFFFF"
     specs = {
@@ -126,6 +127,16 @@ def _ensure_chevron_icons(effective: EffectiveTheme) -> dict[str, str]:
         "down": (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
             f'<path d="M2.5 4.5L6 8l3.5-3.5" fill="none" stroke="{color}" '
+            f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        ),
+        "up_disabled": (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
+            f'<path d="M2.5 7.5L6 4l3.5 3.5" fill="none" stroke="{disabled_color}" '
+            f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        ),
+        "down_disabled": (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">'
+            f'<path d="M2.5 4.5L6 8l3.5-3.5" fill="none" stroke="{disabled_color}" '
             f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
         ),
         "close": (
@@ -148,7 +159,7 @@ def _ensure_chevron_icons(effective: EffectiveTheme) -> dict[str, str]:
     }
     urls: dict[str, str] = {}
     for key, svg in specs.items():
-        prefix = "chevron" if key in ("up", "down") else "ui"
+        prefix = "chevron" if key in ("up", "down", "up_disabled", "down_disabled") else "ui"
         path = _THEME_ICON_DIR / f"{prefix}_{effective}_{key}.png"
         if not path.is_file():
             pm = QPixmap(12, 12)
@@ -219,6 +230,9 @@ _LIGHT_PALETTE = {
     "border_strong": "#94A3B8",
     "text": "#0F172A",
     "text_muted": "#475569",
+    "disabled_text": "#94A3B8",
+    "disabled_bg": "#E9EEF4",
+    "disabled_border": "#DCE3EC",
     "accent": "#2563EB",
     "accent_hover": "#1D4ED8",
     "accent_pressed": "#1E40AF",
@@ -237,6 +251,9 @@ _DARK_PALETTE = {
     "border_strong": "#4C5566",
     "text": "#E6EAF2",
     "text_muted": "#9AA5B8",
+    "disabled_text": "#5A6374",
+    "disabled_bg": "#1D2028",
+    "disabled_border": "#2A303C",
     "accent": "#3B82F6",
     "accent_hover": "#2563EB",
     "accent_pressed": "#1D4ED8",
@@ -291,11 +308,23 @@ QLabel[muted="true"] {{
     color: {p["text_muted"]};
 }}
 
+QLabel:disabled {{
+    color: {p["disabled_text"]};
+}}
+
+QToolTip {{
+    background-color: {p["surface"]};
+    color: {p["text"]};
+    border: 1px solid {p["border_strong"]};
+    border-radius: 6px;
+    padding: 5px 8px;
+}}
+
 QFrame[separator="true"] {{
     color: {p["border"]};
     background-color: {p["border"]};
     max-width: 1px;
-    margin: 2px 4px;
+    margin: 2px 2px;
 }}
 
 QTabWidget::pane {{
@@ -381,8 +410,14 @@ QPushButton:pressed, QToolButton:pressed {{
 }}
 
 QPushButton:disabled, QToolButton:disabled {{
-    color: {p["text_muted"]};
-    opacity: 0.6;
+    color: {p["disabled_text"]};
+    background-color: {p["disabled_bg"]};
+    border-color: {p["disabled_border"]};
+}}
+
+QPushButton:disabled:hover, QToolButton:disabled:hover {{
+    background-color: {p["disabled_bg"]};
+    border-color: {p["disabled_border"]};
 }}
 
 QToolButton:checked {{
@@ -392,7 +427,50 @@ QToolButton:checked {{
     font-weight: 600;
 }}
 
+QToolButton[popupMode="1"] {{
+    padding-right: 16px;
+}}
+
+QToolButton::menu-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 14px;
+    background-color: transparent;
+    border: none;
+    border-left: 1px solid transparent;
+    border-top-right-radius: 5px;
+    border-bottom-right-radius: 5px;
+}}
+
+QToolButton::menu-button:hover {{
+    background-color: {p["selection_bg"]};
+    border-left: 1px solid {p["border"]};
+}}
+
+QToolButton::menu-button:pressed, QToolButton::menu-button:open {{
+    background-color: {p["accent_soft"]};
+    border-left: 1px solid {p["accent"]};
+}}
+
+QToolButton::menu-button:disabled {{
+    background-color: transparent;
+    border-left: 1px solid transparent;
+}}
+
+QToolButton::menu-arrow {{
+    image: url("{chev["down"]}");
+    width: 9px;
+    height: 9px;
+}}
+
+QToolButton::menu-arrow:disabled {{
+    image: url("{chev["down_disabled"]}");
+    width: 9px;
+    height: 9px;
+}}
+
 QToolButton::menu-indicator {{
+    image: url("{chev["down"]}");
     subcontrol-origin: padding;
     subcontrol-position: bottom right;
     width: 8px;
@@ -401,9 +479,17 @@ QToolButton::menu-indicator {{
     bottom: 2px;
 }}
 
+QToolButton::menu-indicator:disabled {{
+    image: url("{chev["down_disabled"]}");
+}}
+
 QCheckBox {{
     spacing: 6px;
     color: {p["text"]};
+}}
+
+QCheckBox:disabled {{
+    color: {p["disabled_text"]};
 }}
 
 QCheckBox::indicator {{
@@ -425,7 +511,8 @@ QCheckBox::indicator:checked {{
 }}
 
 QCheckBox::indicator:disabled {{
-    opacity: 0.45;
+    border-color: {p["disabled_border"]};
+    background-color: {p["disabled_bg"]};
 }}
 
 QPushButton[primary="true"] {{
@@ -447,12 +534,12 @@ QPushButton[primary="true"]:pressed {{
 }}
 
 QPushButton[primary="true"]:disabled {{
-    background-color: {p["border"]};
-    border-color: {p["border"]};
-    color: {p["text_muted"]};
+    background-color: {p["disabled_bg"]};
+    border-color: {p["disabled_border"]};
+    color: {p["disabled_text"]};
 }}
 
-QLineEdit, QPlainTextEdit, QListWidget, QTableWidget {{
+QLineEdit, QPlainTextEdit, QTextEdit, QListWidget, QTableWidget {{
     background-color: {p["surface"]};
     color: {p["text"]};
     border: 1px solid {p["border"]};
@@ -460,6 +547,13 @@ QLineEdit, QPlainTextEdit, QListWidget, QTableWidget {{
     padding: 3px 6px;
     selection-background-color: {p["accent"]};
     selection-color: #FFFFFF;
+}}
+
+QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled,
+QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{
+    color: {p["disabled_text"]};
+    background-color: {p["disabled_bg"]};
+    border-color: {p["disabled_border"]};
 }}
 
 QSpinBox, QDoubleSpinBox {{
@@ -502,10 +596,28 @@ QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
     height: 9px;
 }}
 
+QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled {{
+    image: url("{chev["up_disabled"]}");
+    width: 9px;
+    height: 9px;
+}}
+
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
     image: url("{chev["down"]}");
     width: 9px;
     height: 9px;
+}}
+
+QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {{
+    image: url("{chev["down_disabled"]}");
+    width: 9px;
+    height: 9px;
+}}
+
+QSpinBox::up-button:disabled, QDoubleSpinBox::up-button:disabled,
+QSpinBox::down-button:disabled, QDoubleSpinBox::down-button:disabled {{
+    background-color: {p["disabled_bg"]};
+    border-color: {p["disabled_border"]};
 }}
 
 QComboBox {{
@@ -516,7 +628,8 @@ QComboBox {{
     padding: 3px 22px 3px 6px;
 }}
 
-QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus,
+QPlainTextEdit:focus, QTextEdit:focus {{
     border-color: {p["accent"]};
 }}
 
@@ -530,8 +643,19 @@ QComboBox::drop-down {{
     background-color: {p["surface_alt"]};
 }}
 
+QComboBox::drop-down:disabled {{
+    background-color: {p["disabled_bg"]};
+    border-left: 1px solid {p["disabled_border"]};
+}}
+
 QComboBox::down-arrow {{
     image: url("{chev["down"]}");
+    width: 9px;
+    height: 9px;
+}}
+
+QComboBox::down-arrow:disabled {{
+    image: url("{chev["down_disabled"]}");
     width: 9px;
     height: 9px;
 }}
@@ -626,6 +750,16 @@ QMenu::item {{
 QMenu::item:selected {{
     background-color: {p["accent_soft"]};
     color: {p["text"]};
+}}
+
+QMenu::item:disabled {{
+    color: {p["disabled_text"]};
+    background-color: transparent;
+}}
+
+QMenu::item:disabled:selected {{
+    color: {p["disabled_text"]};
+    background-color: transparent;
 }}
 
 QMenu::separator {{
@@ -735,6 +869,16 @@ QPushButton[backstageNav="true"]:checked {{
     font-weight: 700;
 }}
 
+QPushButton[backstageNav="true"]:disabled {{
+    color: rgba(255, 255, 255, 0.36);
+    background-color: transparent;
+}}
+
+QPushButton[backstageNav="true"]:disabled:hover {{
+    color: rgba(255, 255, 255, 0.36);
+    background-color: transparent;
+}}
+
 QLabel[ribbonGroupTitle="true"] {{
     color: {p["text_muted"]};
     font-size: 7.5pt;
@@ -745,8 +889,12 @@ QToolButton[ribbonLarge="true"] {{
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: 5px;
-    padding: 3px 6px;
+    padding: 3px 4px;
     font-size: 8pt;
+}}
+
+QToolButton[ribbonLarge="true"][popupMode="1"] {{
+    padding: 3px 16px 3px 5px;
 }}
 
 QToolButton[ribbonLarge="true"]:hover {{
@@ -761,11 +909,18 @@ QToolButton[ribbonLarge="true"]:checked {{
     font-weight: 600;
 }}
 
+QToolButton[ribbonLarge="true"]:disabled,
+QToolButton[ribbonLarge="true"]:disabled:hover {{
+    color: {p["disabled_text"]};
+    background-color: transparent;
+    border-color: transparent;
+}}
+
 QToolButton[ribbonCompact="true"] {{
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: 4px;
-    padding: 2px 5px;
+    padding: 2px 3px;
     font-size: 8pt;
 }}
 
@@ -779,6 +934,13 @@ QToolButton[ribbonCompact="true"]:checked {{
     border-color: {p["accent"]};
     color: {p["accent"]};
     font-weight: 600;
+}}
+
+QToolButton[ribbonCompact="true"]:disabled,
+QToolButton[ribbonCompact="true"]:disabled:hover {{
+    color: {p["disabled_text"]};
+    background-color: transparent;
+    border-color: transparent;
 }}
 
 QWidget#docStatusBar {{
@@ -811,23 +973,30 @@ QToolButton[qatButton="true"]:pressed {{
     background-color: {p["accent_soft"]};
 }}
 
-QToolButton[qatButton="true"]:disabled {{
+QToolButton[qatButton="true"]:disabled,
+QToolButton[qatButton="true"]:disabled:hover {{
+    color: {p["disabled_text"]};
     background-color: transparent;
     border-color: transparent;
-    opacity: 0.45;
 }}
 """
 
 
 def apply_theme(app: QApplication, mode: ThemeMode) -> EffectiveTheme:
     """Resolve and apply the selected theme stylesheet, tooltip proxy, and wheel guard."""
-    if not isinstance(app.style(), FastTooltipProxyStyle):
-        app.setStyle(FastTooltipProxyStyle(app.style()))
+    if not getattr(app, "_pedro_proxy_style_installed", False):
+        if not isinstance(app.style(), FastTooltipProxyStyle):
+            app.setStyle(FastTooltipProxyStyle(app.style()))
+        app._pedro_proxy_style_installed = True  # type: ignore[attr-defined]
     if not getattr(app, "_pedro_wheel_filter_installed", False):
         wheel_filter = FocusOnlyWheelFilter(app)
         app.installEventFilter(wheel_filter)
         app._pedro_wheel_filter = wheel_filter  # type: ignore[attr-defined]
         app._pedro_wheel_filter_installed = True  # type: ignore[attr-defined]
     effective = resolve_effective_theme(mode, app)
-    app.setStyleSheet(build_stylesheet(effective))
+    qss = build_stylesheet(effective)
+    if app.styleSheet() != qss:
+        if app.styleSheet():
+            app.setStyleSheet("")
+        app.setStyleSheet(qss)
     return effective
